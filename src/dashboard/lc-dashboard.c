@@ -72,6 +72,7 @@ typedef struct {
     SoupServerMessage *msg;        /* owned ref, paused */
     gboolean           gone;
     gchar             *workspace;  /* owned */
+    GStrv              claude_dirs; /* owned */
     gchar             *ai_session_id; /* owned */
 } DashboardHistoryData;
 
@@ -483,13 +484,88 @@ handle_api_csrf(
 /* Conversation history from JSONL files                               */
 /* ------------------------------------------------------------------ */
 
+/*
+ * add_claude_dir:
+ *
+ * Adds @config_dir, when @type is Claude Code, to where its transcripts
+ * are looked for.
+ */
+static void
+add_claude_dir(
+    GStrvBuilder *dirs,
+    const gchar  *type,
+    const gchar  *config_dir
+){
+    /* An entry without a type is Claude Code's. */
+    if (config_dir == NULL ||
+        (type != NULL && !g_str_has_prefix(type, "claude")))
+        return;
+
+    if (config_dir[0] == '~' &&
+        (config_dir[1] == '/' || config_dir[1] == '\0')) {
+        g_autofree gchar *path = g_build_filename(g_get_home_dir(),
+                                                  config_dir + 1, NULL);
+
+        g_strv_builder_add(dirs, path);
+    } else {
+        g_strv_builder_add(dirs, config_dir);
+    }
+}
+
+/*
+ * claude_config_dirs:
+ *
+ * Every directory a Claude Code of this instance may keep its transcripts
+ * under, the first choice first: its configured accounts, the one the
+ * environment names, and the one it uses when nothing does.
+ */
+static GStrv
+claude_config_dirs(LcDashboard *self)
+{
+    g_autoptr(GStrvBuilder) dirs = g_strv_builder_new();
+    g_autofree gchar *home = NULL;
+    const gchar *env = g_getenv("CLAUDE_CONFIG_DIR");
+    guint i;
+
+    if (self->config != NULL) {
+        GPtrArray *providers = lc_config_get_ai_providers(self->config);
+        g_autoptr(GPtrArray) fallbacks =
+            lc_config_get_ai_fallbacks(self->config);
+
+        for (i = 0; providers != NULL && i < providers->len; i++) {
+            LcProviderConfig *pc = g_ptr_array_index(providers, i);
+
+            add_claude_dir(dirs, lc_provider_config_get_provider_type(pc),
+                           lc_provider_config_get_config_dir(pc));
+        }
+        for (i = 0; fallbacks != NULL && i < fallbacks->len; i++) {
+            LcFailoverEntry *entry = g_ptr_array_index(fallbacks, i);
+
+            add_claude_dir(dirs, lc_failover_entry_get_provider(entry),
+                           lc_failover_entry_get_config_dir(entry));
+        }
+    }
+
+    if (env != NULL && env[0] != '\0')
+        g_strv_builder_add(dirs, env);
+    home = g_build_filename(g_get_home_dir(), ".claude", NULL);
+    g_strv_builder_add(dirs, home);
+
+    return g_strv_builder_end(dirs);
+}
+
+/*
+ * load_conversation_history:
+ *
+ * The transcript @ai_session_id left in the first of @claude_dirs that has
+ * it, as the chat page's JSON.
+ */
 static gchar *
-load_conversation_history(const gchar *workspace,
-                          const gchar *ai_session_id)
+load_conversation_history(const gchar         *workspace,
+                          const gchar * const *claude_dirs,
+                          const gchar         *ai_session_id)
 {
     g_autofree gchar *encoded_ws = NULL;
-    g_autofree gchar *projects_dir = NULL;
-    g_autofree gchar *jsonl_path = NULL;
     g_autofree gchar *jsonl_name = NULL;
     g_autofree gchar *contents = NULL;
     gchar **lines;
@@ -504,28 +580,21 @@ load_conversation_history(const gchar *workspace,
         return g_strdup("[]");
     }
 
-    /* Encode workspace path: /var/home/zach/foo -> -var-home-zach-foo */
-    {
-        GString *enc;
-        const gchar *p;
-
-        enc = g_string_new(NULL);
-        for (p = workspace; *p != '\0'; p++) {
-            if (*p == '/')
-                g_string_append_c(enc, '-');
-            else
-                g_string_append_c(enc, *p);
-        }
-        encoded_ws = g_string_free(enc, FALSE);
-    }
-
-    projects_dir = g_build_filename(g_get_home_dir(),
-                                     ".claude", "projects",
-                                     encoded_ws, NULL);
+    /*
+     * Claude Code files a project under its path with every '/', '.' and
+     * '_' made '-', as ai-glib's session reader also has it.
+     */
+    encoded_ws = g_canonicalize_filename(workspace, NULL);
+    g_strdelimit(encoded_ws, "/._", '-');
     jsonl_name = g_strdup_printf("%s.jsonl", ai_session_id);
-    jsonl_path = g_build_filename(projects_dir, jsonl_name, NULL);
 
-    if (!g_file_get_contents(jsonl_path, &contents, NULL, NULL))
+    for (i = 0; contents == NULL && claude_dirs[i] != NULL; i++) {
+        g_autofree gchar *path = g_build_filename(
+            claude_dirs[i], "projects", encoded_ws, jsonl_name, NULL);
+
+        g_file_get_contents(path, &contents, NULL, NULL);
+    }
+    if (contents == NULL)
         return g_strdup("[]");
 
     b = json_builder_new();
@@ -726,26 +795,9 @@ handle_api_stats(
         active_sessions = lc_session_manager_get_count(
             self->session_manager);
 
-    if (self->database != NULL) {
-        {
-            GPtrArray *msgs;
-            msgs = lc_database_load_messages(self->database, NULL);
-            if (msgs != NULL) {
-                total_messages = (gint64)msgs->len;
-                g_ptr_array_unref(msgs);
-            }
-        }
-
-        {
-            GPtrArray *entries;
-            entries = lc_database_query_audit(self->database,
-                                              NULL, NULL, NULL, 0, 0, NULL);
-            if (entries != NULL) {
-                audit_entries = (gint64)entries->len;
-                g_ptr_array_unref(entries);
-            }
-        }
-    }
+    if (self->database != NULL)
+        lc_database_count_rows(self->database, &total_messages,
+                               &audit_entries, NULL);
 
     b = json_builder_new();
     json_builder_begin_object(b);
@@ -1215,7 +1267,9 @@ load_history_thread(
     (void)source_obj;
     (void)cancellable;
 
-    history = load_conversation_history(hd->workspace, hd->ai_session_id);
+    history = load_conversation_history(
+        hd->workspace, (const gchar * const *)hd->claude_dirs,
+        hd->ai_session_id);
     g_task_return_pointer(task, history, g_free);
 }
 
@@ -1247,6 +1301,7 @@ load_history_done(
 
     dash_release(hd->msg, &hd->gone);
     g_free(hd->workspace);
+    g_strfreev(hd->claude_dirs);
     g_free(hd->ai_session_id);
     g_slice_free(DashboardHistoryData, hd);
 }
@@ -1257,8 +1312,8 @@ load_history_done(
  */
 static void
 dispatch_history_async(
+    LcDashboard       *self,
     SoupServerMessage *msg,
-    const gchar       *workspace,
     const gchar       *ai_session_id
 ){
     DashboardHistoryData *hd;
@@ -1266,7 +1321,8 @@ dispatch_history_async(
 
     hd = g_slice_new0(DashboardHistoryData);
     hd->msg           = dash_hold(msg, &hd->gone);
-    hd->workspace     = g_strdup(workspace);
+    hd->workspace     = g_strdup(self->workspace);
+    hd->claude_dirs   = claude_config_dirs(self);
     hd->ai_session_id = g_strdup(ai_session_id);
 
     task = g_task_new(NULL, NULL, load_history_done, hd);
@@ -1327,14 +1383,14 @@ handle_api_chat_history(
             /* Dispatch async before unreffing -- ai_session_id is
              * borrowed from the GPtrArray, but dispatch_history_async
              * copies it via g_strdup. */
-            dispatch_history_async(msg, self->workspace, ai_session_id);
+            dispatch_history_async(self, msg, ai_session_id);
             g_ptr_array_unref(sessions);
             return;
         }
     }
 
     /* Common path: ai_session_id found in session manager or NULL */
-    dispatch_history_async(msg, self->workspace, ai_session_id);
+    dispatch_history_async(self, msg, ai_session_id);
 }
 
 /*

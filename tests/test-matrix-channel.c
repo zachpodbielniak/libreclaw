@@ -24,6 +24,7 @@
 
 #include "libreclaw.h"
 #include "channel/lc-matrix-channel-private.h"
+#include "channel/lc-mention-pill-private.h"
 #include <json-glib/json-glib.h>
 #include <libsoup/soup.h>
 #include <glib/gstdio.h>
@@ -1801,6 +1802,10 @@ typedef struct {
     GQueue       *sync_queue;      /* /sync bodies to answer first, in order */
     GHashTable   *events;          /* event id -> MockEvent */
     guint         event_hits;      /* GET .../event/... */
+    GQueue       *messages_queue;  /* GET .../messages answers, in order
+                                    * ("" answers 503); empty: no events */
+    GPtrArray    *messages_asked;  /* "room from to dir" of each */
+    const gchar  *messages_down;   /* rooms, by part of their id, always 503 */
     guint         sync_hold_ms;    /* hold an idle /sync this long */
     guint         download_hits;   /* GET /_matrix/client/v1/media/download */
     guint         download_delay_ms;
@@ -2155,6 +2160,34 @@ mock_server_room_event_cb(
         return;
     }
 
+    /* GET .../messages: the gap of a limited timeline (VENTURE #1001). */
+    if (g_strcmp0(method, "GET") == 0 && path != NULL &&
+        g_str_has_suffix(path, "/messages")) {
+        g_autofree gchar *room_id = mock_room_id_from_path(path);
+        g_autofree gchar *page = NULL;
+        gboolean down;
+
+        g_mutex_lock(&mock->lock);
+        g_ptr_array_add(mock->messages_asked, g_strdup_printf(
+            "%s %s %s %s", room_id,
+            (const gchar *)g_hash_table_lookup(query, "from"),
+            (const gchar *)g_hash_table_lookup(query, "to"),
+            (const gchar *)g_hash_table_lookup(query, "dir")));
+        page = room_id != NULL && mock->messages_down != NULL &&
+               strstr(room_id, mock->messages_down) != NULL
+            ? g_strdup("") : g_queue_pop_head(mock->messages_queue);
+        g_mutex_unlock(&mock->lock);
+        down = page != NULL && *page == '\0';
+        if (page == NULL || down) {
+            g_free(page);
+            page = g_strdup(down ? "{}" : "{\"chunk\":[]}");
+        }
+        soup_server_message_set_status(msg, down ? 503 : 200, NULL);
+        soup_server_message_set_response(
+            msg, "application/json", SOUP_MEMORY_COPY, page, strlen(page));
+        return;
+    }
+
     /* GET .../event/{id}: the replied-to event (VENTURE #298). */
     if (g_strcmp0(method, "GET") == 0 && path != NULL &&
         strstr(path, "/event/") != NULL) {
@@ -2345,6 +2378,8 @@ mock_matrix_server_new(void)
     mock = g_new0(MockMatrixServer, 1);
     g_mutex_init(&mock->lock);
     mock->sync_queue = g_queue_new();
+    mock->messages_queue = g_queue_new();
+    mock->messages_asked = g_ptr_array_new_with_free_func(g_free);
     mock->events = g_hash_table_new_full(
         g_str_hash, g_str_equal, g_free, (GDestroyNotify)mock_event_free);
     mock->server = soup_server_new(NULL, NULL);
@@ -2457,6 +2492,8 @@ mock_matrix_server_free(MockMatrixServer *mock)
     g_clear_object(&mock->server);
     g_clear_pointer(&mock->context, g_main_context_unref);
     g_queue_free_full(mock->sync_queue, g_free);
+    g_queue_free_full(mock->messages_queue, g_free);
+    g_ptr_array_unref(mock->messages_asked);
     g_clear_pointer(&mock->events, g_hash_table_unref);
     g_mutex_clear(&mock->lock);
     g_clear_pointer(&mock->last_sync_token, g_free);
@@ -5797,6 +5834,205 @@ test_media_redirect_chain_bounded(void)
     g_rmdir(dir);
 }
 
+/* ========================================================================= */
+/* /matrix-channel/gap (VENTURE #1001)                                       */
+/* ========================================================================= */
+
+/* A room whose timeline was cut at PREV: only EVENTS came with the sync. */
+#define GAP_ROOM(ROOM, PREV, EVENTS) \
+    "\"" ROOM "\":{\"timeline\":{\"limited\":true,\"prev_batch\":\"" PREV "\"," \
+    "\"events\":[" EVENTS "]}}"
+
+#define GAP_OWN_JOIN \
+    "{\"type\":\"m.room.member\",\"event_id\":\"$join\",\"sender\":\"@bot:x\"," \
+    "\"state_key\":\"@bot:x\",\"content\":{\"membership\":\"join\"}}"
+
+static gchar *
+gap_asked(MockMatrixServer *mock)
+{
+    gchar *asked;
+
+    g_mutex_lock(&mock->lock);
+    g_ptr_array_add(mock->messages_asked, NULL);
+    asked = g_strjoinv(",", (gchar **)mock->messages_asked->pdata);
+    g_ptr_array_set_size(mock->messages_asked, mock->messages_asked->len - 1);
+    g_mutex_unlock(&mock->lock);
+    return asked;
+}
+
+/*
+ * A sync that says `limited` skipped messages.  They are read back over
+ * two pages and handed on, oldest first and before the ones that came
+ * with the sync; a server still answering 503 is asked again, and a
+ * room with nothing missing is not asked about.
+ */
+static void
+test_limited_timeline_is_read_back(void)
+{
+    MockMatrixServer *mock = rx298_server();
+    Rx298Log log = { g_ptr_array_new_with_free_func(g_free), 0, 0, 0 };
+    g_autofree gchar *asked = NULL;
+    g_autofree gchar *said = NULL;
+    LcMatrixChannel *ch;
+    const gchar *sync = RX298_SYNC("b2",
+        GAP_ROOM("!a:x", "p1", RX298_PLAIN("$m4", "four")) ","
+        RX298_ROOM("!b:x", RX298_PLAIN("$n1", "other")));
+
+    /* Once for the 503, once for the retry from the same token. */
+    rx298_queue_sync(mock, sync);
+    rx298_queue_sync(mock, sync);
+    g_queue_push_tail(mock->messages_queue, g_strdup(""));
+    g_queue_push_tail(mock->messages_queue, g_strdup(
+        "{\"chunk\":[" RX298_PLAIN("$m3", "three") ","
+        RX298_PLAIN("$m2", "two") "],\"end\":\"p2\"}"));
+    g_queue_push_tail(mock->messages_queue, g_strdup(
+        "{\"chunk\":[" RX298_PLAIN("$m1", "one") "]}"));
+
+    ch = rx298_channel(mock, &log, NULL);
+    WAIT_UNTIL(log.log->len >= 5, 10000);
+    drain_main_loop(300);
+
+    asked = gap_asked(mock);
+    g_assert_cmpstr(asked, ==,
+                    "!a:x p1 b1 b,!a:x p1 b1 b,!a:x p2 b1 b");
+    g_ptr_array_add(log.log, NULL);
+    said = g_strjoinv(",", (gchar **)log.log->pdata);
+    g_assert_cmpstr(said, ==,
+                    "!a:x|one,!a:x|two,!a:x|three,!a:x|four,!b:x|other");
+
+    rx298_stop(ch, mock);
+    g_ptr_array_unref(log.log);
+}
+
+/*
+ * Two rooms with a gap, and a /messages that never works for one of them,
+ * or for either: the count of failures is the sync's.  A page that worked
+ * and a room given up each cleared it, and the channel went back to the
+ * same sync for ever and delivered nothing.
+ */
+static void
+test_a_gap_that_cannot_be_read_ends(gconstpointer data)
+{
+    MockMatrixServer *mock = rx298_server();
+    Rx298Log log = { g_ptr_array_new_with_free_func(g_free), 0, 0, 0 };
+    g_autofree gchar *said = NULL;
+    LcMatrixChannel *ch;
+    const gchar *sync = RX298_SYNC("b2",
+        GAP_ROOM("!a:x", "p1", RX298_PLAIN("$m1", "one")) ","
+        GAP_ROOM("!b:x", "p2", RX298_PLAIN("$n1", "other")));
+    guint i;
+
+    /* What could not be read is warned about. */
+    g_log_set_always_fatal(G_LOG_LEVEL_ERROR | G_LOG_LEVEL_CRITICAL);
+    mock->messages_down = data;
+    for (i = 0; i < 4; i++)
+        rx298_queue_sync(mock, sync);
+
+    ch = rx298_channel(mock, &log, NULL);
+    WAIT_UNTIL(log.log->len >= 2, 15000);
+    g_ptr_array_add(log.log, NULL);
+    said = g_strjoinv(",", (gchar **)log.log->pdata);
+    g_assert_cmpstr(said, ==, "!a:x|one,!b:x|other");
+
+    rx298_stop(ch, mock);
+    g_ptr_array_unref(log.log);
+}
+
+/* What was said before the agent joined is not a gap. */
+static void
+test_a_new_room_is_not_read_back(void)
+{
+    MockMatrixServer *mock = rx298_server();
+    Rx298Log log = { g_ptr_array_new_with_free_func(g_free), 0, 0, 0 };
+    g_autofree gchar *asked = NULL;
+    LcMatrixChannel *ch;
+
+    rx298_queue_sync(mock, RX298_SYNC("b2",
+        GAP_ROOM("!a:x", "p1",
+                 GAP_OWN_JOIN "," RX298_PLAIN("$m1", "welcome"))));
+    ch = rx298_channel(mock, &log, NULL);
+    WAIT_UNTIL(log.log->len >= 1, 10000);
+
+    asked = gap_asked(mock);
+    g_assert_cmpstr(asked, ==, "");
+    rx298_stop(ch, mock);
+    g_ptr_array_unref(log.log);
+}
+
+/*
+ * An edit is an m.room.message with a "* text" fallback; it ran the
+ * request it corrected a second time.
+ */
+static void
+test_an_edit_is_not_a_message(void)
+{
+    guint received = 0;
+    g_autoptr(LcMatrixChannel) ch = inbound_channel(&received);
+    g_autoptr(JsonNode) events = json_from_string(
+        "[" RX298_PLAIN("$one", "delpoy it") ","
+        "{\"type\":\"m.room.message\",\"event_id\":\"$two\","
+        "\"sender\":\"@ann:x\",\"content\":{\"msgtype\":\"m.text\","
+        "\"body\":\"* deploy it\",\"m.new_content\":{\"msgtype\":\"m.text\","
+        "\"body\":\"deploy it\"},\"m.relates_to\":{\"rel_type\":\"m.replace\","
+        "\"event_id\":\"$one\"}}}]", NULL);
+
+    lc_matrix_channel_process_timeline(ch, "!a:x",
+                                       json_node_get_array(events));
+    g_assert_cmpuint(received, ==, 1);
+}
+
+
+/*
+ * A pill replaces exactly the mention, whatever comes before it, and shows
+ * a display name as text (VENTURE #1002).  \xc4\xb0 is a capital I with a
+ * dot, one byte longer in lower case; \xe1\xba\x9e is a capital sharp s,
+ * one byte shorter.
+ */
+static void
+test_pills(void)
+{
+    static const struct {
+        const gchar *html;
+        const gchar *want;
+    } cases[] = {
+        { "<p>hi @Zoe Q, ok</p>",
+          "<p>hi <a href=\"https://matrix.to/#/@zoe:h.example\">Zoe Q</a>,"
+          " ok</p>" },
+        { "<p>\xc4\xb0\xc4\xb0 @zoe q, ok</p>",
+          "<p>\xc4\xb0\xc4\xb0 <a href=\"https://matrix.to/#/@zoe:h.example\">"
+          "Zoe Q</a>, ok</p>" },
+        { "<p>\xe1\xba\x9e @zoe:h.example ok</p>",
+          "<p>\xe1\xba\x9e <a href=\"https://matrix.to/#/@zoe:h.example\">"
+          "Zoe Q</a> ok</p>" },
+        { "<p>@A &lt;b&gt; &amp; O'C!</p>",
+          "<p><a href=\"https://matrix.to/#/@amp:h.example\">"
+          "A &lt;b&gt; &amp; O'C</a>!</p>" },
+        { "<p>@zoes and @zoe later</p>", "<p>@zoes and @zoe later</p>" },
+        { "<p>@NoName.</p>",
+          "<p><a href=\"https://matrix.to/#/@noname:h.example\">noname</a>."
+          "</p>" }
+    };
+    g_autoptr(GPtrArray) mentions = g_ptr_array_new();
+    g_autoptr(GHashTable) names = g_hash_table_new(g_str_hash, g_str_equal);
+    guint i;
+
+    g_ptr_array_add(mentions, (gpointer)"@zoe:h.example");
+    g_ptr_array_add(mentions, (gpointer)"@amp:h.example");
+    g_ptr_array_add(mentions, (gpointer)"@noname:h.example");
+    g_ptr_array_add(mentions, (gpointer)"@zoe:h.example");
+    g_hash_table_insert(names, (gpointer)"@zoe:h.example", (gpointer)"Zoe Q");
+    g_hash_table_insert(names, (gpointer)"@amp:h.example",
+                        (gpointer)"A <b> & O'C");
+
+    for (i = 0; i < G_N_ELEMENTS(cases); i++) {
+        g_autofree gchar *got = lc_mention_pill_inject(cases[i].html,
+                                                       mentions, names);
+
+        g_assert_cmpstr(got, ==, cases[i].want);
+    }
+    g_assert_null(lc_mention_pill_inject(NULL, mentions, names));
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -6155,6 +6391,21 @@ main(int argc, char *argv[])
                     test_media_redirect_chain_followed);
     g_test_add_func("/matrix-channel/media/redirect-chain-bounded",
                     test_media_redirect_chain_bounded);
+
+    g_test_add_func("/matrix-channel/gap/read-back",
+                    test_limited_timeline_is_read_back);
+    g_test_add_data_func("/matrix-channel/gap/one-room-never-read",
+                         "!a", test_a_gap_that_cannot_be_read_ends);
+    g_test_add_data_func("/matrix-channel/gap/other-room-never-read",
+                         "!b", test_a_gap_that_cannot_be_read_ends);
+    g_test_add_data_func("/matrix-channel/gap/no-room-ever-read",
+                         "!", test_a_gap_that_cannot_be_read_ends);
+    g_test_add_func("/matrix-channel/gap/not-before-the-join",
+                    test_a_new_room_is_not_read_back);
+    g_test_add_func("/matrix-channel/inbound/an-edit-is-not-a-message",
+                    test_an_edit_is_not_a_message);
+
+    g_test_add_func("/matrix-channel/pills", test_pills);
 
     return g_test_run();
 }

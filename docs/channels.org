@@ -222,6 +222,10 @@ Two bots in one room answer each other until something stops them: every reply i
 
 Without =bot_users= nothing is limited: LibreClaw cannot tell a bot from a person by its Matrix id, so the accounts have to be named. clawtilla fills the list in for a fleet's own agents.
 
+*** Missed Messages and Edits
+- *After an outage the gap is read back* (VENTURE #1001).  A =/sync= carries only a room's newest events and says =limited= when it left some out.  LibreClaw reads the ones in between with =/messages= before it handles the sync, and answers them in the room's order: at most 200 per room, after which a warning says that older ones were skipped.  A homeserver that is still coming back is asked again, from the same place.  After three failures for one sync, whichever rooms they were for, the sync is answered without what could not be read, with the same warning.  The first sync, and the history of a room the agent has just joined, are not read back.
+- *An edit is not a message.*  Somebody correcting a typo sends an =m.room.message= whose relation is =m.replace=; it does not start a second turn for the same request.
+
 *** Reactions (Since 0.32.0)
 Matrix reactions are =m.reaction= events with an =m.annotation= relation (the reacted-to event id and the emoji as =key=); taking one back is a redaction of that event. The channel:
 
@@ -376,12 +380,12 @@ channels:
 |--------------------------+---------+------------------+-------------------+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | =enabled=                | boolean | no               | =false=           | Enable the email channel                                                                                                                                                                                   |
 | =imap_host=              | string  | yes (if enabled) | ---               | IMAP server hostname                                                                                                                                                                                       |
-| =imap_port=              | integer | no               | =993=             | IMAP server port                                                                                                                                                                                           |
+| =imap_port=              | integer | no               | =993=             | IMAP server port. =993= is TLS from the first byte; any other port must offer STARTTLS. See [[#email-tls][TLS]] |
 | =imap_credentials_file=  | string  | yes (if enabled) | ---               | Path to IMAP credentials JSON                                                                                                                                                                              |
 | =folders=                | list    | no               | =["INBOX"]=       | IMAP folders to monitor                                                                                                                                                                                    |
 | =poll_interval_seconds=  | integer | no               | =30=              | Polling interval for folders                                                                                                                                                                               |
 | =smtp_host=              | string  | yes (if enabled) | ---               | SMTP server hostname                                                                                                                                                                                       |
-| =smtp_port=              | integer | no               | =587=             | SMTP server port                                                                                                                                                                                           |
+| =smtp_port=              | integer | no               | =587=             | SMTP server port. =465= is TLS from the first byte; any other port must offer STARTTLS. See [[#email-tls][TLS]] |
 | =smtp_credentials_file=  | string  | yes (if enabled) | ---               | Path to SMTP credentials JSON                                                                                                                                                                              |
 | =from_address=           | string  | yes (if enabled) | ---               | Email address to send from                                                                                                                                                                                 |
 | =reply_mode=             | string  | no               | =reply-to-sender= | How to route AI responses: =off=, =reply-to-sender=, =fixed-address=                                                                                                                                       |
@@ -389,7 +393,7 @@ channels:
 | =allowed_senders=        | list    | *yes*            | ---               | Allowed sender patterns (domain prefixes or full addresses)                                                                                                                                                |
 | =require_dmarc=          | boolean | no               | =true=            | (Since 0.44.0, VENTURE #714) Trust an allowed sender --- commands, =$OVERRIDE=, the guardian allowlist --- only after a DMARC pass for the From domain reported by =trusted_authserv_id=. Without one the sender is still answered, untrusted. =false= trusts every allowed sender, as before 0.44.0. See [[#email-sender-authentication][Sender authentication]] |
 | =trusted_authserv_id=    | string  | no               | ---               | (Since 0.44.0, VENTURE #714) The authserv-id your own MTA writes at the start of its =Authentication-Results= header (e.g. =mx.company.com=). Unset with =require_dmarc= on: no email sender is trusted, said once at start |
-| =attachment_dir=         | string  | no               | =attachments=     | Directory for saved attachments                                                                                                                                                                            |
+| =attachment_dir=         | string  | no               | =attachments=     | Directory for saved attachments: relative to the workspace, absolute, or under =~/= |
 | =max_email_size=         | integer | no               | =10485760=        | Maximum body size in bytes. (Since 0.45.0, VENTURE #830) A message the server reports as larger is delivered without its body, which is never fetched; a body that turns out larger anyway is cut to this size with a note. =0= is no limit |
 | =html_handling=          | string  | no               | =raw-text=        | How to handle HTML: =raw-text=, =raw-html=, =convert=                                                                                                                                                      |
 | =html_converter_command= | string  | no               | ---               | Command for HTML conversion (e.g., =w3m -T text/html=)                                                                                                                                                     |
@@ -398,9 +402,11 @@ channels:
 *** How It Works
 1. *Receiving emails*: The channel connects to the IMAP server and monitors the configured folders for new messages. It uses IDLE when available, falling back to polling at the configured interval.
 
+   The first poll of a folder reads its unread mail; later ones read what arrived after the last message read (its UID).  Since 0.47.0 (VENTURE #1002): a message that cannot be fetched is asked for again at the next poll, and the ones after it wait, for three polls; then a warning names it and reading goes on without it.  A folder the server numbers anew (another =UIDVALIDITY=: the mailbox was made again or restored) starts over with its unread mail.  A message over =max_email_size= is marked read like any other, so a restart does not deliver it again.
+
 2. *Security filtering*: Only emails from senders matching =allowed_senders= are processed. This is critical for preventing prompt injection attacks. The allowlist decides who is *answered*; whether the sender is *trusted* is decided apart, by DMARC (see [[#email-sender-authentication][Sender authentication]]).
 
-3. *Email parsing*: The email subject becomes message context, and the body (processed according to =html_handling=) becomes the message content passed to the AI.
+3. *Email parsing*: The email subject becomes message context, and the body becomes the message content passed to the AI.  Since 0.47.0 (VENTURE #1001) both are decoded: encoded words, base64 and quoted-printable, and the character set, into UTF-8.  Of a =multipart/alternative= the plain text is used when there is some, else the richest form that gives text; the text parts of any other multipart follow one another, and an attached message is read with its From, Date and Subject above it.  HTML goes through =html_handling=.  Before 0.47.0 the agent was given the raw source.
 
 4. *Sending responses*: Based on =reply_mode=:
 
@@ -408,9 +414,26 @@ channels:
    - =reply-to-sender=: Reply to the original sender (only if they are in =allowed_senders=)
    - =fixed-address=: Always reply to =output_address=
 
-5. *Attachments*: Email attachments are downloaded and saved to the configured =attachment_dir= (relative to the workspace).
+5. *Attachments*: Email attachments are saved to the configured =attachment_dir= (relative to the workspace), and the agent is given each file's path, name, type and size.  A file is created anew, readable by this user only, under the last component of the name the sender gave; when that name is taken a random prefix is added, so nothing is overwritten.  A message over =max_email_size= is not fetched, its attachments included.  Nothing deletes the files.  (Documented before, and done since 0.47.0.)
 
 6. *Thread replies* (when =thread_replies: true=): The channel fetches the original email body alongside the headers. When replying, the subject is prefixed with "Re:" (unless already present), the original body is quoted below the AI response with a separator line, and the outgoing email includes =In-Reply-To= and =References= headers pointing to the original =Message-ID=. This lets mail clients (Thunderbird, Apple Mail, Gmail, etc.) group messages into conversations.
+
+*** TLS
+:PROPERTIES:
+:CUSTOM_ID: email-tls
+:END:
+
+Since 0.47.0 (VENTURE #997).  A password goes to a mail server only over TLS, and only after the server's certificate was checked: it leads to a certificate authority in the system's trust store, is in date, and names =imap_host= or =smtp_host=.  A server that offers no TLS, or whose certificate does not check, is refused before the login, and the error says which of the two it was.
+
+- Port 993 (IMAP) and 465 (SMTP) are TLS from the first byte.  Every other port starts plain and must accept STARTTLS.
+- The exception is a loopback host, written as =localhost= or as a loopback address: its certificate is not checked, and on a port other than 143 and 587 it needs no TLS.  That is what a bridge or a tunnel on the same machine needs.
+- A server with a certificate of a private authority needs that authority in the system's trust store.  On Fedora: the file in =/etc/pki/ca-trust/source/anchors/=, then =update-ca-trust=.
+- A server on another machine that has no TLS at all is reached through a tunnel to a loopback port.
+
+*** When the server cannot be reached
+Since 0.47.0 (VENTURE #1001) the channel reports itself connected once it has logged in to the IMAP server, not before.  While a login fails --- a wrong password, an unreadable credentials file, no server --- the channel is not connected, a warning in the log gives the reason (once for each different reason), and it tries again every =poll_interval_seconds=.  The credentials files are read at each attempt, so correcting one needs no restart.
+
+Replies are sent one at a time, in order, on a worker thread (VENTURE #1000): a slow SMTP server delays the mail and nothing else.  One connect, read or write waits 30 seconds at most.  A disconnect completes once the replies already handed over have been sent.
 
 *** Sender authentication
 :PROPERTIES:

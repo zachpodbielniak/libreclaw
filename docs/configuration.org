@@ -240,6 +240,8 @@ ai:
   model: "opus"
 #+end_src
 
+A model is required: =ai.model=, or =model= on the default entry of =ai.providers=.  Without one libreclaw stops with an error that says so (VENTURE #1002); it used to start an agent that could answer nobody.
+
 *** Named Providers (=ai.providers=)
 For multi-provider setups, use =ai.providers= --- a list of named provider configurations. Each entry can use a different CLI backend and model. The first entry (or the one named in =ai.default=) becomes the default provider.
 
@@ -1030,12 +1032,12 @@ Provides IMAP/SMTP email integration for receiving and sending emails. See [[fil
 |--------------------------+-----------------+------------------+-------------------+----------------------------------------------------------------------------------------------------------------------------------------------|
 | =enabled=                | boolean         | no               | =false=           | Enable or disable the email channel.                                                                                                         |
 | =imap_host=              | string          | yes (if enabled) | ---               | IMAP server hostname.                                                                                                                        |
-| =imap_port=              | integer         | no               | =993=             | IMAP server port.                                                                                                                            |
+| =imap_port=              | integer         | no               | =993=             | IMAP server port. =993= is TLS at once, any other must offer STARTTLS; the certificate is checked (see [[file:channels.org::#email-tls][TLS]]). |
 | =imap_credentials_file=  | string          | yes (if enabled) | ---               | Path to JSON credentials file.                                                                                                               |
 | =folders=                | list of strings | no               | =["INBOX"]=       | IMAP folders to monitor.                                                                                                                     |
 | =poll_interval_seconds=  | integer         | no               | =30=              | Polling interval in seconds.                                                                                                                 |
 | =smtp_host=              | string          | yes (if enabled) | ---               | SMTP server hostname.                                                                                                                        |
-| =smtp_port=              | integer         | no               | =587=             | SMTP server port.                                                                                                                            |
+| =smtp_port=              | integer         | no               | =587=             | SMTP server port. =465= is TLS at once, any other must offer STARTTLS; the certificate is checked (see [[file:channels.org::#email-tls][TLS]]). |
 | =smtp_credentials_file=  | string          | yes (if enabled) | ---               | Path to JSON credentials file.                                                                                                               |
 | =from_address=           | string          | yes (if enabled) | ---               | Email address to send from.                                                                                                                  |
 | =reply_mode=             | string          | no               | =reply-to-sender= | Response routing: =off=, =reply-to-sender=, =fixed-address=.                                                                                 |
@@ -1043,15 +1045,16 @@ Provides IMAP/SMTP email integration for receiving and sending emails. See [[fil
 | =allowed_senders=        | list of strings | *yes*            | ---               | Allowed sender patterns: =@domain= (that domain and its subdomains, since 0.45.0 never a domain merely ending in the same letters) or a whole address, both without regard to case. |
 | =require_dmarc=          | boolean         | no               | =true=            | (Since 0.44.0) Trust an allowed sender (commands, =$OVERRIDE=, guardian allowlist) only after a DMARC pass for the From domain reported by =trusted_authserv_id=; otherwise answered untrusted. =false= trusts every allowed sender. See [[file:channels.org::#email-sender-authentication][Sender authentication]]. |
 | =trusted_authserv_id=    | string          | no               | ---               | (Since 0.44.0) The authserv-id your own MTA writes in =Authentication-Results=. Only the topmost such header is read. Unset with =require_dmarc= on: nobody is trusted. Sound only if every path into the mailbox passes that MTA and it strips incoming headers naming it (see [[file:channels.org::#email-sender-authentication][Sender authentication]]). |
-| =attachment_dir=         | string          | no               | =attachments=     | Directory for saved attachments.                                                                                                             |
+| =attachment_dir=         | string          | no               | =attachments=     | Directory for saved attachments: relative to the workspace, absolute, or under =~/=. |
 | =max_email_size=         | integer         | no               | =10485760=        | Maximum body size in bytes (since 0.45.0 enforced: a larger body is not fetched, or is cut). =0= is no limit.                                |
 | =html_handling=          | string          | no               | =raw-text=        | HTML handling: =raw-text=, =raw-html=, =convert=.                                                                                            |
 | =html_converter_command= | string          | no               | ---               | Command for HTML conversion (e.g., =w3m -T text/html=).                                                                                      |
 
 **** HTML handling
 
-An inbound message whose =Content-Type= says =text/html= is processed
-according to =html_handling=:
+An inbound message, or part of one, whose =Content-Type= says
+=text/html= is processed according to =html_handling=.  A message that
+also has a plain text form is read from that form and never gets here.
 
 | Value       | Behaviour                                                   |
 |-------------+-------------------------------------------------------------|
@@ -2023,6 +2026,8 @@ This does not authenticate anybody who can open a TCP connection to the port and
 | =/api/stats=    | GET    | JSON: =active_sessions=, =total_messages=, =pending_messages=, =audit_entries=, =uptime_seconds= |
 | =/api/sessions= | GET    | JSON array of active sessions                                                                    |
 | =/api/audit=    | GET    | JSON array of audit entries. Query params: =limit= (int), =action= (string filter).              |
+
+The chat page reads a session's history from Claude Code's own transcript: in the =config_dir= of the configured Claude Code logins (fallbacks included), then in =CLAUDE_CONFIG_DIR=, then in =~/.claude= (since 0.47.0, VENTURE #1002; it was only the last, and a workspace path with a =.= or =_= in it was never found).  The counts and totals on the other pages are added up by the database (=lc_database_count_rows()=, =lc_database_sum_token_usage()=).
 
 *** Example
 #+begin_src yaml

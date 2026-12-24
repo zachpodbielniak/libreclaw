@@ -6,6 +6,9 @@
 
 #include "libreclaw.h"
 
+#include <glib/gstdio.h>
+#include <string.h>
+
 /* ── LcApiKey tests ──────────────────────────────────────────────── */
 
 static void
@@ -172,6 +175,71 @@ test_api_alias_free_null(void)
 /* main                                                                      */
 /* ========================================================================= */
 
+/* ================================================================= */
+/* Loading keys                                                       */
+/* ================================================================= */
+
+static void
+on_warning(
+    const gchar    *domain,
+    GLogLevelFlags  level,
+    const gchar    *message,
+    gpointer        user_data
+){
+    (void)domain;
+    (void)level;
+    g_ptr_array_add(user_data, g_strdup(message));
+}
+
+/* A rate_limit that cannot be read leaves its key without one, so the
+ * operator is told, by both loaders (VENTURE #1002). */
+static void
+test_unreadable_rate_limit_is_reported(void)
+{
+    g_autofree gchar *dir = g_dir_make_tmp("lc-api-types-XXXXXX", NULL);
+    g_autofree gchar *path = g_build_filename(dir, "keys.yaml", NULL);
+    g_autoptr(GPtrArray) said = g_ptr_array_new_with_free_func(g_free);
+    LcChannelManager *channels = lc_channel_manager_new();
+    LcBridgeToolRegistry *registry = lc_bridge_tool_registry_new();
+    LcApiServer *api = lc_api_server_new(NULL, NULL, NULL, NULL, NULL, NULL,
+                                         NULL);
+    LcBridgeServer *bridge = lc_bridge_server_new(channels, registry);
+    GLogLevelFlags fatal;
+    guint handler;
+    guint i;
+
+    g_assert_true(g_file_set_contents(path,
+        "keys:\n"
+        "  - {name: none, key: a}\n"
+        "  - {name: good, key: b, rate_limit: 60/min}\n"
+        "  - {name: daily, key: c, rate_limit: 100/day}\n"
+        "  - {name: long, key: d, rate_limit: 60/minute}\n", -1, NULL));
+
+    fatal = g_log_set_always_fatal(G_LOG_FATAL_MASK);
+    handler = g_log_set_handler("LibreClaw", G_LOG_LEVEL_WARNING, on_warning,
+                                said);
+    g_assert_true(lc_api_server_load_credentials(api, path, NULL));
+    g_assert_true(lc_bridge_server_load_credentials(bridge, path, NULL));
+    g_log_remove_handler("LibreClaw", handler);
+    g_log_set_always_fatal(fatal);
+
+    g_assert_cmpuint(said->len, ==, 4);
+    for (i = 0; i < said->len; i++) {
+        const gchar *line = g_ptr_array_index(said, i);
+
+        g_assert_nonnull(strstr(line, i % 2 == 0 ? "'daily'" : "'long'"));
+        g_assert_nonnull(strstr(line, "NO limit"));
+        g_assert_nonnull(strstr(line, path));
+    }
+
+    g_object_unref(bridge);
+    g_object_unref(api);
+    lc_bridge_tool_registry_unref(registry);
+    g_object_unref(channels);
+    g_unlink(path);
+    g_rmdir(dir);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -200,6 +268,9 @@ main(int argc, char *argv[])
                     test_api_alias_nullable_room);
     g_test_add_func("/api-alias/free-null",
                     test_api_alias_free_null);
+
+    g_test_add_func("/api-types/unreadable-rate-limit-is-reported",
+                    test_unreadable_rate_limit_is_reported);
 
     return g_test_run();
 }

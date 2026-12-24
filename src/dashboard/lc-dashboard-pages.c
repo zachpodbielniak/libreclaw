@@ -129,8 +129,7 @@ page_overview(HtmxRequest *request, GHashTable *params, gpointer user_data)
     if (self->database != NULL && lc_database_is_open(self->database)) {
         g_autoptr(GPtrArray) rows = NULL;
 
-        rows = lc_database_query_token_usage(self->database, NULL, NULL,
-                                             0, 0, NULL);
+        rows = lc_database_sum_token_usage(self->database, NULL);
         if (rows != NULL) {
             guint i;
             for (i = 0; i < rows->len; i++) {
@@ -859,8 +858,8 @@ page_costs(HtmxRequest *request, GHashTable *params, gpointer user_data)
     GString              *body;
     g_autofree gchar     *page = NULL;
     g_autoptr(GPtrArray)  rows = NULL;
-    g_autoptr(GHashTable) by_model = NULL;
     gint64                total_cost = 0;
+    gint64                turns = 0;
 
     (void)request;
     (void)params;
@@ -876,8 +875,7 @@ page_costs(HtmxRequest *request, GHashTable *params, gpointer user_data)
         return html_response(g_steal_pointer(&page));
     }
 
-    rows = lc_database_query_token_usage(self->database, NULL, NULL,
-                                         0, 0, NULL);
+    rows = lc_database_sum_token_usage(self->database, NULL);
 
     if (rows == NULL || rows->len == 0) {
         g_autofree gchar *empty = lc_dash_empty_state(
@@ -888,30 +886,7 @@ page_costs(HtmxRequest *request, GHashTable *params, gpointer user_data)
             "Model", "Turns", "Input", "Output", "Cost", NULL
         };
         g_autofree gchar *open = NULL;
-        GHashTableIter    iter;
-        gpointer          k, v;
         guint             i;
-
-        by_model = g_hash_table_new_full(g_str_hash, g_str_equal,
-                                         g_free, g_free);
-
-        for (i = 0; i < rows->len; i++) {
-            LcDbTokenUsage *r = g_ptr_array_index(rows, i);
-            const gchar    *key = r->model != NULL ? r->model : "(unknown)";
-            gint64         *agg;
-
-            agg = g_hash_table_lookup(by_model, key);
-            if (agg == NULL) {
-                agg = g_new0(gint64, 4);
-                g_hash_table_insert(by_model, g_strdup(key), agg);
-            }
-            agg[0] += 1;                   /* turns  */
-            agg[1] += r->input_tokens;     /* input  */
-            agg[2] += r->output_tokens;    /* output */
-            agg[3] += r->cost_usd_micros;  /* cost   */
-
-            total_cost += r->cost_usd_micros;
-        }
 
         g_string_append(body,
             "<div class=\"panel\"><div class=\"panel-head\">"
@@ -920,19 +895,21 @@ page_costs(HtmxRequest *request, GHashTable *params, gpointer user_data)
         open = lc_dash_table_open(hdr);
         g_string_append(body, open);
 
-        g_hash_table_iter_init(&iter, by_model);
-        while (g_hash_table_iter_next(&iter, &k, &v)) {
-            gint64           *agg = v;
-            g_autofree gchar *model = lc_dash_escape((const gchar *)k);
-            g_autofree gchar *cost = fmt_usd(agg[3]);
+        for (i = 0; i < rows->len; i++) {
+            LcDbTokenUsage   *r = g_ptr_array_index(rows, i);
+            g_autofree gchar *model = lc_dash_escape(
+                r->model != NULL ? r->model : "(unknown)");
+            g_autofree gchar *cost = fmt_usd(r->cost_usd_micros);
 
+            turns += r->id;     /* how many turns this row adds up */
+            total_cost += r->cost_usd_micros;
             g_string_append_printf(body,
                 "<tr><td><code>%s</code></td>"
                 "<td class=\"right\">%" G_GINT64_FORMAT "</td>"
                 "<td class=\"right\">%" G_GINT64_FORMAT "</td>"
                 "<td class=\"right\">%" G_GINT64_FORMAT "</td>"
                 "<td class=\"right\">%s</td></tr>",
-                model, agg[0], agg[1], agg[2], cost);
+                model, r->id, r->input_tokens, r->output_tokens, cost);
         }
 
         g_string_append(body, "</tbody></table></div></div>");
@@ -946,7 +923,8 @@ page_costs(HtmxRequest *request, GHashTable *params, gpointer user_data)
                 "<div class=\"value\">%s</div></div>", total);
             g_string_append_printf(body,
                 "<div class=\"card\"><div class=\"label\">Turns</div>"
-                "<div class=\"value\">%u</div></div>", rows->len);
+                "<div class=\"value\">%" G_GINT64_FORMAT "</div></div>",
+                turns);
             g_string_append(body, "</div>");
 
             /* A zero total means one of two very different things. */

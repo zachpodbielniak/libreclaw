@@ -59,6 +59,7 @@
 
 #include "matrix/lc-matrix-glib-channel.h"
 #include "matrix/lc-matrix-glib-channel-private.h"
+#include "channel/lc-mention-pill-private.h"
 #include "matrix/lc-matrix-crypto-state.h"
 #include "util/lc-source.h"
 #include "util/lc-text-transform.h"
@@ -98,6 +99,20 @@ static guint create_wait_ms = CREATE_ROOM_LINK_WAIT_MS;
  * bounds its maps; a test lowers it. */
 static guint room_map_max = EVENT_MAP_MAX;
 
+/* A connect that failed is tried again after this long, doubled each
+ * time up to the bound (VENTURE #1000). */
+#define CONNECT_RETRY_MS           (5000)
+#define CONNECT_RETRY_MAX_MS       (300000)
+static guint connect_retry_ms = CONNECT_RETRY_MS;
+
+/* A gap in a room's timeline is read back in pages (VENTURE #1001). */
+#define GAP_PAGE_EVENTS            (50)
+#define GAP_MAX_PAGES              (4)
+#define GAP_MAX_FAILURES           (2)
+
+static void connect_retry_later(LcMatrixGlibChannel *self,
+                                const GError *error);
+static gboolean is_own_join(LcMatrixGlibChannel *self, MatrixEvent *event);
 static void lc_matrix_glib_channel_iface_init(LcChannelInterface *iface);
 static void lc_matrix_glib_channel_backend_init(LcMatrixBackendInterface *iface);
 static void lc_matrix_glib_channel_verifier_init(LcDeviceVerifierInterface *iface);
@@ -156,6 +171,8 @@ struct _LcMatrixGlibChannel
     LcChannelState       state;
     gboolean             connecting;
     guint                connect_gen;      /* bumped by every disconnect */
+    guint                retry_id;         /* lc_source token: connect again */
+    guint                retry_delay_ms;   /* the next wait; 0: the first */
     MatrixClient        *client;
     MatrixCryptoMachine *machine;
     MatrixSyncProvider  *provider;
@@ -168,6 +185,8 @@ struct _LcMatrixGlibChannel
     gulong               room_added_id;
     gulong               room_removed_id;
     gulong               sync_state_id;
+    gulong               session_invalid_id;
+    gulong               send_failed_id;
 
     /* room id -> RoomWatch */
     GHashTable          *watches;
@@ -389,9 +408,7 @@ static gboolean
 mention_token_in_body(
     const gchar *lower_body,
     const gchar *token,
-    gboolean     space_is_end,
-    gsize       *offset,
-    gsize       *pat_len
+    gboolean     space_is_end
 ){
     g_autofree gchar *pattern = NULL;
     g_autofree gchar *lower_pat = NULL;
@@ -411,10 +428,6 @@ mention_token_in_body(
         if (!space_is_end && g_ascii_isspace(next_ch))
             continue;
         if (next_ch == '\0' || !g_ascii_isalnum(next_ch)) {
-            if (offset != NULL)
-                *offset = (gsize)(pos - lower_body);
-            if (pat_len != NULL)
-                *pat_len = len;
             return TRUE;
         }
     }
@@ -432,102 +445,16 @@ user_mentioned_in(
     g_autofree gchar *localpart = NULL;
 
     if (display_name != NULL && display_name[0] != '\0' &&
-        mention_token_in_body(lower_body, display_name, TRUE, NULL, NULL))
+        mention_token_in_body(lower_body, display_name, TRUE))
         return TRUE;
 
     localpart = mxid_localpart(user_id);
     if (localpart != NULL &&
-        mention_token_in_body(lower_body, localpart, FALSE, NULL, NULL))
+        mention_token_in_body(lower_body, localpart, FALSE))
         return TRUE;
 
     return user_id != NULL &&
-           mention_token_in_body(lower_body, user_id, TRUE, NULL, NULL);
-}
-
-/*
- * inject_mention_pills:
- *
- * Replaces the first mention of each user in @html with a matrix.to
- * link.  Display name, then full id, then localpart; a longer token at
- * the same offset wins.  @names maps user id to this room's display name.
- */
-static gchar *
-inject_mention_pills(
-    const gchar *html,
-    GPtrArray   *mentions,
-    GHashTable  *names
-){
-    g_autoptr(GHashTable) seen = NULL;
-    gchar *result;
-    guint i;
-
-    if (html == NULL || mentions == NULL || mentions->len == 0)
-        return g_strdup(html);
-
-    result = g_strdup(html);
-    seen = g_hash_table_new(g_str_hash, g_str_equal);
-
-    for (i = 0; i < mentions->len; i++) {
-        const gchar *user_id = g_ptr_array_index(mentions, i);
-        const gchar *display_name = NULL;
-        const gchar *best_token = NULL;
-        g_autofree gchar *localpart = NULL;
-        g_autofree gchar *lower = NULL;
-        g_autofree gchar *pill = NULL;
-        g_autofree gchar *before = NULL;
-        gsize best_offset = 0;
-        gsize best_len = 0;
-        guint attempt;
-        gchar *joined;
-
-        /* A second pass would match inside the href already written. */
-        if (user_id == NULL || g_hash_table_contains(seen, user_id))
-            continue;
-        g_hash_table_add(seen, (gpointer)user_id);
-
-        if (names != NULL)
-            display_name = g_hash_table_lookup(names, user_id);
-        if (display_name != NULL && display_name[0] == '\0')
-            display_name = NULL;
-
-        localpart = mxid_localpart(user_id);
-        lower = g_utf8_strdown(result, -1);
-
-        for (attempt = 0; attempt < 3; attempt++) {
-            const gchar *token;
-            gsize offset;
-            gsize pat_len;
-
-            token = attempt == 0 ? display_name
-                  : attempt == 1 ? user_id : localpart;
-            if (token == NULL ||
-                !mention_token_in_body(lower, token, attempt != 2,
-                                       &offset, &pat_len))
-                continue;
-            if (best_token != NULL &&
-                (offset > best_offset ||
-                 (offset == best_offset && pat_len <= best_len)))
-                continue;
-
-            best_token  = token;
-            best_offset = offset;
-            best_len    = pat_len;
-        }
-
-        if (best_token == NULL)
-            continue;
-
-        pill = g_strdup_printf("<a href=\"https://matrix.to/#/%s\">%s</a>",
-                               user_id,
-                               display_name != NULL ? display_name : best_token);
-        before = g_strndup(result, best_offset);
-        joined = g_strconcat(before, pill, result + best_offset + best_len,
-                             NULL);
-        g_free(result);
-        result = joined;
-    }
-
-    return result;
+           mention_token_in_body(lower_body, user_id, TRUE);
 }
 
 /*
@@ -2459,7 +2386,31 @@ typedef struct {
     MatrixTimeline      *timeline; /* ref */
     gulong               handler;
     gulong               state_handler; /* on room: ::state-changed */
+
+    /* The newest event known, and a gap after it (VENTURE #1001): a sync
+     * that says `limited` drops the timeline and carries only the newest
+     * few.  What came with it, and after, is held until the rest is read. */
+    gchar               *last_id;
+    gchar               *gap_from;  /* last_id before the gap, or NULL */
+    gboolean             filling;   /* a page is being read */
+    guint                gap_pages;
+    guint                gap_failures;
+    GPtrArray           *held;      /* InItem, in order */
 } RoomWatch;
+
+/* The gap is over: forgets it and whatever it still held. */
+static void
+gap_clear(RoomWatch *watch)
+{
+    guint i;
+
+    g_clear_pointer(&watch->gap_from, g_free);
+    watch->gap_pages = 0;
+    watch->gap_failures = 0;
+    for (i = 0; i < watch->held->len; i++)
+        in_item_free(g_ptr_array_index(watch->held, i));
+    g_ptr_array_set_size(watch->held, 0);
+}
 
 static void
 room_watch_free(gpointer data)
@@ -2470,6 +2421,9 @@ room_watch_free(gpointer data)
         g_signal_handler_disconnect(watch->timeline, watch->handler);
     if (watch->state_handler != 0)
         g_signal_handler_disconnect(watch->room, watch->state_handler);
+    gap_clear(watch);
+    g_ptr_array_unref(watch->held);
+    g_free(watch->last_id);
     g_clear_object(&watch->timeline);
     g_clear_object(&watch->room);
     g_free(watch);
@@ -2481,8 +2435,10 @@ room_watch_free(gpointer data)
  * Appends at the end with nothing removed are new events; they wait in
  * the batch for ::synced.  A row replaced in place (removed == added) is
  * a re-announcement: a decryption, an edit, or a reaction aggregated on
- * it, which is where reactions are read.  Anything else -- history
- * prepended by back-pagination, a gap reset -- is not new and is left.
+ * it, which is where reactions are read.  Everything dropped, the
+ * newest known event with it, is a sync that skipped events: the gap is
+ * read back once the batch ends (gap_fill()).  Anything else -- history
+ * prepended by back-pagination -- is not new and is left.
  */
 static void
 on_timeline_changed(
@@ -2499,6 +2455,14 @@ on_timeline_changed(
 
     n = g_list_model_get_n_items(model);
 
+    if (removed > 0 && n == 0 && watch->last_id != NULL &&
+        watch->gap_from == NULL &&
+        matrix_timeline_lookup_event(watch->timeline, watch->last_id) == NULL)
+    {
+        watch->gap_from = g_strdup(watch->last_id);
+        return;
+    }
+
     if (removed == 0 && added > 0 && position + added == n) {
         const gchar *room_id = matrix_room_get_room_id(watch->room);
 
@@ -2508,6 +2472,8 @@ on_timeline_changed(
             if (matrix_event_is_local_echo(event))
                 continue;
             g_ptr_array_add(self->batch, in_item_new(self, room_id, event));
+            g_free(watch->last_id);
+            watch->last_id = g_strdup(matrix_event_get_event_id(event));
         }
         return;
     }
@@ -2566,6 +2532,7 @@ watch_room(
 ){
     RoomWatch *watch;
     const gchar *room_id;
+    guint i;
 
     room_id = matrix_room_get_room_id(room);
     if (room_id == NULL || g_hash_table_contains(self->watches, room_id))
@@ -2575,6 +2542,18 @@ watch_room(
     watch->self     = self;
     watch->room     = g_object_ref(room);
     watch->timeline = g_object_ref(matrix_room_get_timeline(room));
+    watch->held     = g_ptr_array_new();
+    /* What the store remembers of it: a gap may be the first thing the
+     * sync brings after a restart. */
+    for (i = g_list_model_get_n_items(G_LIST_MODEL(watch->timeline));
+         i > 0 && watch->last_id == NULL; i--)
+    {
+        g_autoptr(MatrixEvent) event =
+            g_list_model_get_item(G_LIST_MODEL(watch->timeline), i - 1);
+
+        if (!matrix_event_is_local_echo(event))
+            watch->last_id = g_strdup(matrix_event_get_event_id(event));
+    }
     watch->handler  = g_signal_connect(watch->timeline, "items-changed",
                                        G_CALLBACK(on_timeline_changed),
                                        watch);
@@ -2612,12 +2591,197 @@ on_room_removed(
     g_hash_table_remove(self->invite_seen, matrix_room_get_room_id(room));
 }
 
+/* ------------------------------------------------------------------------- */
+/* A gap in a room's timeline (VENTURE #1001)                                */
+/* ------------------------------------------------------------------------- */
+
+typedef struct {
+    GWeakRef  channel;
+    guint     epoch;     /* inbound_epoch when it was asked */
+    gchar    *room_id;
+} GapPage;
+
+static void
+gap_page_free(GapPage *page)
+{
+    g_weak_ref_clear(&page->channel);
+    g_free(page->room_id);
+    g_free(page);
+}
+
+/*
+ * gap_joined_since:
+ *
+ * Whether @event is the agent joining the room it was not in: what was
+ * said before is not the agent's to answer.  A new display name is a
+ * "join" too, over a join.
+ */
+static gboolean
+gap_joined_since(
+    LcMatrixGlibChannel *self,
+    MatrixEvent         *event
+){
+    JsonObject *unsigned_data;
+    JsonNode *before;
+
+    if (!is_own_join(self, event))
+        return FALSE;
+    unsigned_data = matrix_event_get_unsigned(event);
+    before = unsigned_data != NULL
+        ? json_object_get_member(unsigned_data, "prev_content") : NULL;
+    return before == NULL || !JSON_NODE_HOLDS_OBJECT(before) ||
+           g_strcmp0(json_object_get_string_member_with_default(
+                         json_node_get_object(before), "membership", NULL),
+                     "join") != 0;
+}
+
+/*
+ * gap_deliver:
+ * @whole: whether everything since the last event known was read
+ *
+ * Hands on what the gap held and what was read back, in the room's
+ * order: the timeline has both now.  Something held that is no longer in
+ * it (another gap came meanwhile) goes first.
+ */
+static void
+gap_deliver(
+    LcMatrixGlibChannel *self,
+    RoomWatch           *watch,
+    gboolean             whole
+){
+    GListModel *model = G_LIST_MODEL(watch->timeline);
+    g_autofree gchar *room_id = g_strdup(matrix_room_get_room_id(watch->room));
+    g_autoptr(GPtrArray) out = g_ptr_array_new();
+    guint first = 0;
+    guint cut = 0;
+    guint i;
+
+    if (!whole)
+        g_warning("matrix-glib: more was said in %s while the channel was "
+                  "away than could be read back; its older messages are "
+                  "skipped", room_id);
+
+    /* This room's part of a batch still being applied is in the timeline
+     * as well: it must not be handed on twice. */
+    for (i = 0; i < self->batch->len; ) {
+        InItem *item = g_ptr_array_index(self->batch, i);
+
+        if (strcmp(item->room_id, room_id) == 0)
+            g_ptr_array_add(watch->held,
+                            g_ptr_array_remove_index(self->batch, i));
+        else
+            i++;
+    }
+
+    for (i = 0; i < watch->held->len; i++) {
+        InItem *item = g_ptr_array_index(watch->held, i);
+
+        if (matrix_timeline_lookup_event(
+                watch->timeline, matrix_event_get_event_id(item->event))
+            == NULL)
+            g_ptr_array_add(out, in_item_new(self, room_id, item->event));
+    }
+    for (i = g_list_model_get_n_items(model); i > 0; i--) {
+        g_autoptr(MatrixEvent) event = g_list_model_get_item(model, i - 1);
+
+        if (g_strcmp0(matrix_event_get_event_id(event),
+                      watch->gap_from) == 0) {
+            first = i;
+            break;
+        }
+    }
+    for (i = first; i < g_list_model_get_n_items(model); i++) {
+        g_autoptr(MatrixEvent) event = g_list_model_get_item(model, i);
+
+        if (!matrix_event_is_local_echo(event))
+            g_ptr_array_add(out, in_item_new(self, room_id, event));
+    }
+    gap_clear(watch);
+
+    for (i = 0; i < out->len; i++) {
+        InItem *item = g_ptr_array_index(out, i);
+
+        if (gap_joined_since(self, item->event))
+            cut = i + 1;
+    }
+    for (i = 0; i < out->len; i++) {
+        InItem *item = g_ptr_array_index(out, i);
+
+        if (i < cut) {
+            in_item_free(item);
+            continue;
+        }
+        reactions_track(self, matrix_event_get_event_id(item->event));
+        queue_push(self, item);
+    }
+    room_drain(self, room_id);
+}
+
+static void gap_fill(LcMatrixGlibChannel *self, RoomWatch *watch);
+
+static void
+on_gap_page(
+    GObject      *source,
+    GAsyncResult *result,
+    gpointer      user_data
+){
+    GapPage *page = user_data;
+    g_autoptr(LcMatrixGlibChannel) self = g_weak_ref_get(&page->channel);
+    MatrixTimeline *timeline = MATRIX_TIMELINE(source);
+    g_autoptr(GError) error = NULL;
+    RoomWatch *watch = NULL;
+    gboolean ok;
+
+    ok = matrix_timeline_paginate_backwards_finish(timeline, result, &error);
+    if (self != NULL && page->epoch == self->inbound_epoch)
+        watch = g_hash_table_lookup(self->watches, page->room_id);
+    gap_page_free(page);
+    if (watch == NULL || watch->timeline != timeline || !watch->filling)
+        return;
+    watch->filling = FALSE;
+    if (watch->gap_from == NULL)
+        return;
+
+    if (!ok) {
+        g_debug("matrix-glib: missed messages not read: %s", error->message);
+        /* Asked again when the next batch ends; not for ever. */
+        if (++watch->gap_failures >= GAP_MAX_FAILURES)
+            gap_deliver(self, watch, FALSE);
+        return;
+    }
+    if (matrix_timeline_lookup_event(timeline, watch->gap_from) != NULL)
+        gap_deliver(self, watch, TRUE);
+    else if (++watch->gap_pages >= GAP_MAX_PAGES ||
+             !matrix_timeline_can_paginate_backwards(timeline))
+        gap_deliver(self, watch, FALSE);
+    else
+        gap_fill(self, watch);
+}
+
+/* Reads one more page of @watch's gap. */
+static void
+gap_fill(
+    LcMatrixGlibChannel *self,
+    RoomWatch           *watch
+){
+    GapPage *page = g_new0(GapPage, 1);
+
+    g_weak_ref_init(&page->channel, self);
+    page->epoch = self->inbound_epoch;
+    page->room_id = g_strdup(matrix_room_get_room_id(watch->room));
+    watch->filling = TRUE;
+    matrix_timeline_paginate_backwards_async(watch->timeline, GAP_PAGE_EVENTS,
+                                             self->inbound_cancellable,
+                                             on_gap_page, page);
+}
+
 /*
  * on_synced:
  *
  * A batch ended.  The initial sync is history: its events are dropped,
  * as the libsoup channel skips its first /sync.  Otherwise each event
- * joins its room's queue in order and every room it touched drains.
+ * joins its room's queue in order and every room it touched drains --
+ * but a room the batch left a gap in, whose events wait for the rest.
  */
 static void
 on_synced(
@@ -2628,14 +2792,32 @@ on_synced(
     LcMatrixGlibChannel *self = LC_MATRIX_GLIB_CHANNEL(user_data);
     g_autoptr(GPtrArray) items = NULL;
     g_autoptr(GHashTable) touched = NULL;
+    g_autoptr(GPtrArray) gaps = NULL;
     GHashTableIter iter;
     gpointer key;
+    gpointer value;
     guint i;
 
     (void)provider;
 
     items = g_steal_pointer(&self->batch);
     self->batch = g_ptr_array_new();
+
+    /* The gaps to fill; one before the agent's join, in the history of a
+     * first sync, or in a room nobody listens to is not one. */
+    gaps = g_ptr_array_new();
+    g_hash_table_iter_init(&iter, self->watches);
+    while (g_hash_table_iter_next(&iter, &key, &value)) {
+        RoomWatch *watch = value;
+
+        if (watch->gap_from == NULL)
+            continue;
+        if (initial || g_hash_table_contains(self->joining, key) ||
+            room_hearing(self, key) == HEARD_NO)
+            gap_clear(watch);
+        else
+            g_ptr_array_add(gaps, watch);
+    }
 
     /* A room just joined brings its history with the join (#478). */
     drop_before_own_join(self, items);
@@ -2659,10 +2841,22 @@ on_synced(
     touched = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
     for (i = 0; i < items->len; i++) {
         InItem *item = g_ptr_array_index(items, i);
+        RoomWatch *watch = g_hash_table_lookup(self->watches, item->room_id);
 
         reactions_track(self, matrix_event_get_event_id(item->event));
+        if (watch != NULL && watch->gap_from != NULL) {
+            g_ptr_array_add(watch->held, item);
+            continue;
+        }
         g_hash_table_add(touched, g_strdup(item->room_id));
         queue_push(self, item);
+    }
+
+    for (i = 0; i < gaps->len; i++) {
+        RoomWatch *watch = g_ptr_array_index(gaps, i);
+
+        if (!watch->filling)
+            gap_fill(self, watch);
     }
 
     g_hash_table_iter_init(&iter, touched);
@@ -2670,25 +2864,81 @@ on_synced(
         room_drain(self, key);
 }
 
-/* Sync stopping for good (a revoked token) is a lost connection. */
+/*
+ * connection_lost:
+ *
+ * The homeserver no longer takes the access token, and matrix-glib has
+ * stopped sync.  With a token file the channel connects again: whoever
+ * renews the token writes the file, and it is read at every connect.
+ */
+static void
+connection_lost(LcMatrixGlibChannel *self)
+{
+    g_autoptr(GError) error = NULL;
+
+    if (self->state != LC_CHANNEL_STATE_CONNECTED)
+        return;
+
+    error = g_error_new_literal(
+        LC_ERROR, LC_ERROR_CHANNEL_AUTH,
+        "the homeserver no longer accepts the access token");
+    g_warning("matrix-glib: %s; the channel is down %s", error->message,
+              self->access_token_file != NULL
+                  ? "until its token file holds one that works"
+                  : "until it is reconnected");
+    self->state = LC_CHANNEL_STATE_ERROR;
+    connect_retry_later(self, error);
+    g_signal_emit_by_name(LC_CHANNEL(self), "connection-changed", FALSE);
+}
+
 static void
 on_sync_state(
     MatrixClient    *client,
     MatrixSyncState  sync_state,
     gpointer         user_data
 ){
-    LcMatrixGlibChannel *self = LC_MATRIX_GLIB_CHANNEL(user_data);
-
     (void)client;
 
-    if (sync_state == MATRIX_SYNC_STATE_ERROR &&
-        self->state == LC_CHANNEL_STATE_CONNECTED)
-    {
-        g_warning("matrix-glib: sync stopped with an error; the channel "
-                  "is down until it is reconnected");
-        self->state = LC_CHANNEL_STATE_ERROR;
-        g_signal_emit_by_name(LC_CHANNEL(self), "connection-changed", FALSE);
-    }
+    if (sync_state == MATRIX_SYNC_STATE_ERROR)
+        connection_lost(LC_MATRIX_GLIB_CHANNEL(user_data));
+}
+
+/*
+ * What a refused token really looks like: the client sees the answer
+ * before the sync does and stops it, so the sync reads STOPPED, never
+ * ERROR -- and the channel went on calling itself connected.
+ */
+static void
+on_session_invalidated(
+    MatrixClient *client,
+    gboolean      soft_logout,
+    gpointer      user_data
+){
+    (void)client;
+    (void)soft_logout;
+    connection_lost(LC_MATRIX_GLIB_CHANNEL(user_data));
+}
+
+/*
+ * on_send_failed:
+ *
+ * An event the queue gave up on (its caller has been told) stays at the
+ * head of its room until somebody retries or cancels it, and every later
+ * send to the room waits behind it.  Nobody here retries: one refused
+ * message muted the room for the rest of the process (VENTURE #1000).
+ */
+static void
+on_send_failed(
+    MatrixSendQueue *queue,
+    MatrixEvent     *local_echo,
+    gpointer         user_data
+){
+    g_autoptr(GError) error = NULL;
+
+    (void)user_data;
+    if (!matrix_send_queue_cancel(queue, local_echo, &error))
+        g_debug("matrix-glib: a failed send was not dropped: %s",
+                error->message);
 }
 
 /* ========================================================================= */
@@ -4009,9 +4259,9 @@ build_text_content(
     if (html != NULL && html[0] != '\0') {
         names = room_names(room);
         display_html = lc_text_strip_speech_tags(html);
-        pilled = inject_mention_pills(display_html != NULL ? display_html
-                                                           : html,
-                                      mentions, names);
+        pilled = lc_mention_pill_inject(display_html != NULL ? display_html
+                                                             : html,
+                                        mentions, names);
     }
     if (pilled != NULL && pilled[0] != '\0') {
         json_object_set_string_member(content, "format",
@@ -4645,7 +4895,74 @@ connect_fail(
 
     self->connecting = FALSE;
     self->state = LC_CHANNEL_STATE_ERROR;
+    connect_retry_later(self, error);
     g_task_return_error(task, error);
+}
+
+static void
+on_reconnected(
+    GObject      *source,
+    GAsyncResult *result,
+    gpointer      user_data
+){
+    g_autoptr(GError) error = NULL;
+
+    (void)user_data;
+    if (lc_channel_connect_finish(LC_CHANNEL(source), result, &error))
+        g_message("matrix-glib: connected again");
+    else
+        g_info("matrix-glib: still not connected: %s", error->message);
+}
+
+static gboolean
+on_connect_retry(gpointer user_data)
+{
+    LcMatrixGlibChannel *self = LC_MATRIX_GLIB_CHANNEL(user_data);
+
+    self->retry_id = 0;
+    lc_channel_connect_async(LC_CHANNEL(self), NULL, on_reconnected, NULL);
+    return G_SOURCE_REMOVE;
+}
+
+/*
+ * connect_retry_later:
+ *
+ * A connect that failed is tried again by itself, waiting longer each
+ * time: nobody else does, so a homeserver that came up after the agent
+ * left it deaf until a restart (VENTURE #1000).  What only an edit can
+ * mend -- the configuration, a token the server refuses -- is not tried
+ * again, unless the token comes from a file, which somebody may renew.
+ */
+static void
+connect_retry_later(
+    LcMatrixGlibChannel *self,
+    const GError        *error
+){
+    gboolean refused;
+    guint delay;
+
+    if (self->retry_id != 0 ||
+        g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED) ||
+        g_error_matches(error, LC_ERROR, LC_ERROR_CONFIG_INVALID))
+        return;
+
+    refused = g_error_matches(error, LC_ERROR, LC_ERROR_CHANNEL_AUTH) ||
+              g_error_matches(error, MATRIX_SERVER_ERROR,
+                              MATRIX_SERVER_ERROR_UNKNOWN_TOKEN) ||
+              g_error_matches(error, MATRIX_SERVER_ERROR,
+                              MATRIX_SERVER_ERROR_MISSING_TOKEN);
+    if (refused && self->access_token_file == NULL)
+        return;
+
+    delay = self->retry_delay_ms != 0 ? self->retry_delay_ms
+                                      : connect_retry_ms;
+    self->retry_delay_ms = MIN(delay * 2, CONNECT_RETRY_MAX_MS);
+    g_info("matrix-glib: connecting again in %u ms", delay);
+
+    /* matrix-glib's callbacks do not push the channel's context. */
+    g_main_context_push_thread_default(self->context);
+    self->retry_id = lc_timeout_add(delay, on_connect_retry, self);
+    g_main_context_pop_thread_default(self->context);
 }
 
 /* Reads the access-token file on a worker: YAML by extension, else JSON. */
@@ -5262,8 +5579,14 @@ connect_complete(GTask *task)
                                              self);
     self->sync_state_id = g_signal_connect(self->client, "sync-state-changed",
                                            G_CALLBACK(on_sync_state), self);
+    self->session_invalid_id = g_signal_connect(
+        self->client, "session-invalidated",
+        G_CALLBACK(on_session_invalidated), self);
     self->synced_id = g_signal_connect(self->provider, "synced",
                                        G_CALLBACK(on_synced), self);
+    self->send_failed_id = g_signal_connect(
+        matrix_client_get_send_queue(self->client), "failed",
+        G_CALLBACK(on_send_failed), self);
 
     /* Rooms the store already knew. */
     rooms = matrix_client_get_rooms(self->client);
@@ -5282,6 +5605,7 @@ connect_complete(GTask *task)
     name_device(self, cd->device_id);
 
     self->connecting = FALSE;
+    self->retry_delay_ms = 0;
     self->state = LC_CHANNEL_STATE_CONNECTED;
     g_signal_emit_by_name(LC_CHANNEL(self), "connection-changed", TRUE);
     g_task_return_boolean(task, TRUE);
@@ -5385,6 +5709,8 @@ connect_step_client(GTask *task)
                                         on_store_loaded, task);
 }
 
+static void teardown(LcMatrixGlibChannel *self, const gchar *reason);
+
 static void
 lc_matrix_glib_channel_connect_async(
     LcChannel          *channel,
@@ -5399,6 +5725,10 @@ lc_matrix_glib_channel_connect_async(
     task = g_task_new(self, cancellable, cb, data);
     g_task_set_source_tag(task, lc_matrix_glib_channel_connect_async);
 
+    /* Sync stopped for good: the client is dead, not live. */
+    if (self->client != NULL && self->state == LC_CHANNEL_STATE_ERROR)
+        teardown(self, "the connection was lost");
+
     /* A second connect would replace the live client under the first. */
     if (self->connecting || self->client != NULL) {
         g_task_return_new_error(task, LC_ERROR, LC_ERROR_CHANNEL_CONNECTION,
@@ -5409,6 +5739,11 @@ lc_matrix_glib_channel_connect_async(
         return;
     }
 
+    /* This is the retry, if one was waiting. */
+    if (self->retry_id != 0) {
+        lc_source_remove(self->retry_id);
+        self->retry_id = 0;
+    }
     self->connecting = TRUE;
     self->state = LC_CHANNEL_STATE_CONNECTING;
 
@@ -5463,6 +5798,10 @@ teardown(
 ){
     self->connect_gen++;
     self->connecting = FALSE;
+    if (self->retry_id != 0) {
+        lc_source_remove(self->retry_id);
+        self->retry_id = 0;
+    }
 
     inbound_drop_all(self);
     fail_sends(self, reason);
@@ -5483,6 +5822,11 @@ teardown(
         g_signal_handler_disconnect(self->client, self->room_added_id);
         g_signal_handler_disconnect(self->client, self->room_removed_id);
         g_signal_handler_disconnect(self->client, self->sync_state_id);
+        g_signal_handler_disconnect(self->client, self->session_invalid_id);
+        self->session_invalid_id = 0;
+        g_signal_handler_disconnect(matrix_client_get_send_queue(self->client),
+                                    self->send_failed_id);
+        self->send_failed_id = 0;
         self->room_added_id = self->room_removed_id = 0;
         self->sync_state_id = 0;
         matrix_client_stop_sync(self->client);
@@ -5548,6 +5892,7 @@ lc_matrix_glib_channel_disconnect_async(
 
     was_up = self->state != LC_CHANNEL_STATE_DISCONNECTED;
     teardown(self, "channel disconnected");
+    self->retry_delay_ms = 0;
     self->state = LC_CHANNEL_STATE_DISCONNECTED;
     if (was_up)
         g_signal_emit_by_name(LC_CHANNEL(self), "connection-changed", FALSE);
@@ -7595,6 +7940,12 @@ void
 lc_matrix_glib_channel_test_set_room_map_max(guint max)
 {
     room_map_max = max > 0 ? max : EVENT_MAP_MAX;
+}
+
+void
+lc_matrix_glib_channel_test_set_connect_retry(guint ms)
+{
+    connect_retry_ms = ms > 0 ? ms : CONNECT_RETRY_MS;
 }
 
 void

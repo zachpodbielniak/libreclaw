@@ -319,6 +319,10 @@ void lc_matrix_glib_register(void);
  */
 void lc_matrix_glib_channel_test_set_decrypt_wait(guint ms);
 
+/* Test seam: the first wait before a failed connect is tried again (0
+ * restores the default, 5 s). */
+void lc_matrix_glib_channel_test_set_connect_retry(guint ms);
+
 /*
  * lc_matrix_glib_channel_test_dropped_freed:
  *

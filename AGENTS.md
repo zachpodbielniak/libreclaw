@@ -238,6 +238,15 @@ shim.  It is private: hidden in the `.so`, not in the GIR, not installed.
 `tests/test-http-constructors.sh` fails the build on a bare
 `soup_message_new*()` in `src/`, `clients/` or `plugins/`.
 
+### A mail server is reached through `lc-email-transport.c`
+
+Never `mailimap_*_connect()` or `mailsmtp_*_connect()`: libetpan completes
+a TLS handshake with any certificate and reads the greeting with no
+timeout we set (VENTURE #997, #1000). `lc_email_imap_open()` and
+`lc_email_smtp_send()` check the certificate before the password goes, and
+block, so they run on a worker. libetpan's MIME decoders are not used
+either (`lc-email-mime.c` says why).
+
 ### The bridge speaks the MCP handshake
 
 mcp-glib v1.0.1 refuses everything but `initialize`/`ping` until the

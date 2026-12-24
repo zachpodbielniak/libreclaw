@@ -1021,6 +1021,62 @@ test_token_usage_query_empty(void)
     g_assert_cmpuint(rows->len, ==, 0);
 }
 
+/* Totals come from the database, and are what adding up every row gives
+ * (VENTURE #1002). */
+static void
+test_totals(void)
+{
+    LcDatabase          *db = create_test_db();
+    g_autoptr(GObject)   obj = G_OBJECT(db);
+    GError              *error = NULL;
+    g_autoptr(GPtrArray) none = NULL;
+    g_autoptr(GPtrArray) rows = NULL;
+    LcDbTokenUsage      *r;
+    gint64               messages = -1;
+    gint64               audited = -1;
+    guint                i;
+
+    none = lc_database_sum_token_usage(db, &error);
+    g_assert_no_error(error);
+    g_assert_cmpuint(none->len, ==, 0);
+    g_assert_true(lc_database_count_rows(db, &messages, &audited, &error));
+    g_assert_no_error(error);
+    g_assert_cmpint(messages, ==, 0);
+    g_assert_cmpint(audited, ==, 0);
+
+    for (i = 0; i < 3; i++) {
+        g_autofree gchar *id = g_strdup_printf("m%u", i);
+
+        g_assert_true(lc_database_save_message(db, id, "k", NULL, "matrix",
+                                               "!r", "@a", "hi", 1, NULL));
+        g_assert_true(lc_database_add_token_usage(db, "k", "matrix", "!r",
+            "claude-code", i < 2 ? "opus" : NULL, 10, 20,
+            G_GINT64_CONSTANT(5000000000), 100 + i, NULL));
+    }
+    g_assert_true(lc_database_add_audit_entry(db, "x", NULL, NULL, NULL,
+                                              NULL, NULL, NULL));
+
+    g_assert_true(lc_database_count_rows(db, &messages, NULL, NULL));
+    g_assert_true(lc_database_count_rows(db, NULL, &audited, NULL));
+    g_assert_cmpint(messages, ==, 3);
+    g_assert_cmpint(audited, ==, 1);
+
+    rows = lc_database_sum_token_usage(db, &error);
+    g_assert_no_error(error);
+    g_assert_cmpuint(rows->len, ==, 2);
+    r = g_ptr_array_index(rows, 0);
+    g_assert_null(r->model);
+    g_assert_cmpint(r->id, ==, 1);
+    r = g_ptr_array_index(rows, 1);
+    g_assert_cmpstr(r->model, ==, "opus");
+    g_assert_cmpint(r->id, ==, 2);
+    g_assert_cmpint(r->recorded_at, ==, 101);
+    g_assert_cmpint(r->input_tokens, ==, 20);
+    g_assert_cmpint(r->output_tokens, ==, 40);
+    g_assert_cmpint(r->cost_usd_micros, ==, G_GINT64_CONSTANT(10000000000));
+    g_assert_null(r->session_key);
+}
+
 static void
 add_total(LcDatabase  *db,
           const gchar *session_key,
@@ -1447,6 +1503,8 @@ main(int argc, char *argv[])
                     test_token_usage_total_row_keeps_the_total);
     g_test_add_func("/database/token-usage/legacy-totals-restated",
                     test_token_usage_legacy_totals_restated);
+
+    g_test_add_func("/database/totals", test_totals);
 
     /* new row types */
     g_test_add_func("/database/row-types/skill-run",

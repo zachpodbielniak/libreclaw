@@ -420,6 +420,7 @@ struct _LcApp {
     gboolean          sessions_loaded;
     gboolean          channel_connect_ready;
     gboolean          channels_connect_started;
+    gboolean          channels_stopped;   /* the app is quitting or stopped */
 };
 
 G_DEFINE_FINAL_TYPE(LcApp, lc_app, G_TYPE_OBJECT)
@@ -2870,10 +2871,13 @@ app_maybe_connect_channels(LcApp *self)
 {
     if (!self->sessions_loaded || !self->channel_connect_ready)
         return;
-    if (self->channels_connect_started || self->channel_manager == NULL)
+    if (self->channels_connect_started || self->channels_stopped ||
+        self->channel_manager == NULL)
         return;
 
     self->channels_connect_started = TRUE;
+    /* Weak: the slowest connect may take as long as its server's timeout,
+     * and an app its owner let go of must not live on until then. */
     lc_channel_manager_connect_all_async(self->channel_manager,
                                          NULL,
                                          on_channels_connected,
@@ -3380,6 +3384,9 @@ lc_app_start_embedded(LcApp *self, GError **error)
  * the shared_pod_engine — the host owns that.  Sessions are saved
  * synchronously first, while the manager is still alive.
  *
+ * The channels are told to disconnect and not waited for: the host
+ * keeps iterating the context, which is where the last of them finish.
+ *
  * Since: 0.18.0
  */
 void
@@ -3416,6 +3423,16 @@ lc_app_stop_embedded(LcApp *self)
     if (self->podomation != NULL) {
         lc_podomation_stop(self->podomation);
         g_clear_object(&self->podomation);
+    }
+
+    /* Said above, and not done: a stopped agent's channels went on
+     * polling and receiving for as long as the host held the app. */
+    self->channels_stopped = TRUE;
+    if (self->channel_manager != NULL) {
+        g_main_context_push_thread_default(self->main_context);
+        lc_channel_manager_disconnect_all_async(self->channel_manager, NULL,
+                                                NULL, NULL);
+        g_main_context_pop_thread_default(self->main_context);
     }
 
     /* The shared_pod_engine is borrowed — do not unref. */
@@ -4394,6 +4411,14 @@ lc_app_run(LcApp *self)
         return 1;
     }
 
+    /* An `ai` with a provider and no model went on without a session
+     * manager: the agent looked started and could answer nobody. */
+    if (lc_config_get_ai_model(self->config) == NULL) {
+        g_critical("Configuration missing required ai.model (or a model "
+                   "for the default entry of ai.providers)");
+        return 1;
+    }
+
     self->agent_context = lc_agent_context_new(agent_name, workspace);
 
     g_info("Agent context created: name='%s', workspace='%s'",
@@ -5086,8 +5111,22 @@ lc_app_run(LcApp *self)
 
         /* Attachment directory */
         attachment_dir = lc_config_get_channel_string(self->config, "email", "attachment_dir");
-        if (attachment_dir != NULL)
-            lc_email_channel_set_attachment_dir(email, attachment_dir);
+        {
+            /* In the workspace unless it is absolute: the agent reads the
+             * files, and this process may have been started anywhere. */
+            g_autofree gchar *dir = NULL;
+
+            if (attachment_dir == NULL)
+                attachment_dir = "attachments";
+            if (attachment_dir[0] == '~' && attachment_dir[1] == '/')
+                dir = g_build_filename(g_get_home_dir(), attachment_dir + 2,
+                                       NULL);
+            else
+                dir = g_build_filename(
+                    g_path_is_absolute(attachment_dir) ? "" : workspace,
+                    attachment_dir, NULL);
+            lc_email_channel_set_attachment_dir(email, dir);
+        }
 
         /* Max email size */
         max_email_size = lc_config_get_channel_int(self->config, "email", "max_email_size", 10485760);
@@ -5487,10 +5526,12 @@ lc_app_run(LcApp *self)
     }
 
     /* ---- 8. Connect message-received signal ---- */
-    g_signal_connect(self->channel_manager, "message-received",
-                     G_CALLBACK(on_message_received), self);
-    g_signal_connect(self->channel_manager, "reaction-received",
-                     G_CALLBACK(on_reaction_received), self);
+    /* The manager may outlive the app: an embedded stop does not wait for
+     * the channels' disconnects. */
+    g_signal_connect_object(self->channel_manager, "message-received",
+                            G_CALLBACK(on_message_received), self, 0);
+    g_signal_connect_object(self->channel_manager, "reaction-received",
+                            G_CALLBACK(on_reaction_received), self, 0);
 
     /* ---- 9. Fill and start the cron scheduler ---- */
     cron_jobs = lc_config_get_cron_jobs(self->config);
@@ -5948,6 +5989,7 @@ lc_app_quit(LcApp *self)
     g_return_if_fail(LC_IS_APP(self));
 
     g_info("Shutdown requested");
+    self->channels_stopped = TRUE;
     lc_app_save_sessions_for_shutdown(self);
 
     if (self->plugin_manager != NULL) {
@@ -6233,6 +6275,17 @@ on_channels_connected(
     LcChannelManager *manager = LC_CHANNEL_MANAGER(source);
     GError           *error   = NULL;
 
+    g_weak_ref_clear(app_ref);
+    g_free(app_ref);
+
+    /* Stopped while they connected: nothing is resumed or announced.  The
+     * disconnect that ends a pending connect completes this too, so a
+     * quit started the interrupted turns again on its way out. */
+    if (self == NULL || self->channels_stopped) {
+        lc_channel_manager_connect_all_finish(manager, result, NULL);
+        return;
+    }
+
     if (!lc_channel_manager_connect_all_finish(manager, result, &error)) {
         g_warning("Some channels failed to connect: %s", error->message);
         g_error_free(error);
@@ -6240,9 +6293,7 @@ on_channels_connected(
         g_info("All channels connected successfully");
     }
 
-    g_weak_ref_clear(app_ref);
-    g_free(app_ref);
-    if (self == NULL || self->message_tracker == NULL)
+    if (self->message_tracker == NULL)
         return;
 
     /* ---- Resume in-flight messages from previous run ---- */

@@ -1657,6 +1657,165 @@ test_dashboard_write_guard(void)
 }
 
 
+/* ================================================================= */
+/* What the pages read                                                */
+/* ================================================================= */
+
+typedef struct {
+    guint      port;
+    GMainLoop *loop;
+    gchar     *configured;
+    gchar     *environment;
+    gchar     *missing;
+    gchar     *stats;
+    gchar     *costs;
+    gchar     *overview;
+} ReadCtx;
+
+static gchar *
+read_page(ReadCtx *ctx, const gchar *path)
+{
+    static gchar buf[65536];
+    g_autofree gchar *request = g_strdup_printf(
+        "GET %s HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nConnection: close\r\n\r\n",
+        path, ctx->port);
+    gint status = raw_http_request(ctx->port, request, buf, sizeof(buf));
+
+    return g_strdup(status == 200 ? buf : "no answer");
+}
+
+static gpointer
+read_thread(gpointer user_data)
+{
+    ReadCtx *ctx = user_data;
+
+    ctx->configured = read_page(ctx, "/api/chat/history?session_key=one");
+    ctx->environment = read_page(ctx, "/api/chat/history?session_key=two");
+    ctx->missing = read_page(ctx, "/api/chat/history?session_key=three");
+    ctx->stats = read_page(ctx, "/api/stats");
+    ctx->costs = read_page(ctx, "/costs");
+    ctx->overview = read_page(ctx, "/");
+    g_main_loop_quit(ctx->loop);
+    return NULL;
+}
+
+static void
+write_transcript(const gchar *claude_dir, const gchar *id, const gchar *text)
+{
+    /* How Claude Code spells /srv/my_ws.d/agent. */
+    g_autofree gchar *dir = g_build_filename(claude_dir, "projects",
+                                             "-srv-my-ws-d-agent", NULL);
+    g_autofree gchar *path = g_strdup_printf("%s/%s.jsonl", dir, id);
+    g_autofree gchar *line = g_strdup_printf(
+        "{\"type\":\"user\",\"message\":{\"role\":\"user\","
+        "\"content\":\"%s\"}}\n", text);
+
+    g_assert_cmpint(g_mkdir_with_parents(dir, 0700), ==, 0);
+    g_assert_true(g_file_set_contents(path, line, -1, NULL));
+}
+
+static void
+remove_tree(const gchar *path)
+{
+    GDir *dir = g_dir_open(path, 0, NULL);
+    const gchar *name;
+
+    while (dir != NULL && (name = g_dir_read_name(dir)) != NULL) {
+        g_autofree gchar *child = g_build_filename(path, name, NULL);
+
+        remove_tree(child);
+    }
+    g_clear_pointer(&dir, g_dir_close);
+    g_remove(path);
+}
+
+/*
+ * The chat's history is found where the agent's Claude Code writes it: an
+ * account directory of the configuration or the environment, and a
+ * workspace with a '.' or '_' in it.  The numbers on the other pages are
+ * the database's own totals.  (VENTURE #1002)
+ */
+static void
+test_dashboard_reads(void)
+{
+    g_autofree gchar *tmp = g_dir_make_tmp("lc-dash-XXXXXX", NULL);
+    g_autofree gchar *account = g_build_filename(tmp, "account", NULL);
+    g_autofree gchar *env = g_build_filename(tmp, "env", NULL);
+    g_autofree gchar *config_path = g_build_filename(tmp, "c.yaml", NULL);
+    g_autofree gchar *yaml = NULL;
+    g_autofree gchar *old_env = g_strdup(g_getenv("CLAUDE_CONFIG_DIR"));
+    LcDatabase *db = create_test_db();
+    LcConfig *config = lc_config_new();
+    LcDashboard *dash;
+    GError *error = NULL;
+    ReadCtx ctx = { 0 };
+    GThread *thr;
+    guint i;
+
+    write_transcript(account, "s-one", "from the account");
+    write_transcript(env, "s-two", "from the environment");
+    yaml = g_strdup_printf("ai:\n  provider: claude-code\n  model: opus\n"
+                           "  config_dir: %s\n", account);
+    g_assert_true(g_file_set_contents(config_path, yaml, -1, NULL));
+    g_assert_true(lc_config_load_from_path(config, config_path, &error));
+    g_assert_no_error(error);
+    g_setenv("CLAUDE_CONFIG_DIR", env, TRUE);
+
+    g_assert_true(lc_database_save_session(db, "one", "s-one", NULL, NULL,
+                                           NULL, NULL, 1, NULL));
+    g_assert_true(lc_database_save_session(db, "two", "s-two", NULL, NULL,
+                                           NULL, NULL, 1, NULL));
+    g_assert_true(lc_database_save_session(db, "three", "s-three", NULL,
+                                           NULL, NULL, NULL, 1, NULL));
+    for (i = 0; i < 7; i++) {
+        g_autofree gchar *id = g_strdup_printf("m%u", i);
+
+        g_assert_true(lc_database_save_message(db, id, "one", NULL, NULL,
+                                               NULL, NULL, NULL, 1, NULL));
+        g_assert_true(lc_database_add_token_usage(db, "one", NULL, NULL,
+            "claude-code", i < 5 ? "opus" : NULL, 11, 13, 1000000, 1, NULL));
+    }
+    g_assert_true(lc_database_add_audit_entry(db, "x", NULL, NULL, NULL,
+                                              NULL, NULL, NULL));
+
+    dash = lc_dashboard_new(db, NULL, NULL, G_OBJECT(config),
+                            "/srv/my_ws.d/agent");
+    g_assert_true(lc_dashboard_start(dash, "127.0.0.1", 0, &error));
+    g_assert_no_error(error);
+    ctx.port = lc_dashboard_get_port(dash);
+    ctx.loop = g_main_loop_new(NULL, FALSE);
+    thr = g_thread_new("dash-read", read_thread, &ctx);
+    g_main_loop_run(ctx.loop);
+    g_thread_join(thr);
+    g_main_loop_unref(ctx.loop);
+
+    g_assert_nonnull(strstr(ctx.configured, "from the account"));
+    g_assert_nonnull(strstr(ctx.environment, "from the environment"));
+    g_assert_nonnull(strstr(ctx.missing, "[]"));
+    g_assert_nonnull(strstr(ctx.stats, "\"total_messages\":7"));
+    g_assert_nonnull(strstr(ctx.stats, "\"audit_entries\":1"));
+    g_assert_nonnull(strstr(ctx.costs,
+        "<div class=\"label\">Turns</div><div class=\"value\">7</div>"));
+    g_assert_nonnull(strstr(ctx.costs, "(unknown)"));
+    g_assert_nonnull(strstr(ctx.overview, "77 / 91"));
+
+    lc_dashboard_stop(dash);
+    g_object_unref(dash);
+    g_object_unref(config);
+    g_object_unref(db);
+    if (old_env != NULL)
+        g_setenv("CLAUDE_CONFIG_DIR", old_env, TRUE);
+    else
+        g_unsetenv("CLAUDE_CONFIG_DIR");
+    remove_tree(tmp);
+    g_free(ctx.configured);
+    g_free(ctx.environment);
+    g_free(ctx.missing);
+    g_free(ctx.stats);
+    g_free(ctx.costs);
+    g_free(ctx.overview);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -1690,6 +1849,8 @@ main(int argc, char *argv[])
                     test_dashboard_inbox_rejects_bad_input);
     g_test_add_func("/dashboard/inbox-actions/delete",
                     test_dashboard_inbox_delete);
+
+    g_test_add_func("/dashboard/reads", test_dashboard_reads);
 
     return g_test_run();
 }

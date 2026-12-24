@@ -212,7 +212,8 @@ fixture_teardown (Fixture *f)
     while (g_main_context_pending (f->mctx))
         g_main_context_iteration (f->mctx, FALSE);
 
-    lc_api_server_stop (f->asrv);
+    if (f->asrv != NULL)
+        lc_api_server_stop (f->asrv);
     lc_bridge_server_stop (f->bsrv);
     while (g_main_context_pending (f->mctx))
         g_main_context_iteration (f->mctx, FALSE);
@@ -544,6 +545,76 @@ test_rest_call_malformed_body (void)
     fixture_teardown (f);
 }
 
+typedef struct
+{
+    gboolean done;
+    guint    count;
+} ToolsDone;
+
+static void
+on_tools_listed (GObject *source, GAsyncResult *res, gpointer user_data)
+{
+    ToolsDone *d = user_data;
+    GList *tools;
+
+    (void) source;
+    tools = lc_bridge_tool_registry_list_tools_live_finish (NULL, res, NULL);
+    d->count = g_list_length (tools);
+    d->done = TRUE;
+    g_list_free_full (tools, (GDestroyNotify) lc_bridge_tool_info_free);
+}
+
+static void
+on_endpoint_initialized (McpServer *server, gpointer user_data)
+{
+    (void) server;
+    *(gboolean *) user_data = TRUE;
+}
+
+/*
+ * An embedded app stops while GET /bridge/tools waits for a bridge, and
+ * its host's loop runs on: the bridge's answer arrives and there is no
+ * API server any more (VENTURE #1002).
+ */
+static void
+test_rest_server_gone_before_the_answer (void)
+{
+    Fixture *f = fixture_setup ();
+    g_autofree gchar *url = NULL;
+    g_autoptr(SoupSession) session = soup_session_new ();
+    g_autoptr(SoupMessage) msg = NULL;
+    AsyncHttp a = { NULL, NULL, FALSE };
+    ToolsDone listing = { FALSE, 0 };
+    gboolean asked = FALSE;
+
+    /* Fires on the way to the tools/list this request makes. */
+    g_signal_connect (f->mcp_srv, "client-initialized",
+                       G_CALLBACK (on_endpoint_initialized), &asked);
+    url = g_strdup_printf ("http://127.0.0.1:%u/api/v1/bridge/tools",
+                           f->api_port);
+    msg = soup_message_new ("GET", url);
+    soup_message_headers_append (soup_message_get_request_headers (msg),
+                                 "Authorization", "Bearer httpsecret");
+    soup_session_send_and_read_async (session, msg, G_PRIORITY_DEFAULT, NULL,
+                                       on_http_done, &a);
+    g_assert_true (pump_until_flag (f->mctx, &asked, 5000));
+    g_assert_false (a.done);
+
+    lc_api_server_stop (f->asrv);
+    g_assert_finalize_object (g_steal_pointer (&f->asrv));
+
+    /* Asked after it, so answered after it. */
+    lc_bridge_tool_registry_list_tools_live_async (f->reg, NULL,
+                                                   on_tools_listed, &listing);
+    g_assert_true (pump_until_flag (f->mctx, &listing.done, 5000));
+    g_assert_cmpuint (listing.count, ==, 2);
+    g_assert_true (pump_until_flag (f->mctx, &a.done, 5000));
+
+    g_clear_error (&a.error);
+    g_clear_pointer (&a.body, g_bytes_unref);
+    fixture_teardown (f);
+}
+
 int
 main (int argc, char **argv)
 {
@@ -562,5 +633,7 @@ main (int argc, char **argv)
     g_test_add_func ("/lc/bridge/rest/tools/call/malformed-body",
                      test_rest_call_malformed_body);
 
+    g_test_add_func ("/lc/bridge/rest/server-gone-before-the-answer",
+                     test_rest_server_gone_before_the_answer);
     return g_test_run ();
 }

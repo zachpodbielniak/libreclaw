@@ -9,6 +9,7 @@
 
 #include "libreclaw.h"
 #include "channel/lc-matrix-channel-private.h"
+#include "channel/lc-mention-pill-private.h"
 #include "util/lc-source.h"
 #include "util/lc-http.h"
 #include "util/lc-text-transform.h"
@@ -98,6 +99,7 @@ struct _LcMatrixChannel
     LcChannelState  state;
     guint           reconnect_timer_id;
     gint            reconnect_delay_ms;
+    guint           gap_failures;     /* of one sync, see on_gap_page() */
 
     /*
      * Display names are per room. One user is "ben" in thirty rooms
@@ -3178,6 +3180,32 @@ process_redaction_event(
         (LcInboundReaction *)g_steal_pointer(&removed));
 }
 
+/* @object's member @name when it is an object, else NULL. */
+static JsonObject *
+json_child_object(
+    JsonObject  *object,
+    const gchar *name
+){
+    JsonNode *node;
+
+    node = object != NULL ? json_object_get_member(object, name) : NULL;
+    return node != NULL && JSON_NODE_HOLDS_OBJECT(node)
+        ? json_node_get_object(node) : NULL;
+}
+
+/* @object's member @name when it is an array, else NULL. */
+static JsonArray *
+json_child_array(
+    JsonObject  *object,
+    const gchar *name
+){
+    JsonNode *node;
+
+    node = object != NULL ? json_object_get_member(object, name) : NULL;
+    return node != NULL && JSON_NODE_HOLDS_ARRAY(node)
+        ? json_node_get_array(node) : NULL;
+}
+
 static void
 process_timeline_events(
     LcMatrixChannel *self,
@@ -3262,6 +3290,22 @@ process_timeline_events(
         if (g_strcmp0(json_object_get_string_member_with_default(
                           content, "msgtype", NULL), "m.notice") == 0) {
             g_debug("matrix-channel: skipping m.notice from %s\n", sender);
+            continue;
+        }
+
+        /*
+         * An edit of a message, not a message (VENTURE #1001): its body
+         * is a "* corrected text" fallback, and handing it on ran the
+         * same request a second time.  The agent has answered, or is
+         * answering, what was edited; the matrix-glib backend leaves
+         * edits out too.
+         */
+        if (g_strcmp0(json_object_get_string_member_with_default(
+                          json_child_object(content, "m.relates_to") != NULL
+                              ? json_child_object(content, "m.relates_to")
+                              : content,
+                          "rel_type", NULL), "m.replace") == 0) {
+            g_debug("matrix-channel: skipping an edit by %s\n", sender);
             continue;
         }
 
@@ -3902,6 +3946,404 @@ schedule_reconnect(LcMatrixChannel *self)
         self->reconnect_delay_ms = MAX_RECONNECT_DELAY_MS;
 }
 
+/* ========================================================================= */
+/* Limited timelines (VENTURE #1001)                                         */
+/* ========================================================================= */
+
+/*
+ * A /sync after an outage carries at most the server's timeline limit
+ * per room (ten on Synapse) and says `limited: true` for one that had
+ * more.  Everything before it was skipped without a word.  Now the gap
+ * -- from the room's prev_batch back to the token the sync was asked
+ * from -- is read with /messages first and put in front of the room's
+ * events, and only then is the response processed: the room's order
+ * and the delivery watermark stay what they were.
+ */
+#define GAP_PAGE_EVENTS   (100)
+#define GAP_MAX_PAGES     (2)
+#define GAP_MAX_FAILURES  (3)
+
+typedef struct {
+    GWeakRef   channel;   /* weak: see MatrixSyncCb */
+    guint      sync_gen;
+    JsonNode  *root;      /* the /sync response, owned */
+    GPtrArray *rooms;     /* ids of the limited rooms */
+    guint      index;     /* the room being filled */
+    guint      pages;     /* pages asked for it */
+    gchar     *from;      /* the next page's token */
+    GPtrArray *events;    /* its JsonNode events, newest first */
+} GapFill;
+
+static void sync_finish(LcMatrixChannel *self, JsonNode *root);
+static void gap_fill_step(LcMatrixChannel *self, GapFill *fill);
+
+static void
+gap_fill_free(GapFill *fill)
+{
+    g_weak_ref_clear(&fill->channel);
+    json_node_unref(fill->root);
+    g_ptr_array_unref(fill->rooms);
+    g_ptr_array_unref(fill->events);
+    g_free(fill->from);
+    g_free(fill);
+}
+
+/* The channel, while this fill is still its sync's; else NULL. */
+static LcMatrixChannel *
+gap_fill_channel(GapFill *fill)
+{
+    LcMatrixChannel *self = g_weak_ref_get(&fill->channel);
+
+    if (self != NULL &&
+        (self->sync_gen != fill->sync_gen || self->soup == NULL ||
+         self->state == LC_CHANNEL_STATE_DISCONNECTED))
+        g_clear_object(&self);
+    return self;
+}
+
+/* rooms.join of a /sync response. */
+static JsonObject *
+sync_joined_rooms(JsonNode *root)
+{
+    return json_child_object(
+        json_child_object(json_node_get_object(root), "rooms"), "join");
+}
+
+/*
+ * events_have_own_join:
+ *
+ * Whether @events hold this account joining the room (a membership
+ * that was not already "join": a display-name change is one too).
+ */
+static gboolean
+events_have_own_join(
+    LcMatrixChannel *self,
+    JsonArray       *events
+){
+    guint i;
+
+    for (i = 0; events != NULL && i < json_array_get_length(events); i++) {
+        JsonNode *node = json_array_get_element(events, i);
+        JsonObject *event;
+        JsonObject *before;
+
+        if (!JSON_NODE_HOLDS_OBJECT(node))
+            continue;
+        event = json_node_get_object(node);
+        if (g_strcmp0(json_object_get_string_member_with_default(
+                          event, "type", NULL), "m.room.member") != 0 ||
+            g_strcmp0(json_object_get_string_member_with_default(
+                          event, "state_key", NULL), self->user_id) != 0 ||
+            g_strcmp0(json_object_get_string_member_with_default(
+                          json_child_object(event, "content") != NULL
+                              ? json_child_object(event, "content") : event,
+                          "membership", NULL), "join") != 0)
+            continue;
+        before = json_child_object(json_child_object(event, "unsigned"),
+                                   "prev_content");
+        if (before == NULL ||
+            g_strcmp0(json_object_get_string_member_with_default(
+                          before, "membership", NULL), "join") != 0)
+            return TRUE;
+    }
+    return FALSE;
+}
+
+/*
+ * gap_fill_begin:
+ *
+ * Starts filling the gaps of the /sync response @root (taken when it
+ * does) and returns %TRUE, or returns %FALSE when there are none.  The
+ * first sync is history and is not filled; neither is a room just
+ * joined, whose gap is what was said before the agent came.
+ */
+static gboolean
+gap_fill_begin(
+    LcMatrixChannel *self,
+    JsonNode        *root
+){
+    g_autoptr(GPtrArray) rooms = NULL;
+    JsonObject *join;
+    JsonObjectIter iter;
+    const gchar *room_id;
+    JsonNode *node;
+    GapFill *fill;
+
+    join = self->since_token != NULL ? sync_joined_rooms(root) : NULL;
+    if (join == NULL)
+        return FALSE;
+
+    rooms = g_ptr_array_new_with_free_func(g_free);
+    json_object_iter_init(&iter, join);
+    while (json_object_iter_next(&iter, &room_id, &node)) {
+        JsonObject *room = JSON_NODE_HOLDS_OBJECT(node)
+            ? json_node_get_object(node) : NULL;
+        JsonObject *timeline = json_child_object(room, "timeline");
+
+        if (timeline == NULL || !is_room_monitored(self, room_id) ||
+            !json_object_get_boolean_member_with_default(timeline, "limited",
+                                                         FALSE) ||
+            json_object_get_string_member_with_default(timeline, "prev_batch",
+                                                       NULL) == NULL ||
+            events_have_own_join(self, json_child_array(timeline, "events")) ||
+            events_have_own_join(self, json_child_array(
+                json_child_object(room, "state"), "events")))
+            continue;
+        g_ptr_array_add(rooms, g_strdup(room_id));
+    }
+    if (rooms->len == 0)
+        return FALSE;
+
+    fill = g_new0(GapFill, 1);
+    g_weak_ref_init(&fill->channel, self);
+    fill->sync_gen = self->sync_gen;
+    fill->root = root;
+    fill->rooms = g_steal_pointer(&rooms);
+    fill->events = g_ptr_array_new_with_free_func(
+        (GDestroyNotify)json_node_unref);
+    gap_fill_step(self, fill);
+    return TRUE;
+}
+
+/*
+ * gap_fill_room_done:
+ *
+ * Puts what was read of the room's gap before its events, oldest first,
+ * and moves on to the next room.
+ */
+static void
+gap_fill_room_done(
+    GapFill *fill,
+    gboolean whole
+){
+    const gchar *room_id = g_ptr_array_index(fill->rooms, fill->index);
+    JsonObject *timeline;
+    JsonArray *had;
+    JsonArray *merged;
+    guint i;
+
+    if (!whole)
+        g_warning("matrix-channel: more was said in %s while the channel "
+                  "was away than could be read back; its older messages "
+                  "are skipped", room_id);
+
+    if (fill->events->len > 0) {
+        timeline = json_child_object(
+            json_child_object(sync_joined_rooms(fill->root), room_id),
+            "timeline");
+        had = json_child_array(timeline, "events");
+        merged = json_array_new();
+        for (i = fill->events->len; i > 0; i--)
+            json_array_add_element(merged, json_node_ref(
+                g_ptr_array_index(fill->events, i - 1)));
+        for (i = 0; had != NULL && i < json_array_get_length(had); i++)
+            json_array_add_element(merged, json_node_ref(
+                json_array_get_element(had, i)));
+        json_object_set_array_member(timeline, "events", merged);
+        g_info("matrix-channel: read back %u event(s) missed in %s",
+               fill->events->len, room_id);
+    }
+
+    g_ptr_array_set_size(fill->events, 0);
+    g_clear_pointer(&fill->from, g_free);
+    fill->pages = 0;
+    fill->index++;
+}
+
+static void
+on_gap_page_parsed(
+    GObject      *source,
+    GAsyncResult *res,
+    gpointer      user_data
+){
+    GapFill *fill = user_data;
+    g_autoptr(LcMatrixChannel) self = NULL;
+    g_autoptr(GError) error = NULL;
+    JsonNode *page;
+    JsonArray *chunk;
+    const gchar *end;
+    guint n;
+    guint i;
+
+    (void)source;
+
+    page = g_task_propagate_pointer(G_TASK(res), &error);
+    self = gap_fill_channel(fill);
+    if (self == NULL) {
+        g_clear_pointer(&page, json_node_unref);
+        gap_fill_free(fill);
+        return;
+    }
+    if (page == NULL) {
+        g_debug("matrix-channel: a page of missed messages is not JSON: %s",
+                error->message);
+        gap_fill_room_done(fill, FALSE);
+        gap_fill_step(self, fill);
+        return;
+    }
+
+    chunk = json_child_array(json_node_get_object(page), "chunk");
+    n = chunk != NULL ? json_array_get_length(chunk) : 0;
+    for (i = 0; i < n; i++) {
+        JsonNode *event = json_array_get_element(chunk, i);
+
+        if (JSON_NODE_HOLDS_OBJECT(event))
+            g_ptr_array_add(fill->events, json_node_ref(event));
+    }
+
+    end = json_object_get_string_member_with_default(
+        json_node_get_object(page), "end", NULL);
+    if (n == 0 || end == NULL || g_strcmp0(end, fill->from) == 0 ||
+        g_strcmp0(end, self->since_token) == 0) {
+        gap_fill_room_done(fill, TRUE);
+    } else if (fill->pages >= GAP_MAX_PAGES) {
+        gap_fill_room_done(fill, FALSE);
+    } else {
+        g_free(fill->from);
+        fill->from = g_strdup(end);
+    }
+    json_node_unref(page);
+    gap_fill_step(self, fill);
+}
+
+static void
+on_gap_page(
+    GObject      *source,
+    GAsyncResult *res,
+    gpointer      user_data
+){
+    GapFill *fill = user_data;
+    g_autoptr(LcMatrixChannel) self = NULL;
+    g_autoptr(GBytes) body = NULL;
+    g_autoptr(GError) error = NULL;
+    SoupMessage *msg;
+    guint status;
+    gsize len = 0;
+    gpointer data;
+
+    msg = soup_session_get_async_result_message(SOUP_SESSION(source), res);
+    status = msg != NULL ? soup_message_get_status(msg) : 0;
+    body = lc_http_send_and_read_finish(SOUP_SESSION(source), res, &error);
+
+    /* As in the sync callbacks: a cancelled request looks nothing up. */
+    if (g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED)) {
+        gap_fill_free(fill);
+        return;
+    }
+    self = gap_fill_channel(fill);
+    if (self == NULL) {
+        gap_fill_free(fill);
+        return;
+    }
+    clear_sync_watchdog(self);
+
+    /*
+     * A server still coming back: nothing of this sync was processed,
+     * so the reconnect asks for it again from the same token.  Not for
+     * ever -- a /messages that always fails must not stop the channel.
+     * gap_fill_step() counted this request as a failure already.  The
+     * count belongs to the sync and only sync_finish() clears it: a page
+     * that worked, or a room given up, cleared it once, and with two
+     * limited rooms the one that kept failing sent the channel back to
+     * the same sync for ever.
+     */
+    if (body == NULL || status == 429 || status >= 500) {
+        g_debug("matrix-channel: missed messages not read (HTTP %u): %s",
+                status, error != NULL ? error->message : "server error");
+        if (self->gap_failures <= GAP_MAX_FAILURES) {
+            gap_fill_free(fill);
+            schedule_reconnect(self);
+            return;
+        }
+    }
+    self->gap_failures--;
+
+    if (body == NULL || status != 200) {
+        gap_fill_room_done(fill, FALSE);
+        gap_fill_step(self, fill);
+        return;
+    }
+
+    data = g_bytes_unref_to_data(g_steal_pointer(&body), &len);
+    json_parse_async(NULL, data, len, 0, on_gap_page_parsed, fill);
+}
+
+/*
+ * gap_fill_step:
+ *
+ * Asks for the next page, or -- when every room is done -- hands the
+ * completed response on.
+ */
+static void
+gap_fill_step(
+    LcMatrixChannel *self,
+    GapFill         *fill
+){
+    while (fill->index < fill->rooms->len) {
+        const gchar *room_id = g_ptr_array_index(fill->rooms, fill->index);
+        g_autofree gchar *room = g_uri_escape_string(room_id, NULL, FALSE);
+        g_autofree gchar *from = NULL;
+        g_autofree gchar *to = g_uri_escape_string(self->since_token, NULL,
+                                                   FALSE);
+        g_autofree gchar *url = NULL;
+        g_autoptr(SoupMessage) msg = NULL;
+
+        /* More than the failures on_gap_page() allows: the last requests
+         * were never answered at all, and the watchdog ended them. */
+        if (self->gap_failures > GAP_MAX_FAILURES) {
+            gap_fill_room_done(fill, FALSE);
+            continue;
+        }
+
+        if (fill->from == NULL)
+            fill->from = g_strdup(json_object_get_string_member_with_default(
+                json_child_object(
+                    json_child_object(sync_joined_rooms(fill->root), room_id),
+                    "timeline"),
+                "prev_batch", ""));
+        from = g_uri_escape_string(fill->from, NULL, FALSE);
+        url = g_strdup_printf("%s/_matrix/client/v3/rooms/%s/messages?dir=b"
+                              "&from=%s&to=%s&limit=%d",
+                              self->homeserver, room, from, to,
+                              GAP_PAGE_EVENTS);
+        msg = lc_http_message_new("GET", url, LC_HTTP_CARRIES_CREDENTIALS);
+        if (msg == NULL) {
+            gap_fill_room_done(fill, FALSE);
+            continue;
+        }
+        add_auth_headers(self, msg);
+        fill->pages++;
+        self->gap_failures++;   /* until on_gap_page() has an answer */
+        soup_session_send_and_read_async(self->soup, msg, G_PRIORITY_DEFAULT,
+                                    self->sync_cancellable, on_gap_page,
+                                    fill);
+        /* An orphaned send must not end the sync loop here either. */
+        arm_sync_watchdog(self);
+        return;
+    }
+
+    sync_finish(self, fill->root);
+    gap_fill_free(fill);
+}
+
+/*
+ * sync_finish:
+ *
+ * Processes a /sync response, whole now, and asks for the next one.
+ */
+static void
+sync_finish(
+    LcMatrixChannel *self,
+    JsonNode        *root
+){
+    g_debug("matrix-channel: sync parsed OK, processing events...\n");
+    process_sync_response(self, json_node_get_object(root));
+
+    self->gap_failures = 0;
+    self->reconnect_delay_ms = INITIAL_RECONNECT_DELAY_MS;
+    start_sync(self);
+}
+
 static void
 on_sync_parsed(
     GObject      *source,
@@ -3962,12 +4404,12 @@ on_sync_parsed(
         return;
     }
 
-    g_debug("matrix-channel: sync parsed OK, processing events...\n");
-    process_sync_response(self, root_obj);
-    json_node_unref(root);
+    /* Messages the server left out are read back first; it takes @root. */
+    if (gap_fill_begin(self, root))
+        return;
 
-    self->reconnect_delay_ms = INITIAL_RECONNECT_DELAY_MS;
-    start_sync(self);
+    sync_finish(self, root);
+    json_node_unref(root);
 }
 
 /*
@@ -4759,8 +5201,6 @@ mxid_localpart(const gchar *user_id)
  * mention_token_in_body:
  * @lower_body: the message, already lowercased
  * @token: a display name, a localpart, or a full MXID
- * @offset: (out): byte offset of the match in @lower_body
- * @pat_len: (out): byte length of the matched pattern
  *
  * A token that does not already start with '@' is matched as @token.
  * The character after the match must be the end of the string or not
@@ -4778,9 +5218,7 @@ static gboolean
 mention_token_in_body(
     const gchar *lower_body,
     const gchar *token,
-    gboolean     space_is_end,
-    gsize       *offset,
-    gsize       *pat_len
+    gboolean     space_is_end
 ){
     g_autofree gchar *pattern = NULL;
     g_autofree gchar *lower_pat = NULL;
@@ -4811,10 +5249,6 @@ mention_token_in_body(
         }
 
         if (next_ch == '\0' || !g_ascii_isalnum(next_ch)) {
-            if (offset != NULL)
-                *offset = (gsize)(pos - lower_body);
-            if (pat_len != NULL)
-                *pat_len = len;
             return TRUE;
         }
         pos++;
@@ -4846,132 +5280,6 @@ mentions_contains(
     }
 
     return FALSE;
-}
-
-/**
- * inject_mention_pills:
- * @html_body: the HTML body to modify
- * @mentions: (element-type utf8): array of Matrix user IDs to pill-ify
- * @display_name_cache: (nullable): this room's user_id -> display_name table
- *
- * Scans @html_body for this room's display name, the user's localpart,
- * and the full MXID. The earliest match wins; a longer token at the
- * same offset wins, so "@zach:example.com" is not cut down to "@zach".
- * The link text is the display name when that name is non-empty, and
- * the matched token otherwise. The href is always matrix.to for the
- * user id.
- *
- * Matching is case-insensitive with word-boundary enforcement.
- *
- * Returns: (transfer full): a new HTML string with pills injected,
- *   or a copy of the original if no replacements were made.
- */
-static gchar *
-inject_mention_pills(
-    const gchar *html_body,
-    GPtrArray   *mentions,
-    GHashTable  *display_name_cache
-){
-    g_autoptr(GHashTable) seen = NULL;
-    gchar *result;
-    guint  i;
-
-    if (html_body == NULL || mentions == NULL || mentions->len == 0)
-        return g_strdup(html_body);
-
-    result = g_strdup(html_body);
-
-    /* Track processed user IDs to avoid double-replacement when the
-     * same user_id appears multiple times in the mentions array
-     * (e.g. sender mention + resolve_mentions both add the same ID).
-     * A second pass would match @name inside the already-injected
-     * href URL and corrupt the HTML. */
-    seen = g_hash_table_new(g_str_hash, g_str_equal);
-
-    for (i = 0; i < mentions->len; i++) {
-        const gchar      *user_id = (const gchar *)g_ptr_array_index(mentions, i);
-        const gchar      *display_name = NULL;
-        const gchar      *visible;
-        const gchar      *best_token = NULL;
-        g_autofree gchar *localpart = NULL;
-        g_autofree gchar *pill = NULL;
-        g_autofree gchar *lower_result = NULL;
-        gsize             best_offset = 0;
-        gsize             best_len = 0;
-        gboolean          best_found = FALSE;
-        gsize             offset;
-        gsize             pat_len;
-        guint             attempt;
-
-        /* Skip if we already injected a pill for this user */
-        if (user_id == NULL || g_hash_table_contains(seen, user_id))
-            continue;
-
-        g_hash_table_add(seen, (gpointer)user_id);
-
-        if (display_name_cache != NULL)
-            display_name = (const gchar *)g_hash_table_lookup(
-                display_name_cache, user_id);
-        if (display_name != NULL && display_name[0] == '\0')
-            display_name = NULL;
-
-        localpart = mxid_localpart(user_id);
-        lower_result = g_utf8_strdown(result, -1);
-
-        /*
-         * Display name, then the full MXID, then the localpart.
-         * Same-offset longer match wins so a localpart does not
-         * eat the front of an MXID.
-         */
-        for (attempt = 0; attempt < 3; attempt++) {
-            const gchar *token = NULL;
-
-            if (attempt == 0)
-                token = display_name;
-            else if (attempt == 1)
-                token = user_id;
-            else
-                token = localpart;
-
-            if (token == NULL)
-                continue;
-            if (!mention_token_in_body(
-                    lower_result, token, attempt != 2,
-                    &offset, &pat_len))
-                continue;
-            if (best_found &&
-                (offset > best_offset ||
-                 (offset == best_offset && pat_len <= best_len)))
-                continue;
-
-            best_found = TRUE;
-            best_offset = offset;
-            best_len = pat_len;
-            best_token = token;
-        }
-
-        if (!best_found || best_token == NULL)
-            continue;
-
-        visible = (display_name != NULL) ? display_name : best_token;
-        pill = g_strdup_printf(
-            "<a href=\"https://matrix.to/#/%s\">%s</a>",
-            user_id, visible);
-
-        {
-            gchar *new_result;
-            gchar *before;
-
-            before = g_strndup(result, best_offset);
-            new_result = g_strdup_printf(
-                "%s%s%s", before, pill, result + best_offset + best_len);
-            g_free(before);
-            g_free(result);
-            result = new_result;
-        }
-    }
-
-    return result;
 }
 
 /* ========================================================================= */
@@ -5525,7 +5833,7 @@ matrix_send_text_async(
     /* Inject mention pill links into the HTML body */
     if (html_body != NULL && html_body[0] != '\0') {
         display_html = lc_text_strip_speech_tags(html_body);
-        pilled_html = inject_mention_pills(
+        pilled_html = lc_mention_pill_inject(
             display_html != NULL ? display_html : html_body,
             mentions, room_display_names(self, room, FALSE));
     }
@@ -6503,16 +6811,16 @@ user_mentioned_in(
     g_autofree gchar *localpart = NULL;
 
     if (display_name != NULL && display_name[0] != '\0' &&
-        mention_token_in_body(lower_body, display_name, TRUE, NULL, NULL))
+        mention_token_in_body(lower_body, display_name, TRUE))
         return TRUE;
 
     localpart = mxid_localpart(user_id);
     if (localpart != NULL &&
-        mention_token_in_body(lower_body, localpart, FALSE, NULL, NULL))
+        mention_token_in_body(lower_body, localpart, FALSE))
         return TRUE;
 
     if (user_id != NULL &&
-        mention_token_in_body(lower_body, user_id, TRUE, NULL, NULL))
+        mention_token_in_body(lower_body, user_id, TRUE))
         return TRUE;
 
     return FALSE;

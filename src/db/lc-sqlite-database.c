@@ -2929,6 +2929,81 @@ sqlite_add_skill_run_locked(
 }
 
 
+static gboolean
+sqlite_count_rows(
+    LcDatabase  *base,
+    gint64      *messages,
+    gint64      *audit_entries,
+    GError     **error
+)
+{
+    LcSqliteDatabase *self = LC_SQLITE_DATABASE(base);
+    sqlite3_stmt     *stmt = NULL;
+    gboolean          ok = FALSE;
+
+    g_return_val_if_fail(self->db != NULL, FALSE);
+
+    sqlite_lock(self);
+    if (sqlite3_prepare_v2(self->db,
+                           "SELECT (SELECT COUNT(*) FROM messages), "
+                           "       (SELECT COUNT(*) FROM audit_log)",
+                           -1, &stmt, NULL) == SQLITE_OK &&
+        sqlite3_step(stmt) == SQLITE_ROW) {
+        *messages = sqlite3_column_int64(stmt, 0);
+        *audit_entries = sqlite3_column_int64(stmt, 1);
+        ok = TRUE;
+    } else {
+        set_sqlite_error(error, self->db, "count_rows");
+    }
+    sqlite3_finalize(stmt);
+    sqlite_unlock(self);
+    return ok;
+}
+
+
+static GPtrArray *
+sqlite_sum_token_usage(
+    LcDatabase  *base,
+    GError     **error
+)
+{
+    LcSqliteDatabase     *self = LC_SQLITE_DATABASE(base);
+    sqlite3_stmt         *stmt = NULL;
+    g_autoptr(GPtrArray)  rows = NULL;
+    gint                  rc;
+
+    g_return_val_if_fail(self->db != NULL, NULL);
+
+    rows = g_ptr_array_new_with_free_func(
+        (GDestroyNotify)lc_db_token_usage_free);
+
+    sqlite_lock(self);
+    rc = sqlite3_prepare_v2(self->db,
+        "SELECT COUNT(*), MAX(recorded_at), model, SUM(input_tokens), "
+        "       SUM(output_tokens), SUM(cost_usd_micros) "
+        "FROM token_usage GROUP BY model ORDER BY model",
+        -1, &stmt, NULL);
+    if (rc == SQLITE_OK) {
+        while ((rc = sqlite3_step(stmt)) == SQLITE_ROW)
+            g_ptr_array_add(rows, lc_db_token_usage_new(
+                sqlite3_column_int64(stmt, 0),
+                sqlite3_column_int64(stmt, 1),
+                NULL, NULL, NULL, NULL,
+                (const gchar *)sqlite3_column_text(stmt, 2),
+                sqlite3_column_int64(stmt, 3),
+                sqlite3_column_int64(stmt, 4),
+                sqlite3_column_int64(stmt, 5)));
+    }
+    if (rc != SQLITE_DONE) {
+        set_sqlite_error(error, self->db, "sum_token_usage");
+        g_clear_pointer(&rows, g_ptr_array_unref);
+    }
+    sqlite3_finalize(stmt);
+    sqlite_unlock(self);
+    return g_steal_pointer(&rows);
+}
+
+
 static GPtrArray *
 sqlite_query_token_usage_locked(
     LcDatabase  *base,
@@ -3451,6 +3526,8 @@ lc_sqlite_database_iface_init(LcDatabaseInterface *iface)
     iface->add_token_usage    = sqlite_add_token_usage_locked;
     iface->add_token_usage_total = sqlite_add_token_usage_total_locked;
     iface->query_token_usage  = sqlite_query_token_usage_locked;
+    iface->sum_token_usage    = sqlite_sum_token_usage;
+    iface->count_rows         = sqlite_count_rows;
 
     iface->add_inbox_item     = sqlite_add_inbox_item_locked;
     iface->query_inbox_items  = sqlite_query_inbox_items_locked;

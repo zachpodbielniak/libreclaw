@@ -310,8 +310,13 @@ struct _LcDatabaseInterface {
                                        gint64       recorded_at,
                                        GError     **error);
 
-    /*< private >*/
-    gpointer _reserved[2];
+    /* totals the database adds up (Since 0.47.0; the two slots that were
+     * reserved) */
+    gboolean (*count_rows) (LcDatabase *self,
+                            gint64     *messages,
+                            gint64     *audit_entries,
+                            GError    **error);
+    GPtrArray * (*sum_token_usage) (LcDatabase *self, GError **error);
 };
 
 /* ---- Convenience wrappers ---- */
@@ -655,6 +660,24 @@ gboolean    lc_database_add_audit_entry (LcDatabase  *self,
                                          const gchar *detail,
                                          GError     **error);
 /**
+ * lc_database_count_rows:
+ * @self: an #LcDatabase
+ * @messages: (out) (optional): how many messages are stored
+ * @audit_entries: (out) (optional): how many audit entries are stored
+ * @error: (nullable): return location for an error
+ *
+ * Counts what is stored without reading it.
+ *
+ * Returns: %TRUE on success
+ *
+ * Since: 0.47.0
+ */
+gboolean    lc_database_count_rows         (LcDatabase  *self,
+                                            gint64      *messages,
+                                            gint64      *audit_entries,
+                                            GError     **error);
+
+/**
  * lc_database_query_audit:
  * @self: the instance to query
  * @action: the instance to query
@@ -732,6 +755,28 @@ GPtrArray * lc_database_query_token_usage (LcDatabase  *self,
                                            const gchar *channel,
                                            gint64       since,
                                            gint         limit,
+                                           GError     **error);
+
+/**
+ * lc_database_sum_token_usage:
+ * @self: an #LcDatabase
+ * @error: (nullable): return location for an error
+ *
+ * Adds up every recorded turn, one row for each model.  In such a row
+ * the token counts and the cost are totals, @id is how many turns there
+ * were, @recorded_at is when the last one ran, and every other member is
+ * unset; the model is %NULL for turns recorded without one.  The rows are
+ * in order of model.
+ *
+ * This is what a page that shows totals asks for:
+ * lc_database_query_token_usage() without a limit reads the whole table.
+ *
+ * Returns: (transfer full) (nullable) (element-type LcDbTokenUsage): the
+ *   totals, released with g_ptr_array_unref(), or %NULL on error
+ *
+ * Since: 0.47.0
+ */
+GPtrArray * lc_database_sum_token_usage   (LcDatabase  *self,
                                            GError     **error);
 
 /**

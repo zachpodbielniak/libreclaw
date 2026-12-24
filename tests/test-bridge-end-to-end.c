@@ -24,6 +24,8 @@
 #include <mcp.h>
 #include <libsoup/soup.h>
 
+#include <string.h>
+
 /* ── echo tool on the client side ─────────────────────────────────── */
 
 static McpToolResult *
@@ -212,6 +214,41 @@ on_call_mcp_done (GObject *source, GAsyncResult *res, gpointer user_data)
 static gboolean
 call_done_pred (gpointer data) { return ((CallCtx *) data)->done; }
 
+/* A tools/call of "echo" with @text, under the id "1". */
+static JsonNode *
+echo_request (const gchar *text)
+{
+    JsonNode *node = json_from_string (
+        "{\"jsonrpc\":\"2.0\",\"id\":\"1\",\"method\":\"tools/call\","
+        "\"params\":{\"name\":\"echo\",\"arguments\":{}}}", NULL);
+
+    json_object_set_string_member (
+        json_object_get_object_member (
+            json_object_get_object_member (json_node_get_object (node),
+                                           "params"), "arguments"),
+        "text", text);
+    return node;
+}
+
+/* @cc got the echo of @text, under the id "1"; frees its result. */
+static void
+assert_echoed (CallCtx     *cc,
+               const gchar *text)
+{
+    JsonObject *response;
+
+    g_assert_no_error (cc->error);
+    g_assert_nonnull (cc->result);
+    response = json_node_get_object (cc->result);
+    g_assert_cmpstr (json_object_get_string_member (response, "id"), ==, "1");
+    g_assert_cmpstr (json_object_get_string_member (
+        json_array_get_object_element (
+            json_object_get_array_member (
+                json_object_get_object_member (response, "result"),
+                "content"), 0), "text"), ==, text);
+    g_clear_pointer (&cc->result, json_node_unref);
+}
+
 static void
 test_full_round_trip (void)
 {
@@ -379,6 +416,38 @@ test_full_round_trip (void)
                               ==, "round-trip-text");
         }
         json_node_unref (cc.result);
+    }
+
+    /* ── two calls whose callers both picked the id "1" at once: each
+     * is answered with its own result, under the id it used ── */
+    {
+        CallCtx one = { NULL, NULL, FALSE };
+        CallCtx two = { NULL, NULL, FALSE };
+        g_autoptr(JsonNode) r1 = echo_request ("first");
+        g_autoptr(JsonNode) r2 = echo_request ("second");
+
+        lc_bridge_call_mcp_async (LC_BRIDGE (sctx->the_channel), "echoer",
+                                   r1, NULL, on_call_mcp_done, &one);
+        lc_bridge_call_mcp_async (LC_BRIDGE (sctx->the_channel), "echoer",
+                                   r2, NULL, on_call_mcp_done, &two);
+        g_assert_true (pump_until (mctx, call_done_pred, &one, 5000));
+        g_assert_true (pump_until (mctx, call_done_pred, &two, 5000));
+        assert_echoed (&one, "first");
+        assert_echoed (&two, "second");
+    }
+
+    /* ── a result past libsoup's 128 KiB limit: it arrives, and the
+     * bridge is still there ── */
+    {
+        CallCtx big = { NULL, NULL, FALSE };
+        g_autofree gchar *text = g_strnfill (300 * 1024, 'x');
+        g_autoptr(JsonNode) request = echo_request (text);
+
+        lc_bridge_call_mcp_async (LC_BRIDGE (sctx->the_channel), "echoer",
+                                   request, NULL, on_call_mcp_done, &big);
+        g_assert_true (pump_until (mctx, call_done_pred, &big, 5000));
+        assert_echoed (&big, text);
+        g_assert_true (lc_bridge_client_is_connected (cli));
     }
 
     /* ── teardown ── */
@@ -578,6 +647,26 @@ test_tool_registry_lists_live_tools (void)
         g_assert_true (saw_ping);
     }
     g_list_free_full (res.infos, (GDestroyNotify) lc_bridge_tool_info_free);
+
+    /* Two listings at once -- two agents' starts, a page and an API call
+     * -- both complete, each with everything. */
+    {
+        ToolsListResult one = { NULL, NULL, FALSE };
+        ToolsListResult two = { NULL, NULL, FALSE };
+
+        lc_bridge_tool_registry_list_tools_live_async (reg, NULL,
+            on_tools_list_done, &one);
+        lc_bridge_tool_registry_list_tools_live_async (reg, NULL,
+            on_tools_list_done, &two);
+        g_assert_true (pump_until (mctx, tools_list_pred, &one, 5000));
+        g_assert_true (pump_until (mctx, tools_list_pred, &two, 5000));
+        g_assert_cmpuint (g_list_length (one.infos), ==, 2);
+        g_assert_cmpuint (g_list_length (two.infos), ==, 2);
+        g_list_free_full (one.infos,
+                          (GDestroyNotify) lc_bridge_tool_info_free);
+        g_list_free_full (two.infos,
+                          (GDestroyNotify) lc_bridge_tool_info_free);
+    }
 
     lc_bridge_client_disconnect_async (cli, NULL, NULL, NULL);
     while (g_main_context_pending (mctx))
@@ -966,6 +1055,231 @@ test_handshake_once_per_connection (void)
     g_main_context_pop_thread_default (mctx);
 }
 
+/* ── an endpoint is removed, a frame is malformed (VENTURE #1002) ──── */
+
+typedef struct
+{
+    GMainContext         *mctx;
+    LcChannelManager     *mgr;
+    LcBridgeToolRegistry *reg;
+    LcBridgeServer       *srv;
+    ServerCtx            *sctx;
+    guint                 port;
+} Listener;
+
+static void
+listener_open (Listener *l)
+{
+    const gchar * const scopes[] = { "bridge", NULL };
+    g_autoptr(GPtrArray) keys =
+        g_ptr_array_new_with_free_func ((GDestroyNotify) lc_api_key_free);
+    g_autoptr(GError) error = NULL;
+
+    l->mctx = g_main_context_new ();
+    g_main_context_push_thread_default (l->mctx);
+    l->mgr = lc_channel_manager_new ();
+    l->reg = lc_bridge_tool_registry_new ();
+    l->srv = lc_bridge_server_new (l->mgr, l->reg);
+    g_ptr_array_add (keys, lc_api_key_new ("rm", "rmsecret", (GStrv) scopes,
+                                            NULL, NULL));
+    lc_bridge_server_set_api_keys (l->srv, keys);
+    g_assert_true (lc_bridge_server_start (l->srv, "127.0.0.1", 0, &error));
+    g_assert_no_error (error);
+    l->port = lc_bridge_server_get_port (l->srv);
+    l->sctx = server_ctx_new (l->mctx);
+    g_signal_connect (l->mgr, "channel-registered",
+                       G_CALLBACK (on_channel_registered), l->sctx);
+}
+
+static void
+listener_close (Listener *l)
+{
+    lc_bridge_server_stop (l->srv);
+    while (g_main_context_pending (l->mctx))
+        g_main_context_iteration (l->mctx, FALSE);
+    server_ctx_free (l->sctx);
+    g_object_unref (l->srv);
+    lc_bridge_tool_registry_unref (l->reg);
+    g_object_unref (l->mgr);
+    g_main_context_pop_thread_default (l->mctx);
+    g_main_context_unref (l->mctx);
+}
+
+static McpServer *
+echo_server_new (const gchar *name)
+{
+    McpServer *server = mcp_server_new (name, "1.0.0");
+    g_autoptr(McpTool) echo = mcp_tool_new ("echo", "echo the text arg");
+
+    mcp_server_add_tool (server, echo, echo_tool_handler, NULL, NULL);
+    return server;
+}
+
+static void
+test_removed_endpoint (void)
+{
+    Listener l = { 0 };
+    g_autoptr(LcBridgeClient) cli = NULL;
+    g_autoptr(McpServer) kept = echo_server_new ("kept");
+    g_autoptr(McpServer) removed = echo_server_new ("removed");
+    g_autoptr(McpTool) late = mcp_tool_new ("late", "added afterwards");
+    g_autoptr(JsonNode) request = echo_request ("x");
+    g_autofree gchar *url = NULL;
+    ClientCtx *cctx;
+    CallCtx call = { NULL, NULL, FALSE };
+    ToolsListResult res = { NULL, NULL, FALSE };
+
+    listener_open (&l);
+    cli = lc_bridge_client_new (l.mctx);
+    url = g_strdup_printf ("ws://127.0.0.1:%u/api/v1/bridge", l.port);
+    lc_bridge_client_set_url (cli, url);
+    lc_bridge_client_set_bearer_token (cli, "rmsecret");
+    lc_bridge_client_add_mcp_endpoint (cli, "kept", NULL, kept);
+    lc_bridge_client_add_mcp_endpoint (cli, "removed", NULL, removed);
+    cctx = client_ctx_new (l.mctx);
+    lc_bridge_client_connect_async (cli, NULL, on_client_connect_done, cctx);
+    g_assert_true (pump_until (l.mctx, client_connected, cctx, 5000));
+    g_assert_true (pump_until (l.mctx, server_has_endpoints, l.sctx, 5000));
+
+    /* Both answer, so both are initialized and would notify. */
+    lc_bridge_tool_registry_list_tools_live_async (l.reg, NULL,
+                                                   on_tools_list_done, &res);
+    g_assert_true (pump_until (l.mctx, tools_list_pred, &res, 5000));
+    g_assert_cmpuint (g_list_length (res.infos), ==, 2);
+    g_list_free_full (res.infos, (GDestroyNotify) lc_bridge_tool_info_free);
+
+    /* A call is on its way when the endpoint goes: it is answered. */
+    lc_bridge_call_mcp_async (LC_BRIDGE (l.sctx->the_channel), "removed",
+                               request, NULL, on_call_mcp_done, &call);
+    lc_bridge_client_remove_mcp_endpoint (cli, "removed");
+    g_assert_true (pump_until (l.mctx, call_done_pred, &call, 5000));
+    g_assert_error (call.error, LC_BRIDGE_ERROR, LC_BRIDGE_ERROR_TRANSPORT);
+    g_clear_error (&call.error);
+
+    /* The caller still holds the server, which has news to send. */
+    mcp_server_add_tool (removed, late, echo_tool_handler, NULL, NULL);
+    mcp_server_notify_tools_changed (removed);
+    while (g_main_context_pending (l.mctx))
+        g_main_context_iteration (l.mctx, FALSE);
+
+    /* A listing asks the endpoint that is left and completes. */
+    memset (&res, 0, sizeof (res));
+    lc_bridge_tool_registry_list_tools_live_async (l.reg, NULL,
+                                                   on_tools_list_done, &res);
+    g_assert_true (pump_until (l.mctx, tools_list_pred, &res, 5000));
+    g_assert_cmpuint (g_list_length (res.infos), ==, 1);
+    g_assert_cmpstr (lc_bridge_tool_info_get_endpoint_id (res.infos->data),
+                     ==, "kept");
+    g_list_free_full (res.infos, (GDestroyNotify) lc_bridge_tool_info_free);
+
+    /* The same server may be offered again. */
+    lc_bridge_client_add_mcp_endpoint (cli, "again", NULL, removed);
+    {
+        gint64 deadline = g_get_monotonic_time () + 5 * G_USEC_PER_SEC;
+        guint n = 0;
+
+        while (n != 2 && g_get_monotonic_time () < deadline)
+        {
+            GList *eps;
+
+            g_main_context_iteration (l.mctx, FALSE);
+            eps = lc_bridge_list_mcp_endpoints (
+                LC_BRIDGE (l.sctx->the_channel));
+            n = g_list_length (eps);
+            g_list_free_full (eps,
+                (GDestroyNotify) lc_bridge_mcp_endpoint_info_free);
+        }
+        g_assert_cmpuint (n, ==, 2);
+    }
+    memset (&call, 0, sizeof (call));
+    lc_bridge_call_mcp_async (LC_BRIDGE (l.sctx->the_channel), "again",
+                               request, NULL, on_call_mcp_done, &call);
+    g_assert_true (pump_until (l.mctx, call_done_pred, &call, 5000));
+    assert_echoed (&call, "x");
+
+    /* The client goes first; its servers are still ours. */
+    g_clear_object (&cli);
+    {
+        g_autoptr(McpTool) last = mcp_tool_new ("last", "after the client");
+
+        mcp_server_add_tool (kept, last, echo_tool_handler, NULL, NULL);
+        mcp_server_notify_tools_changed (kept);
+    }
+    client_ctx_free (cctx);
+    listener_close (&l);
+}
+
+static void
+on_raw_message (SoupWebsocketConnection *conn,
+                gint                     type,
+                GBytes                  *message,
+                gpointer                 user_data)
+{
+    gchar **out = user_data;
+
+    (void) conn;
+    (void) type;
+    if (*out == NULL)
+        *out = g_strndup (g_bytes_get_data (message, NULL),
+                          g_bytes_get_size (message));
+}
+
+static void
+on_raw_connected (GObject *source, GAsyncResult *res, gpointer user_data)
+{
+    SoupWebsocketConnection **out = user_data;
+
+    *out = soup_session_websocket_connect_finish (SOUP_SESSION (source),
+                                                  res, NULL);
+}
+
+static gboolean
+pointer_set (gpointer data) { return *(gpointer *) data != NULL; }
+
+/* A frame that is not one of ours is answered with one control.error whose
+ * payload is {code, message}; it used to hold a whole second envelope,
+ * and each one leaked. */
+static void
+test_malformed_frame_answer (void)
+{
+    Listener l = { 0 };
+    g_autoptr(SoupSession) session = NULL;
+    g_autoptr(SoupMessage) msg = NULL;
+    g_autoptr(SoupWebsocketConnection) conn = NULL;
+    g_autoptr(JsonNode) reply = NULL;
+    g_autofree gchar *url = NULL;
+    g_autofree gchar *text = NULL;
+    JsonObject *payload;
+
+    listener_open (&l);
+    session = soup_session_new ();
+    url = g_strdup_printf ("ws://127.0.0.1:%u/api/v1/bridge", l.port);
+    msg = soup_message_new ("GET", url);
+    soup_message_headers_replace (soup_message_get_request_headers (msg),
+                                  "Authorization", "Bearer rmsecret");
+    soup_session_websocket_connect_async (session, msg, NULL, NULL,
+                                          G_PRIORITY_DEFAULT, NULL,
+                                          on_raw_connected, &conn);
+    g_assert_true (pump_until (l.mctx, pointer_set, &conn, 5000));
+    g_signal_connect (conn, "message", G_CALLBACK (on_raw_message), &text);
+    soup_websocket_connection_send_text (conn, "{\"v\":1}");
+    g_assert_true (pump_until (l.mctx, pointer_set, &text, 5000));
+
+    reply = json_from_string (text, NULL);
+    g_assert_cmpstr (json_object_get_string_member (
+        json_node_get_object (reply), "kind"), ==, "control.error");
+    payload = json_object_get_object_member (json_node_get_object (reply),
+                                             "payload");
+    g_assert_false (json_object_has_member (payload, "kind"));
+    g_assert_cmpint (json_object_get_int_member (payload, "code"), ==,
+                     LC_BRIDGE_ERROR_MALFORMED);
+    g_assert_cmpstr (json_object_get_string_member (payload, "message"), ==,
+                     "missing or non-string \"kind\"");
+
+    soup_websocket_connection_close (conn, SOUP_WEBSOCKET_CLOSE_NORMAL, NULL);
+    listener_close (&l);
+}
+
 int
 main (int argc, char **argv)
 {
@@ -983,5 +1297,9 @@ main (int argc, char **argv)
                      test_local_user_id_propagates_as_sender);
     g_test_add_func ("/lc/bridge/e2e/local-user-id/fallback",
                      test_no_local_user_id_falls_back_to_bridge_id);
+    g_test_add_func ("/lc/bridge/e2e/endpoint/removed",
+                     test_removed_endpoint);
+    g_test_add_func ("/lc/bridge/e2e/malformed-frame",
+                     test_malformed_frame_answer);
     return g_test_run ();
 }

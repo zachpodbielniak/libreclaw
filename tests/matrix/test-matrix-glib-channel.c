@@ -54,10 +54,19 @@
 
 static void dump_current(void);
 
+/* Wakes a waiting PUMP_UNTIL(), so one nothing arrives for fails. */
+static gboolean
+pump_tick(gpointer data)
+{
+    (void)data;
+    return G_SOURCE_CONTINUE;
+}
+
 /* Runs the default context until @cond, failing after WAIT_MS with what
  * the fixture had seen by then. */
 #define PUMP_UNTIL(cond) G_STMT_START { \
     gint64 _deadline = g_get_monotonic_time() + WAIT_MS * 1000; \
+    guint _tick = g_timeout_add(500, pump_tick, NULL); \
     while (!(cond)) { \
         g_main_context_iteration(NULL, TRUE); \
         if (g_get_monotonic_time() > _deadline) { \
@@ -65,6 +74,7 @@ static void dump_current(void);
             g_error("timed out waiting for " #cond); \
         } \
     } \
+    g_source_remove(_tick); \
 } G_STMT_END
 
 /* Runs the default context for @ms, for "nothing else arrives". */
@@ -2279,6 +2289,308 @@ test_sync_errors_recover(void)
     g_free(push_text(fx, ROOM, ALICE, "after the outage"));
     PUMP_UNTIL(fx->msgs->len == 1);
     g_assert_true(lc_channel_is_connected(LC_CHANNEL(fx->bot)));
+    fx_free(fx);
+}
+
+/* Has @path answered by @handler instead. */
+static void
+swap_handler(
+    Fx                 *fx,
+    const gchar        *path,
+    MockHandler         handler
+){
+    MockHomeserver *mock = fx->server->mock;
+    guint i;
+
+    for (i = 0; i < mock->routes->len; i++) {
+        MockRoute *route = g_ptr_array_index(mock->routes, i);
+
+        if (g_strcmp0(route->path, path) == 0) {
+            route->handler = handler;
+            return;
+        }
+    }
+    g_assert_not_reached();
+}
+
+/* whoami is answered 404 while this is above zero: a proxy whose
+ * homeserver is not up yet. */
+static guint whoami_failures = 0;
+
+static void
+h_whoami_late(
+    MockHomeserver    *mock,
+    SoupServerMessage *msg,
+    const MockRequest *request,
+    gpointer           user_data
+){
+    if (whoami_failures > 0) {
+        whoami_failures--;
+        reply_json(msg, 404, "{}");
+        return;
+    }
+    h_whoami(mock, msg, request, user_data);
+}
+
+/*
+ * The homeserver is not there when the agent starts (VENTURE #1000): the
+ * connect fails, and is tried again by the channel until it works.
+ */
+static void
+test_first_connect_is_retried(void)
+{
+    Fx *fx = fx_new();
+
+    plain_room(fx, ROOM, PLAIN_MEMBERS, PLAIN_NAMES);
+    fx_bot(fx, FALSE);
+    swap_handler(fx, "/_matrix/client/v3/account/whoami", h_whoami_late);
+    lc_matrix_glib_channel_test_set_connect_retry(20);
+    whoami_failures = 3;
+
+    lc_channel_connect_async(LC_CHANNEL(fx->bot), NULL, on_connected, fx);
+    PUMP_UNTIL(fx->connected || fx->connect_error != NULL);
+    g_assert_nonnull(fx->connect_error);
+
+    PUMP_UNTIL(lc_channel_is_connected(LC_CHANNEL(fx->bot)));
+    g_assert_cmpuint(whoami_failures, ==, 0);
+    PUMP_UNTIL(bot_has_synced(fx));
+    g_free(push_text(fx, ROOM, ALICE, "are you there?"));
+    PUMP_UNTIL(fx->msgs->len == 1);
+
+    /* A wait that is running ends with a disconnect. */
+    lc_channel_disconnect_async(LC_CHANNEL(fx->bot), NULL, NULL, NULL);
+    whoami_failures = 100;
+    g_clear_error(&fx->connect_error);
+    fx->connected = FALSE;
+    lc_channel_connect_async(LC_CHANNEL(fx->bot), NULL, on_connected, fx);
+    PUMP_UNTIL(fx->connect_error != NULL);
+    lc_channel_disconnect_async(LC_CHANNEL(fx->bot), NULL, NULL, NULL);
+    whoami_failures = 0;
+    pump_for(200);
+    g_assert_false(lc_channel_is_connected(LC_CHANNEL(fx->bot)));
+
+    lc_matrix_glib_channel_test_set_connect_retry(0);
+    fx_free(fx);
+}
+
+/*
+ * The token stops working while the agent runs, and its file gets a new
+ * one: the channel connects with that, and hears the room again.
+ */
+static void
+test_renewed_token_file(void)
+{
+    Fx *fx = fx_new();
+    g_autofree gchar *path = g_build_filename(fx->dir, "token.json", NULL);
+
+    plain_room(fx, ROOM, PLAIN_MEMBERS, PLAIN_NAMES);
+    fx_route_rooms(fx);
+    g_assert_true(g_file_set_contents(
+        path, "{\"access_token\":\"" BOT_TOKEN "\"}", -1, NULL));
+    fx->bot = lc_matrix_glib_channel_new(
+        mock_homeserver_get_url(fx->server->mock), BOT, NULL, FALSE);
+    lc_matrix_glib_channel_set_access_token_file(fx->bot, path);
+    g_signal_connect(fx->bot, "message-received", G_CALLBACK(on_message), fx);
+    lc_matrix_glib_channel_test_set_connect_retry(20);
+    fx_connect(fx);
+
+    allow_warnings();
+    g_hash_table_remove(fx->server->tokens, BOT_TOKEN);
+    PUMP_UNTIL(!lc_channel_is_connected(LC_CHANNEL(fx->bot)));
+
+    g_hash_table_replace(fx->server->tokens, g_strdup("tok-renewed"),
+                         e2ee_pair(BOT, BOT_DEVICE));
+    g_assert_true(g_file_set_contents(
+        path, "{\"access_token\":\"tok-renewed\"}", -1, NULL));
+    PUMP_UNTIL(lc_channel_is_connected(LC_CHANNEL(fx->bot)));
+    PUMP_UNTIL(bot_has_synced(fx));
+    g_free(push_text(fx, ROOM, ALICE, "welcome back"));
+    PUMP_UNTIL(fx->msgs->len >= 1);
+
+    lc_matrix_glib_channel_test_set_connect_retry(0);
+    fx_free(fx);
+}
+
+/* Refuses the sends whose body holds "refuse me", for good. */
+static void
+h_send_refusing(
+    MockHomeserver    *mock,
+    SoupServerMessage *msg,
+    const MockRequest *request,
+    gpointer           user_data
+){
+    if (request->body != NULL && strstr(request->body, "refuse me") != NULL) {
+        reply_json(msg, 413, "{\"errcode\":\"M_TOO_LARGE\"}");
+        return;
+    }
+    h_room_send(mock, msg, request, user_data);
+}
+
+/*
+ * One message the homeserver refuses must not mute the room (VENTURE
+ * #1000): it stayed at the head of matrix-glib's queue, and every later
+ * reply waited behind it for ever.
+ */
+static void
+test_refused_send_does_not_mute(void)
+{
+    Fx *fx = plain_fx(FALSE);
+    g_autoptr(GError) error = NULL;
+    LcOutboundMessage *out;
+
+    allow_warnings();
+    swap_handler(fx, "/_matrix/client/v3/rooms/" ROOM "/send/*",
+                 h_send_refusing);
+    out = lc_outbound_message_new("matrix", ROOM, NULL, "refuse me", NULL,
+                                  NULL);
+    g_assert_false(bot_send(fx, out, &error));
+    g_assert_error(error, LC_ERROR, LC_ERROR_CHANNEL_SEND);
+    lc_outbound_message_free(out);
+
+    g_clear_error(&error);
+    out = lc_outbound_message_new("matrix", ROOM, NULL, "the next one", NULL,
+                                  NULL);
+    g_assert_true(bot_send(fx, out, &error));
+    g_assert_no_error(error);
+    lc_outbound_message_free(out);
+    g_assert_cmpstr(json_object_get_string_member(
+                        content_of(last_from(fx, ROOM, BOT)), "body"),
+                    ==, "the next one");
+    fx_free(fx);
+}
+
+/* The next sync with more than one event of ROOM keeps the newest, says
+ * `limited`, and leaves the rest here for /messages. */
+static JsonArray *gap_missed = NULL;
+static guint gap_pages_asked = 0;
+static guint gap_page_failures = 0;
+
+static void
+h_sync_gap(
+    MockHomeserver    *mock,
+    SoupServerMessage *msg,
+    const MockRequest *request,
+    gpointer           user_data
+){
+    MockE2ee *server = user_data;
+    JsonArray *events = e2ee_array(
+        json_object_get_object_member(server->rooms, ROOM), "events");
+    g_autofree gchar *cursor = g_strconcat(BOT "|" BOT_DEVICE "|" ROOM, NULL);
+    gint64 from = json_object_get_int_member_with_default(server->cursors,
+                                                          cursor, 0);
+    guint n = json_array_get_length(events);
+    g_autoptr(JsonObject) response = NULL;
+    JsonObject *timeline;
+    JsonArray *kept;
+    guint i;
+
+    if (gap_missed != NULL || n < (guint)from + 2) {
+        h_sync(mock, msg, request, user_data);
+        return;
+    }
+
+    /* What was known, then what the sync leaves out. */
+    gap_missed = json_array_new();
+    for (i = (guint)from - 1; i < n - 1; i++)
+        json_array_add_object_element(gap_missed, e2ee_copy(
+            json_array_get_object_element(events, i)));
+    kept = json_array_new();
+    json_array_add_object_element(kept, e2ee_copy(
+        json_array_get_object_element(events, n - 1)));
+
+    response = e2ee_sync_response(server, BOT, BOT_DEVICE);
+    timeline = json_object_get_object_member(
+        json_object_get_object_member(
+            json_object_get_object_member(
+                json_object_get_object_member(response, "rooms"), "join"),
+            ROOM), "timeline");
+    json_object_set_array_member(timeline, "events", kept);
+    json_object_set_boolean_member(timeline, "limited", TRUE);
+    json_object_set_string_member(timeline, "prev_batch", "0");
+    e2ee_reply(msg, 200, response);
+}
+
+/* GET /messages: gap_missed newest first, two at a time; the token is
+ * how many were given already. */
+static void
+h_messages_gap(
+    MockHomeserver    *mock,
+    SoupServerMessage *msg,
+    const MockRequest *request,
+    gpointer           user_data
+){
+    const gchar *from = request->query != NULL
+        ? strstr(request->query, "from=") : NULL;
+    g_autoptr(JsonObject) reply = json_object_new();
+    g_autofree gchar *end = NULL;
+    JsonArray *chunk = json_array_new();
+    guint given;
+    guint n;
+    guint i;
+
+    (void)mock;
+    (void)user_data;
+    gap_pages_asked++;
+    if (gap_page_failures > 0) {
+        gap_page_failures--;
+        reply_json(msg, 404, "{\"errcode\":\"M_UNKNOWN\"}");
+        json_array_unref(chunk);
+        return;
+    }
+    g_assert_nonnull(from);
+    given = (guint)g_ascii_strtoull(from + strlen("from="), NULL, 10);
+    n = json_array_get_length(gap_missed);
+    for (i = given; i < MIN(given + 2, n); i++)
+        json_array_add_object_element(chunk, e2ee_copy(
+            json_array_get_object_element(gap_missed, n - 1 - i)));
+    json_object_set_array_member(reply, "chunk", chunk);
+    end = g_strdup_printf("%u", given + 2);
+    json_object_set_string_member(reply, "end", end);
+    e2ee_reply(msg, 200, reply);
+}
+
+/*
+ * A sync that skipped messages (VENTURE #1001): the four it left out are
+ * read back over pages and handed on in order with the one it brought --
+ * once each -- even when the first page fails, and what comes after the
+ * gap waits its turn.
+ */
+static void
+test_gap_is_read_back(gconstpointer data)
+{
+    Fx *fx = fx_new();
+    guint i;
+
+    plain_room(fx, ROOM, PLAIN_MEMBERS, PLAIN_NAMES);
+    mock_homeserver_add_handler(fx->server->mock, "GET",
+                                "/_matrix/client/v3/rooms/" ROOM "/messages",
+                                h_messages_gap, fx);
+    fx_bot(fx, FALSE);
+    fx_connect(fx);
+    g_free(push_text(fx, ROOM, ALICE, "0"));
+    PUMP_UNTIL(fx->msgs->len == 1);
+
+    gap_pages_asked = 0;
+    gap_page_failures = GPOINTER_TO_UINT(data);
+    swap_handler(fx, "/_matrix/client/v3/sync", h_sync_gap);
+    for (i = 1; i <= 5; i++) {
+        g_autofree gchar *body = g_strdup_printf("%u", i);
+
+        g_free(push_text(fx, ROOM, ALICE, body));
+    }
+    PUMP_UNTIL(gap_missed != NULL);
+    g_free(push_text(fx, ROOM, ALICE, "6"));
+    PUMP_UNTIL(fx->msgs->len >= 7);
+    pump_for(200);
+
+    g_assert_cmpuint(fx->msgs->len, ==, 7);
+    for (i = 0; i < 7; i++) {
+        g_autofree gchar *body = g_strdup_printf("%u", i);
+
+        g_assert_cmpstr(lc_inbound_message_get_body(msg_at(fx, i)), ==, body);
+    }
+    g_assert_cmpuint(gap_pages_asked, ==, 3 + GPOINTER_TO_UINT(data));
+    g_clear_pointer(&gap_missed, json_array_unref);
     fx_free(fx);
 }
 
@@ -10309,6 +10621,16 @@ main(int argc, char *argv[])
                     test_unref_during_sync);
     g_test_add_func("/mg-channel/lifecycle/sync-errors-recover",
                     test_sync_errors_recover);
+    g_test_add_func("/mg-channel/connect/first-one-is-retried",
+                    test_first_connect_is_retried);
+    g_test_add_func("/mg-channel/connect/renewed-token-file",
+                    test_renewed_token_file);
+    g_test_add_func("/mg-channel/send/a-refused-one-does-not-mute",
+                    test_refused_send_does_not_mute);
+    g_test_add_data_func("/mg-channel/gap/read-back", GUINT_TO_POINTER(0),
+                         test_gap_is_read_back);
+    g_test_add_data_func("/mg-channel/gap/page-fails-once",
+                         GUINT_TO_POINTER(1), test_gap_is_read_back);
     g_test_add_func("/mg-channel/inject-route", test_inject_route);
     g_test_add_func("/mg-channel/e2ee/receive-and-mention",
                     test_e2ee_receive_and_mention);

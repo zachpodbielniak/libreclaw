@@ -26,6 +26,14 @@ G_BEGIN_DECLS
 #define LC_API_SSE_MAX_CLIENTS 32
 
 /*
+ * LC_API_SSE_MAX_PENDING:
+ *
+ * How many bytes of events a stream may leave unread before the next event
+ * closes it (VENTURE #1002).  Room for a burst; an EventSource reconnects.
+ */
+#define LC_API_SSE_MAX_PENDING ((gsize)4 * 1024 * 1024)
+
+/*
  * lc_api_server_test_set_max_sse_clients:
  *
  * Test seam: lowers the stream limit so a test need not open 33.

@@ -120,7 +120,9 @@ Keys can have an optional =rate_limit= in the format =<count>/<window>=:
 - =1000/hour= --- 1000 requests per hour
 - =10/sec= --- 10 requests per second
 
-When exceeded, the API returns =429 Too Many Requests= with a =Retry-After= header.
+Those three windows are all there are.  A key whose =rate_limit= is written any other way (=100/day=, =60/minute=) has *no* limit, and loading the credentials warns about it, naming the key (VENTURE #1002); the bridge's credentials file is read the same way.
+
+When exceeded, the API returns =429 Too Many Requests= with a =Retry-After= header: the seconds until the key's window starts again, at least 1.
 
 ** IP Allowlist
 Keys can restrict access to specific IP ranges using CIDR notation:
@@ -311,7 +313,7 @@ curl -N -H "Authorization: Bearer token" \
      http://localhost:8081/api/v1/events
 #+end_src
 
-Who may open it (since 0.45.0, VENTURE #830).  A key (=Authorization: Bearer= or =?token==, any scope) opens it from anywhere its own =allowed_ips= admit, within its =rate_limit= (since 0.45.2, VENTURE #885: the stream used to skip both, so a key confined to one address opened it from any, as often as it liked; refused with =403= and =429= as on every other route), and the answer carries =Access-Control-Allow-Origin: *=.  A session-bound key is refused it with =403= (since 0.45.2, VENTURE #884): the stream carries every session's events.  Without a key it opens only on a loopback bind, and only to a caller that is not a web page elsewhere: no =Origin= header (curl, a local program), or an =Origin= that is =localhost= or a loopback address --- the dashboard's visualizer --- which is echoed back as the allowed origin.  Any other page is answered =403=.  Before 0.45.0 every keyless request on loopback was answered with =Access-Control-Allow-Origin: *=, so any site the operator visited could read every message the agent received as it arrived.  At most 32 streams are open at once; one more is answered =503=.  The stream is chunked and unbuffered: the headers and the =connected= event are sent at once (they used to wait for the first broadcast), and a long-lived client is not held a copy of every event it was sent.
+Who may open it (since 0.45.0, VENTURE #830).  A key (=Authorization: Bearer= or =?token==, any scope) opens it from anywhere its own =allowed_ips= admit, within its =rate_limit= (since 0.45.2, VENTURE #885: the stream used to skip both, so a key confined to one address opened it from any, as often as it liked; refused with =403= and =429= as on every other route), and the answer carries =Access-Control-Allow-Origin: *=.  A session-bound key is refused it with =403= (since 0.45.2, VENTURE #884): the stream carries every session's events.  Without a key it opens only on a loopback bind, and only to a caller that is not a web page elsewhere: no =Origin= header (curl, a local program), or an =Origin= that is =localhost= or a loopback address --- the dashboard's visualizer --- which is echoed back as the allowed origin.  Any other page is answered =403=.  Before 0.45.0 every keyless request on loopback was answered with =Access-Control-Allow-Origin: *=, so any site the operator visited could read every message the agent received as it arrived.  At most 32 streams are open at once; one more is answered =503=.  The stream is chunked and unbuffered: the headers and the =connected= event are sent at once (they used to wait for the first broadcast), and a long-lived client is not held a copy of every event it was sent.  A client that stops reading is closed once more than 4 MiB of events wait for it (VENTURE #1002); an =EventSource= connects again by itself.
 
 *** Send Scope
 **** =POST /api/v1/send=

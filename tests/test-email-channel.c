@@ -10,6 +10,7 @@
 
 #include "libreclaw.h"
 #include "channel/lc-email-channel-private.h"
+#include "channel/lc-email-mime.h"
 
 #include <glib/gstdio.h>
 #include <string.h>
@@ -1369,9 +1370,11 @@ poll_watchdog(gpointer data)
  * it delivers (with a watchdog); the delivered message.
  */
 static LcInboundMessage *
-poll_once(
-    FakeImap *f,
-    gsize     max_email_size
+poll_once_into(
+    FakeImap            *f,
+    gsize                max_email_size,
+    LcEmailHtmlHandling  html,
+    const gchar         *attachment_dir
 ){
     g_autoptr(LcEmailChannel) email = NULL;
     g_autofree gchar *dir = g_dir_make_tmp("lc-email-XXXXXX", NULL);
@@ -1390,6 +1393,9 @@ poll_once(
         (const gchar *const[]){"@company.com", NULL});
     lc_email_channel_set_require_dmarc(email, FALSE);
     lc_email_channel_set_max_email_size(email, max_email_size);
+    lc_email_channel_set_html_handling(email, html);
+    if (attachment_dir != NULL)
+        lc_email_channel_set_attachment_dir(email, attachment_dir);
     lc_email_channel_set_poll_interval(email, 3600);
     g_signal_connect(email, "message-received",
                      G_CALLBACK(on_email_received), got);
@@ -1410,6 +1416,256 @@ poll_once(
     g_rmdir(dir);
     msg = g_ptr_array_steal_index(got, 0);
     return msg;
+}
+
+static LcInboundMessage *
+poll_once(
+    FakeImap *f,
+    gsize     max_email_size
+){
+    return poll_once_into(f, max_email_size, LC_EMAIL_HTML_RAW_TEXT, NULL);
+}
+
+/* The body delivered for a message of @header (without From and the
+ * empty line) and @body. */
+static gchar *
+read_mail(
+    const gchar *header,
+    const gchar *body
+){
+    g_autofree gchar *whole = g_strconcat("From: alice@company.com\r\n",
+                                          header, "\r\n", NULL);
+    FakeImap *f = fake_imap_new(whole, body, 10);
+    LcInboundMessage *msg = poll_once(f, 0);
+    gchar *text = g_strdup(lc_inbound_message_get_body(msg));
+
+    lc_inbound_message_free(msg);
+    fake_imap_free(f);
+    return text;
+}
+
+/*
+ * What a mail client shows is what the agent reads (VENTURE #1001): it
+ * got the raw source -- boundaries, part headers and base64.
+ */
+static void
+test_mime_alternative(void)
+{
+    /* "Grüße, alles klar" and the same in HTML, in base64. */
+    g_autofree gchar *text = read_mail(
+        "Subject: =?utf-8?B?R3LDvMOfZQ==?=\r\n =?utf-8?Q?_aus_K=C3=B6ln?=\r\n"
+        "Content-Type: multipart/alternative;\r\n boundary=\"b 1\"\r\n",
+        "for old programs\r\n"
+        "--b 1\r\n"
+        "Content-Type: text/plain; charset=\"utf-8\"\r\n"
+        "Content-Transfer-Encoding: base64\r\n\r\n"
+        "R3LDvMOfZSwgYWxs\r\nZXMga2xhcg==\r\n"
+        "--b 1\r\n"
+        "Content-Type: text/html; charset=utf-8\r\n\r\n"
+        "<p>the HTML form</p>\r\n"
+        "--b 1--\r\n");
+
+    g_assert_cmpstr(text, ==,
+                    "Email from alice@company.com\n"
+                    "Subject: Gr\xc3\xbc\xc3\x9f" "e aus K\xc3\xb6ln\n\n"
+                    "Gr\xc3\xbc\xc3\x9f" "e, alles klar");
+}
+
+/* Only HTML, quoted-printable, in an 8-bit character set. */
+static void
+test_mime_html_only(void)
+{
+    g_autofree gchar *text = read_mail(
+        "Subject: x\r\n"
+        "Content-Type: multipart/alternative; boundary=b\r\n",
+        "--b\r\n"
+        "Content-Type: TEXT/HTML; charset=iso-8859-1\r\n"
+        "Content-Transfer-Encoding: Quoted-Printable\r\n\r\n"
+        "<p>caf=E9 au =\r\nlait</p>\r\n"
+        "--b--\r\n");
+
+    g_assert_nonnull(strstr(text, "caf\xc3\xa9 au lait"));
+    g_assert_null(strstr(text, "<p>"));
+    g_assert_null(strstr(text, "--b"));
+}
+
+/* raw-html hands HTML on as HTML, still decoded. */
+static void
+test_mime_raw_html(void)
+{
+    FakeImap *f = fake_imap_new("From: alice@company.com\r\n"
+                                "Content-Type: text/html\r\n"
+                                "Content-Transfer-Encoding: base64\r\n\r\n",
+                                "PGI+Ym9sZDwvYj4=\r\n", 10);
+    LcInboundMessage *msg = poll_once_into(f, 0, LC_EMAIL_HTML_RAW_HTML,
+                                           NULL);
+
+    g_assert_true(g_str_has_suffix(lc_inbound_message_get_body(msg),
+                                   "\n\n<b>bold</b>"));
+    lc_inbound_message_free(msg);
+    fake_imap_free(f);
+}
+
+/*
+ * Attachments are saved where attachment_dir says and nowhere else,
+ * whatever their sender called them, and never over a file that is
+ * there.
+ */
+static void
+test_mime_attachments(void)
+{
+    g_autofree gchar *top = g_dir_make_tmp("lc-attach-XXXXXX", NULL);
+    g_autofree gchar *dir = g_build_filename(top, "files", NULL);
+    g_autofree gchar *old = g_build_filename(dir, "report.pdf", NULL);
+    g_autofree gchar *kept = NULL;
+    FakeImap *f;
+    LcInboundMessage *msg;
+    GPtrArray *files;
+    guint i;
+    static const gchar *const names[] = {
+        "report.pdf", "authorized_keys", "caf\xc3\xa9 1.txt" };
+    static const gchar *const contents[] = { "PDF!", "key", "abc" };
+
+    g_assert_cmpint(g_mkdir(dir, 0700), ==, 0);
+    g_assert_true(g_file_set_contents(old, "mine", -1, NULL));
+
+    f = fake_imap_new(
+        "From: alice@company.com\r\nSubject: files\r\n"
+        "Content-Type: multipart/mixed; boundary=\"out\"\r\n\r\n",
+        "--out\r\n"
+        "Content-Type: multipart/alternative; boundary=\"out-in\"\r\n\r\n"
+        "--out-in\r\n\r\nsee the files\r\n"
+        "--out-in--\r\n"
+        "--out\r\n"
+        "Content-Type: application/pdf; name=\"report.pdf\"\r\n"
+        "Content-Disposition: attachment\r\n"
+        "Content-Transfer-Encoding: base64\r\n\r\nUERGIQ==\r\n"
+        "--out\r\n"
+        "Content-Type: application/octet-stream\r\n"
+        "Content-Disposition: attachment;\r\n"
+        " filename=\"../../.ssh/authorized_keys\"\r\n\r\nkey\r\n"
+        "--out\r\n"
+        "Content-Type: text/plain\r\n"
+        "Content-Disposition: attachment;\r\n"
+        " filename*0*=utf-8''caf%C3%A9;\r\n filename*1=\" 1.txt\"\r\n\r\n"
+        "abc\r\n"
+        "--out--\r\n", 10);
+    msg = poll_once_into(f, 0, LC_EMAIL_HTML_RAW_TEXT, dir);
+
+    g_assert_true(g_str_has_suffix(lc_inbound_message_get_body(msg),
+                                   "\n\nsee the files"));
+    files = lc_inbound_message_get_attachments(msg);
+    g_assert_nonnull(files);
+    g_assert_cmpuint(files->len, ==, G_N_ELEMENTS(names));
+    for (i = 0; i < files->len; i++) {
+        LcAttachment *file = g_ptr_array_index(files, i);
+        const gchar *path = lc_attachment_get_file_path(file);
+        g_autofree gchar *where = g_path_get_dirname(path);
+        g_autofree gchar *data = NULL;
+        GStatBuf st;
+
+        g_assert_cmpstr(lc_attachment_get_filename(file), ==, names[i]);
+        g_assert_cmpstr(where, ==, dir);
+        g_assert_true(g_file_get_contents(path, &data, NULL, NULL));
+        g_assert_cmpstr(data, ==, contents[i]);
+        g_assert_cmpint(g_stat(path, &st), ==, 0);
+        g_assert_cmpint(st.st_mode & 0777, ==, 0600);
+        g_assert_cmpint(g_unlink(path), ==, 0);
+    }
+    g_assert_true(g_file_get_contents(old, &kept, NULL, NULL));
+    g_assert_cmpstr(kept, ==, "mine");
+
+    lc_inbound_message_free(msg);
+    fake_imap_free(f);
+    g_unlink(old);
+    g_assert_cmpint(g_rmdir(dir), ==, 0);
+    g_assert_cmpint(g_rmdir(top), ==, 0);
+}
+
+/* A forwarded message is read too; nesting has an end. */
+static void
+test_mime_nested(void)
+{
+    g_autoptr(GString) deep = g_string_new(NULL);
+    g_autofree gchar *forwarded = NULL;
+    g_autofree gchar *text = NULL;
+    guint i;
+
+    forwarded = read_mail(
+        "Subject: Fwd\r\nContent-Type: multipart/mixed; boundary=b\r\n",
+        "--b\r\n\r\nplease look\r\n"
+        "--b\r\nContent-Type: message/rfc822\r\n\r\n"
+        "From: carol@example.com\r\nSubject: =?utf-8?Q?Caf=C3=A9?=\r\n\r\n"
+        "the original\r\n--b--\r\n");
+    g_assert_nonnull(strstr(forwarded, "please look"));
+    g_assert_nonnull(strstr(forwarded, "From: carol@example.com"));
+    g_assert_nonnull(strstr(forwarded, "Subject: Caf\xc3\xa9"));
+    g_assert_nonnull(strstr(forwarded, "the original"));
+
+    for (i = 0; i < 3000; i++)
+        g_string_append_printf(deep, "--b%u\r\nContent-Type: multipart/mixed;"
+                               " boundary=b%u\r\n\r\n", i, i + 1);
+    text = read_mail("Subject: deep\r\n"
+                     "Content-Type: multipart/mixed; boundary=b0\r\n",
+                     deep->str);
+    g_assert_nonnull(strstr(text, "Subject: deep"));
+}
+
+/* A header of many encoded words, whole ones or beginnings only, costs
+ * its length and not its square. */
+static void
+test_mime_many_words(gconstpointer data)
+{
+    g_autoptr(GString) value = g_string_new(NULL);
+    g_autofree gchar *text = NULL;
+    gint64 start;
+    guint i;
+
+    for (i = 0; i < 400000; i++)
+        g_string_append(value, data);
+    start = g_get_monotonic_time();
+    text = lc_email_decode_text(value->str);
+    g_assert_cmpint(g_get_monotonic_time() - start, <, 10 * G_USEC_PER_SEC);
+    g_assert_cmpuint(strlen(text), >, 0);
+}
+
+/* An outgoing message has what a mail server expects of one, and no
+ * value of it can add a header field. */
+static void
+test_mime_compose(void)
+{
+    g_autofree gchar *mail = lc_email_compose(
+        "Bot <bot@example.com>", "alice@company.com",
+        "Gr\xc3\xbc\xc3\x9f" "e\r\nBcc: eve@example.net",
+        "id@company.com>\r\nBcc: eve@example.net", "line\n.\nmore",
+        "<p>x</p>");
+    g_autofree gchar *subject = NULL;
+    g_autofree gchar *decoded = NULL;
+    g_autofree gchar *id = NULL;
+    g_autofree gchar *date = NULL;
+    g_autofree gchar *bcc = NULL;
+    guint count = 0;
+
+    subject = lc_email_header_field(mail, "Subject", &count);
+    g_assert_cmpuint(count, ==, 1);
+    g_assert_true(g_str_is_ascii(subject));
+    decoded = lc_email_decode_text(subject);
+    g_assert_cmpstr(decoded, ==,
+                    "Gr\xc3\xbc\xc3\x9f" "e  Bcc: eve@example.net");
+    id = lc_email_header_field(mail, "Message-ID", &count);
+    g_assert_nonnull(id);
+    g_assert_true(g_str_has_suffix(id, "@example.com>"));
+    date = lc_email_header_field(mail, "Date", &count);
+    g_assert_nonnull(date);
+    g_assert_true(g_regex_match_simple(
+        "^[A-Z][a-z]{2}, [0-9]{1,2} [A-Z][a-z]{2} [0-9]{4} "
+        "[0-9:]{8} [+-][0-9]{4}$", date, 0, 0));
+    bcc = lc_email_header_field(mail, "Bcc", &count);
+    g_assert_null(bcc);
+    g_assert_true(g_str_is_ascii(mail));
+    g_assert_null(strstr(mail, "\r\n.\r\n"));
+    /* "line\r\n.\r\nmore" */
+    g_assert_nonnull(strstr(mail, "bGluZQ0KLg0KbW9yZQ=="));
 }
 
 /*
@@ -1535,6 +1791,18 @@ main(int argc, char *argv[])
                     test_poll_oversized_body_not_fetched);
     g_test_add_func("/email-channel/poll/body-cut-to-cap",
                     test_poll_body_cut_to_cap);
+    g_test_add_func("/email-channel/mime/alternative",
+                    test_mime_alternative);
+    g_test_add_func("/email-channel/mime/html-only", test_mime_html_only);
+    g_test_add_func("/email-channel/mime/raw-html", test_mime_raw_html);
+    g_test_add_func("/email-channel/mime/attachments",
+                    test_mime_attachments);
+    g_test_add_func("/email-channel/mime/nested", test_mime_nested);
+    g_test_add_func("/email-channel/mime/compose", test_mime_compose);
+    g_test_add_data_func("/email-channel/mime/many-words", "=?u?q?a?=",
+                         test_mime_many_words);
+    g_test_add_data_func("/email-channel/mime/many-beginnings", "=?u?q? ",
+                         test_mime_many_words);
 
     return g_test_run();
 }

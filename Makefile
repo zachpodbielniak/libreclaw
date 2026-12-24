@@ -154,6 +154,7 @@ LIB_SOURCES = \
 	$(SRCDIR)/channel/lc-channel-manager.c \
 	$(SRCDIR)/channel/lc-channel-info.c \
 	$(SRCDIR)/channel/lc-matrix-channel.c \
+	$(SRCDIR)/channel/lc-mention-pill.c \
 	$(SRCDIR)/channel/lc-matrix-backend.c \
 	$(SRCDIR)/channel/lc-device-verifier.c \
 	$(SRCDIR)/channel/lc-matrix-tools.c \
@@ -161,6 +162,8 @@ LIB_SOURCES = \
 	$(SRCDIR)/channel/lc-cmacs-channel.c \
 	$(SRCDIR)/channel/lc-clawtilla-channel.c \
 	$(SRCDIR)/channel/lc-email-channel.c \
+	$(SRCDIR)/channel/lc-email-mime.c \
+	$(SRCDIR)/channel/lc-email-transport.c \
 	$(SRCDIR)/channel/lc-webhook-endpoint.c \
 	$(SRCDIR)/channel/lc-webhook-channel.c \
 	$(SRCDIR)/session/lc-session.c \

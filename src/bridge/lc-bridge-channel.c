@@ -85,6 +85,7 @@ endpoint_rec_free (gpointer data)
     if (rec->waiting != NULL)
         g_queue_free_full (rec->waiting, queued_call_free);
     g_free (rec->init_id);
+    mcp_mux_transport_set_send_callback (rec->transport, NULL, NULL, NULL);
     g_clear_object (&rec->client);
     g_clear_object (&rec->transport);
     g_clear_pointer (&rec->info, lc_bridge_mcp_endpoint_info_free);
@@ -235,6 +236,41 @@ ensure_endpoint (LcBridgeChannel *self,
 
 /* ── MCP handshake, once per endpoint per connection ──────────────── */
 
+/* A call's own JSON-RPC id (a JsonNode), on its GTask. */
+#define CALLER_ID_KEY "lc-bridge-caller-id"
+
+/* The endpoint a call went to (a string), on its GTask. */
+#define ENDPOINT_KEY "lc-bridge-endpoint"
+
+/*
+ * A copy of the JSON-RPC frame @frame whose id is @id, or @frame's own
+ * when @id is NULL.  json_node_copy() shares the object, so setting a
+ * member on one would write into the other.
+ */
+static JsonNode *
+frame_with_id (JsonNode *frame,
+               JsonNode *id)
+{
+    g_autoptr(JsonObject) copy = NULL;
+    JsonObjectIter iter;
+    const gchar *name;
+    JsonNode *value;
+    JsonNode *node;
+
+    if (id == NULL || !JSON_NODE_HOLDS_OBJECT (frame))
+        return json_node_copy (frame);
+
+    copy = json_object_new ();
+    json_object_iter_init (&iter, json_node_get_object (frame));
+    while (json_object_iter_next (&iter, &name, &value))
+        json_object_set_member (copy, name, json_node_ref (value));
+    json_object_set_member (copy, "id", json_node_ref (id));
+
+    node = json_node_new (JSON_NODE_OBJECT);
+    json_node_set_object (node, copy);
+    return node;
+}
+
 /* Put one correlated mcp.request on the wire.  Takes @task. */
 static void
 send_call (LcBridgeChannel *self,
@@ -245,6 +281,8 @@ send_call (LcBridgeChannel *self,
 {
     g_autoptr(JsonObject) payload = json_object_new ();
 
+    g_object_set_data_full (G_OBJECT (task), ENDPOINT_KEY,
+                            g_strdup (rec->endpoint_id), g_free);
     g_hash_table_insert (self->pending_calls, g_strdup (corr_id), task);
 
     json_object_set_string_member (payload, "endpoint", rec->endpoint_id);
@@ -257,10 +295,10 @@ send_call (LcBridgeChannel *self,
 /*
  * Send `initialize` to @rec's McpServer.
  *
- * The id is ours and cannot collide with a caller's: callers pass their
- * own JSON-RPC ids ("1", a registry counter) or get a "c<n>" one, never
- * this prefix.  Its response is recognised by that id in
- * handle_mcp_response() and never reaches pending_calls.
+ * The id is ours, like every id on this connection: a call goes out as
+ * "c<n>" whatever its caller named it, never with this prefix.  Its
+ * response is recognised by that id in handle_mcp_response() and never
+ * reaches pending_calls.
  */
 static void
 start_handshake (LcBridgeChannel *self,
@@ -393,6 +431,99 @@ finish_handshake (LcBridgeChannel *self,
 
 /* ── frame handlers ───────────────────────────────────────────────── */
 
+/*
+ * Fail the calls on the wire to @endpoint_id, or to every endpoint when it
+ * is NULL, with a copy of @error.  They are taken out of the table first:
+ * returning a task can re-enter and touch it.
+ */
+static void
+fail_pending (LcBridgeChannel *self,
+              const gchar     *endpoint_id,
+              const GError    *error)
+{
+    GHashTableIter it;
+    gpointer value;
+    GList *tasks = NULL;
+    GList *l;
+
+    g_hash_table_iter_init (&it, self->pending_calls);
+    while (g_hash_table_iter_next (&it, NULL, &value))
+    {
+        if (endpoint_id != NULL
+            && g_strcmp0 (g_object_get_data (G_OBJECT (value), ENDPOINT_KEY),
+                          endpoint_id) != 0)
+            continue;
+        tasks = g_list_prepend (tasks, g_object_ref (value));
+        g_hash_table_iter_remove (&it);
+    }
+    for (l = tasks; l != NULL; l = l->next)
+        g_task_return_error (G_TASK (l->data), g_error_copy (error));
+    g_list_free_full (tasks, g_object_unref);
+}
+
+/*
+ * Make our endpoints the ones in @arr, which is always the client's whole
+ * list: hello and mcp.endpoints_changed both send every endpoint it has.
+ * One that is missing was removed there.  It used to stay here, and since
+ * the client drops a request for an endpoint it does not have, every tool
+ * listing afterwards waited for ever (VENTURE #1002).  A call already on
+ * its way to it is answered with an error for the same reason.
+ */
+static void
+sync_endpoints (LcBridgeChannel *self,
+                JsonArray       *arr)
+{
+    g_autoptr(GHashTable) named = g_hash_table_new (g_str_hash, g_str_equal);
+    g_autoptr(GPtrArray) gone = g_ptr_array_new_with_free_func (g_free);
+    GHashTableIter it;
+    gpointer key;
+    guint n = json_array_get_length (arr);
+    guint i;
+
+    for (i = 0; i < n; i++)
+    {
+        JsonObject *eo = json_array_get_object_element (arr, i);
+        const gchar *eid;
+        const gchar *ename;
+
+        if (eo == NULL)
+            continue;
+        eid = json_object_has_member (eo, "id")
+              ? json_object_get_string_member (eo, "id") : NULL;
+        ename = json_object_has_member (eo, "name")
+                ? json_object_get_string_member (eo, "name") : NULL;
+        if (eid == NULL)
+            continue;
+        ensure_endpoint (self, eid, ename);
+        g_hash_table_add (named, (gpointer) eid);
+    }
+
+    g_hash_table_iter_init (&it, self->endpoints);
+    while (g_hash_table_iter_next (&it, &key, NULL))
+        if (!g_hash_table_contains (named, key))
+            g_ptr_array_add (gone, g_strdup (key));
+
+    for (i = 0; i < gone->len; i++)
+    {
+        const gchar *eid = g_ptr_array_index (gone, i);
+        g_autoptr(GError) error = NULL;
+        EndpointRec *rec = NULL;
+
+        /* Out of the table before anybody is told: a caller may call
+         * again from its callback. */
+        if (!g_hash_table_steal_extended (self->endpoints, eid, &key,
+                                          (gpointer *) &rec))
+            continue;
+        g_free (key);
+        error = g_error_new (LC_BRIDGE_ERROR, LC_BRIDGE_ERROR_TRANSPORT,
+                             "endpoint \"%s\" was removed by the bridge "
+                             "client before it answered", eid);
+        fail_waiters (rec, error);
+        fail_pending (self, eid, error);
+        endpoint_rec_free (rec);
+    }
+}
+
 static void
 handle_hello (LcBridgeChannel *self,
               const LcBridgeFrame *frame)
@@ -416,26 +547,11 @@ handle_hello (LcBridgeChannel *self,
     if (p != NULL && json_object_has_member (p, "mcp_endpoints"))
     {
         JsonArray *arr = json_object_get_array_member (p, "mcp_endpoints");
-        guint n = (arr != NULL) ? json_array_get_length (arr) : 0;
-        guint i;
 
-        for (i = 0; i < n; i++)
+        if (arr != NULL)
         {
-            JsonObject *eo = json_array_get_object_element (arr, i);
-            const gchar *eid;
-            const gchar *ename;
-
-            if (eo == NULL)
-                continue;
-            eid = json_object_has_member (eo, "id")
-                  ? json_object_get_string_member (eo, "id") : NULL;
-            ename = json_object_has_member (eo, "name")
-                    ? json_object_get_string_member (eo, "name") : NULL;
-            if (eid != NULL)
-            {
-                ensure_endpoint (self, eid, ename);
-                changed = TRUE;
-            }
+            sync_endpoints (self, arr);
+            changed = TRUE;
         }
     }
 
@@ -450,28 +566,13 @@ handle_endpoints_changed (LcBridgeChannel *self,
 {
     JsonObject *p = frame->payload;
     JsonArray  *arr;
-    guint       n, i;
 
     if (p == NULL || !json_object_has_member (p, "mcp_endpoints"))
         return;
     arr = json_object_get_array_member (p, "mcp_endpoints");
     if (arr == NULL)
         return;
-    n = json_array_get_length (arr);
-    for (i = 0; i < n; i++)
-    {
-        JsonObject *eo = json_array_get_object_element (arr, i);
-        const gchar *eid;
-        const gchar *ename;
-        if (eo == NULL)
-            continue;
-        eid = json_object_has_member (eo, "id")
-              ? json_object_get_string_member (eo, "id") : NULL;
-        ename = json_object_has_member (eo, "name")
-                ? json_object_get_string_member (eo, "name") : NULL;
-        if (eid != NULL)
-            ensure_endpoint (self, eid, ename);
-    }
+    sync_endpoints (self, arr);
     lc_bridge_emit_mcp_endpoints_changed (LC_BRIDGE (self));
 }
 
@@ -563,7 +664,10 @@ handle_mcp_response (LcBridgeChannel     *self,
             return;
         g_object_ref (task);
         g_hash_table_remove (self->pending_calls, corr_id);
-        g_task_return_pointer (task, json_node_copy (inner),
+        g_task_return_pointer (task,
+                                frame_with_id (inner,
+                                    g_object_get_data (G_OBJECT (task),
+                                                       CALLER_ID_KEY)),
                                 (GDestroyNotify) json_node_unref);
         g_object_unref (task);
     }
@@ -577,11 +681,17 @@ dispatch_frame_root (LcBridgeChannel *self, JsonNode *envelope)
 
     if (!lc_bridge_proto_decode (envelope, &frame, &error))
     {
-        send_envelope (self, LC_BRIDGE_FRAME_CONTROL_ERROR, NULL,
-                       json_node_get_object (
-                           lc_bridge_proto_encode_error (NULL,
-                               (gint) (error ? error->code : 0),
-                               error ? error->message : "decode failed")));
+        g_autoptr(JsonObject) payload = json_object_new ();
+
+        /* The payload alone: lc_bridge_proto_encode_error() builds a whole
+         * envelope, which went out as this one's payload and was never
+         * freed (VENTURE #1002). */
+        json_object_set_int_member (payload, "code",
+                                    error != NULL ? error->code : 0);
+        json_object_set_string_member (payload, "message",
+                                       error != NULL ? error->message
+                                                     : "decode failed");
+        send_envelope (self, LC_BRIDGE_FRAME_CONTROL_ERROR, NULL, payload);
         return;
     }
 
@@ -685,8 +795,6 @@ on_ws_closed (SoupWebsocketConnection *conn, gpointer user_data)
             "bridge disconnected before the endpoint answered");
         GHashTableIter it;
         gpointer key, value;
-        GList *tasks = NULL;
-        GList *l;
 
         g_hash_table_iter_init (&it, self->endpoints);
         while (g_hash_table_iter_next (&it, &key, &value))
@@ -698,17 +806,7 @@ on_ws_closed (SoupWebsocketConnection *conn, gpointer user_data)
             rec->handshake = HANDSHAKE_NONE;
         }
 
-        /* Steal first: returning a task can re-enter and touch the
-         * table. */
-        g_hash_table_iter_init (&it, self->pending_calls);
-        while (g_hash_table_iter_next (&it, &key, &value))
-        {
-            tasks = g_list_prepend (tasks, g_object_ref (value));
-            g_hash_table_iter_remove (&it);
-        }
-        for (l = tasks; l != NULL; l = l->next)
-            g_task_return_error (G_TASK (l->data), g_error_copy (gone));
-        g_list_free_full (tasks, g_object_unref);
+        fail_pending (self, NULL, gone);
     }
 
     g_signal_emit_by_name (self, "connection-changed", FALSE);
@@ -888,6 +986,8 @@ br_call_mcp_async (LcBridge            *bridge,
     GTask *task = g_task_new (bridge, cancellable, callback, user_data);
     EndpointRec *rec;
     g_autofree gchar *corr_id = NULL;
+    g_autoptr(JsonNode) own_id = NULL;
+    g_autoptr(JsonNode) wire = NULL;
 
     rec = g_hash_table_lookup (self->endpoints, endpoint_id);
     if (rec == NULL)
@@ -907,33 +1007,29 @@ br_call_mcp_async (LcBridge            *bridge,
         return;
     }
 
-    /* Use the inner JSON-RPC id as the correlation key so it
-     * round-trips through the McpServer on the other side unchanged.
-     * If the caller didn't supply one (shouldn't happen for
-     * tools/call) we synthesise one and inject it into the request. */
+    /* The call goes out under an id of our own and its response comes
+     * back under the caller's.  Callers do not know of each other: two
+     * tool listings both count from "tl-1", and an API client may name
+     * every call "1".  With their ids as the key the second call replaced
+     * the first, whose task was dropped and never answered (VENTURE
+     * #1001). */
+    corr_id = g_strdup_printf ("c%" G_GUINT64_FORMAT, self->next_corr_id++);
+    if (JSON_NODE_HOLDS_OBJECT (request))
     {
-        JsonObject *robj = json_node_get_object (request);
-        const gchar *jid = NULL;
+        JsonNode *caller_id =
+            json_object_get_member (json_node_get_object (request), "id");
 
-        if (robj != NULL && json_object_has_member (robj, "id"))
-            jid = json_object_get_string_member (robj, "id");
-
-        if (jid != NULL && jid[0] != '\0')
-        {
-            corr_id = g_strdup (jid);
-        }
-        else
-        {
-            corr_id = g_strdup_printf ("c%" G_GUINT64_FORMAT,
-                                        self->next_corr_id++);
-            if (robj != NULL)
-                json_object_set_string_member (robj, "id", corr_id);
-        }
+        if (caller_id != NULL)
+            g_object_set_data_full (G_OBJECT (task), CALLER_ID_KEY,
+                                    json_node_copy (caller_id),
+                                    (GDestroyNotify) json_node_unref);
     }
+    own_id = json_node_init_string (json_node_alloc (), corr_id);
+    wire = frame_with_id (request, own_id);
 
     if (rec->handshake == HANDSHAKE_READY)
     {
-        send_call (self, rec, task, corr_id, request);
+        send_call (self, rec, task, corr_id, wire);
         return;
     }
 
@@ -943,7 +1039,7 @@ br_call_mcp_async (LcBridge            *bridge,
         QueuedCall *qc = g_new0 (QueuedCall, 1);
 
         qc->task    = task;
-        qc->request = json_node_copy (request);
+        qc->request = json_node_ref (wire);
         qc->corr_id = g_strdup (corr_id);
         g_queue_push_tail (rec->waiting, qc);
     }
@@ -1057,6 +1153,13 @@ lc_bridge_channel_new_for_connection (const gchar             *bridge_id,
     self = g_object_new (LC_TYPE_BRIDGE_CHANNEL, NULL);
     self->bridge_id  = g_strdup (bridge_id);
     self->connection = g_object_ref (connection);
+    soup_websocket_connection_set_max_incoming_payload_size (
+        connection, LC_BRIDGE_MAX_MESSAGE_BYTES);
+#if SOUP_CHECK_VERSION (3, 8, 0)
+    /* A message is limited apart from its frames there. */
+    soup_websocket_connection_set_max_total_message_size (
+        connection, LC_BRIDGE_MAX_MESSAGE_BYTES);
+#endif
     return self;
 }
 

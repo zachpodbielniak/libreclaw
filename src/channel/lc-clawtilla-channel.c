@@ -2416,6 +2416,15 @@ connect_established(LcClawtillaChannel *self,
         return;
     }
 
+    /*
+     * A daemon that accepts and closes at once can fail the hello's write
+     * inside send_hello().  on_queue_broken() has then let the link go and
+     * scheduled the reconnect; saying "connected" here left the agent up
+     * and unreachable, with a read on nothing (VENTURE #1002).
+     */
+    if (self->queue == NULL)
+        return;
+
     self->connected = TRUE;
     start_read(self);
 
@@ -2436,7 +2445,9 @@ connect_established(LcClawtillaChannel *self,
     /* Open verifications, likewise: a level the daemon must not miss. */
     resend_verifications(self);
 
-    g_signal_emit_by_name(LC_CHANNEL(self), "connection-changed", TRUE);
+    /* Either of those writes may have found the link gone, likewise. */
+    if (self->connected)
+        g_signal_emit_by_name(LC_CHANNEL(self), "connection-changed", TRUE);
 }
 
 /*

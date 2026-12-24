@@ -25,6 +25,7 @@
 #include "libreclaw.h"
 #include "api/lc-api-server-private.h"
 
+#include <errno.h>
 #include <glib/gstdio.h>
 #include <netinet/in.h>
 #include <string.h>
@@ -107,6 +108,9 @@ typedef struct {
     guint     port;
     GMainLoop *loop;
     gchar    *failure;
+    LcApiServer *srv;
+    gint      sent;         /* atomic: KiB broadcast by flood_tick() */
+    gint      read;         /* atomic: KiB read by flood_thread() */
 } Ctx;
 
 #define EXPECT(ctx, cond, what)                                              \
@@ -186,6 +190,8 @@ events_thread(gpointer data)
     r = events(ctx->port, NULL, "?token=" RATED_KEY, &fd);
     EXPECT(ctx, status_of(r) == 429,
            "a key over its rate limit opened another stream");
+    EXPECT(ctx, strstr(r, "\r\nRetry-After: ") != NULL,
+           "429 does not say when to try again");
     close(fd);
     g_clear_pointer(&r, g_free);
 
@@ -242,6 +248,73 @@ limit_thread(gpointer data)
     return NULL;
 }
 
+/* 64 KiB to every stream, while the one that reads is close behind. */
+#define FLOOD_KIB (40 * 1024)
+
+static gboolean
+flood_tick(gpointer data)
+{
+    Ctx *ctx = data;
+    static gchar *json = NULL;
+
+    if (json == NULL)
+        json = g_strnfill(64 * 1024, 'x');
+    if (g_atomic_int_get(&ctx->sent) - g_atomic_int_get(&ctx->read) > 1024)
+        return G_SOURCE_CONTINUE;
+    lc_api_server_broadcast_event(ctx->srv, "flood", json);
+    if (g_atomic_int_add(&ctx->sent, 64) + 64 < FLOOD_KIB)
+        return G_SOURCE_CONTINUE;
+    g_clear_pointer(&json, g_free);
+    return G_SOURCE_REMOVE;
+}
+
+/*
+ * One client reads a stream far longer than what may wait, and gets all
+ * of it; another stops reading and is closed, rather than being sent all
+ * of it into the server's memory (VENTURE #1002).
+ */
+static gpointer
+flood_thread(gpointer data)
+{
+    Ctx *ctx = data;
+    g_autofree gchar *r = NULL;
+    g_autofree gchar *buf = g_malloc(256 * 1024);
+    gsize total = 0;
+    gsize held = 0;
+    gssize n;
+    int reading = -1;
+    int stalled = -1;
+
+    r = events(ctx->port, NULL, NULL, &stalled);
+    EXPECT(ctx, status_of(r) == 200, "the stalled stream did not open");
+    g_clear_pointer(&r, g_free);
+    r = events(ctx->port, NULL, NULL, &reading);
+    EXPECT(ctx, status_of(r) == 200, "the reading stream did not open");
+
+    g_timeout_add(1, flood_tick, ctx);
+    while (total < (gsize)FLOOD_KIB * 1024 &&
+           (n = recv(reading, buf, 256 * 1024, 0)) > 0) {
+        total += (gsize)n;
+        g_atomic_int_set(&ctx->read, (gint)(total / 1024));
+    }
+    EXPECT(ctx, total >= (gsize)FLOOD_KIB * 1024,
+           "a client that reads was not sent everything");
+
+    /* What the kernel had taken, and then the end: a timeout here is a
+     * stream still open. */
+    while ((n = recv(stalled, buf, 256 * 1024, 0)) > 0)
+        held += (gsize)n;
+    EXPECT(ctx, n == 0 || errno == ECONNRESET,
+           "a client that does not read was not closed");
+    EXPECT(ctx, held < (gsize)FLOOD_KIB * 1024,
+           "a client that does not read was sent everything");
+    close(reading);
+    close(stalled);
+
+    g_idle_add(quit_idle, ctx->loop);
+    return NULL;
+}
+
 static gboolean
 deadline_fired(gpointer data)
 {
@@ -259,7 +332,7 @@ run_against_server(
     g_autofree gchar *creds = g_build_filename(dir, "keys.yaml", NULL);
     LcApiServer *srv;
     GThread *thr;
-    Ctx ctx = { 0, NULL, NULL };
+    Ctx ctx = { 0 };
     guint deadline;
 
     g_assert_true(g_file_set_contents(creds,
@@ -277,6 +350,7 @@ run_against_server(
     if (max_streams > 0)
         lc_api_server_test_set_max_sse_clients(srv, max_streams);
 
+    ctx.srv = srv;
     ctx.port = lc_api_server_get_port(srv);
     ctx.loop = g_main_loop_new(NULL, FALSE);
     deadline = g_timeout_add_seconds(60, deadline_fired, NULL);
@@ -310,11 +384,19 @@ test_events_limit(void)
     run_against_server(limit_thread, 2);
 }
 
+static void
+test_events_unread(void)
+{
+    run_against_server(flood_thread, 0);
+}
+
 int
 main(int argc, char *argv[])
 {
     g_test_init(&argc, &argv, NULL);
     g_test_add_func("/api-events/origins-and-paths", test_events_and_paths);
     g_test_add_func("/api-events/stream-limit", test_events_limit);
+    g_test_add_func("/api-events/unread-stream-is-closed",
+                    test_events_unread);
     return g_test_run();
 }

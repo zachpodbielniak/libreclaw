@@ -14,7 +14,7 @@
 #ifndef LC_EMAIL_CHANNEL_PRIVATE_H
 #define LC_EMAIL_CHANNEL_PRIVATE_H
 
-#include <glib.h>
+#include <gio/gio.h>
 
 G_BEGIN_DECLS
 
@@ -77,6 +77,18 @@ gchar *lc_email_address_from_header(const gchar *value);
  */
 void lc_email_channel_set_converter_timeout_ms(LcEmailChannel *self,
                                                guint           timeout_ms);
+
+/*
+ * lc_email_channel_set_tls_database:
+ * @self: an #LcEmailChannel
+ * @database: (nullable): the certificates to trust
+ *
+ * What the IMAP and SMTP servers' certificates are checked against, in
+ * place of the system's trust store.  For a test with a CA of its own;
+ * set it before connecting.
+ */
+void lc_email_channel_set_tls_database(LcEmailChannel *self,
+                                       GTlsDatabase   *database);
 
 #endif /* __GI_SCANNER__ */
 

@@ -75,6 +75,7 @@ test_metadata(void)
 		"lc_database_load_sessions", "lc_database_load_archived_sessions",
 		"lc_database_load_messages", "lc_database_query_audit",
 		"lc_database_query_skill_runs", "lc_database_query_token_usage",
+		"lc_database_sum_token_usage",
 		"lc_database_get_inbox_item", "lc_outbound_message_get_mentions",
 		"lc_webhook_target_get_rooms", "lc_webhook_target_get_users",
 		"lc_audio_config_get_stt_options", "lc_api_key_get_scopes",

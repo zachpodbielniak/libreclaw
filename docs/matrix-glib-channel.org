@@ -124,12 +124,15 @@ Nothing reads a file, a socket or a database on that context:
 5. With encryption, a =MatrixCryptoMachine= with the =encryption_share= policy, started.
 6. Presence online, sync started, =connection-changed= =TRUE=; the device named if it has no name.
 
-A second connect while connecting or connected is refused (=LC_ERROR_CHANNEL_CONNECTION=). A sync that stops for good (a revoked token) emits =connection-changed= =FALSE=; matrix-glib's own back-off handles transient failures.
+A second connect while connecting or connected is refused (=LC_ERROR_CHANNEL_CONNECTION=). matrix-glib's own back-off handles transient failures of a sync that is running.
+
+*A connect that fails is tried again* (VENTURE #1000).  The caller hears of the failure at once, and the channel connects again by itself after 5 seconds, then twice as long each time up to 5 minutes, until it works or is disconnected.  An agent that starts before its homeserver (a reboot, a restarted container) is heard as soon as the server is there.  What only an edit can mend is not tried again: a refused configuration, or an access token the server does not take --- unless the token comes from =access_token_file=, which is read again at every connect, so renewing the file is enough.  A token refused while the channel runs takes the same way: =connection-changed= =FALSE=, and with a token file a connect that waits for a good one.
 
 ** Inbound
 
 1. Each room's =MatrixTimeline= is watched. An append at the end with nothing removed is a new event; it waits in the batch.
 2. The sync provider's =::synced= ends the batch. The initial sync's events are history and are dropped, as the libsoup channel skips its first =/sync=. Otherwise each event joins its room's queue, in order.
+   - *A gap is read back first* (VENTURE #1001).  After an outage a sync carries only a room's newest events and says =limited=; matrix-glib then drops the timeline.  The room's events are held while the channel pages back to the last event it knew (at most 4 pages of 50), and then all of them join the queue in the room's order, once each.  Past that bound, or when a page fails twice, what there is is handed on and a warning says that older messages were skipped.  Nothing is read back for the initial sync, for a room the agent has just joined, or for one it does not listen to.  The other rooms do not wait.
 3. A room hands on its head once nothing is pending on it:
    - its *room key*: an encrypted event that has not decrypted yet holds its room until =MatrixEncryptedEvent:decrypted= is notified, at most 60 s, then is given up on with a warning;
    - its *reply context*: the replied-to event from the timeline (no request) or =GET /context=; a failure hands the reply on with its own body;
@@ -202,6 +205,8 @@ Tests: =/mg-channel/thread/inbound= (the root recorded apart from the anchor, no
 ** Outbound
 
 Attachments first, one at a time --- loaded, uploaded (encrypted in an encrypted room: on a worker, the Matrix tools' own encryption step, since 0.45.0, VENTURE #812 --- it ran AES and SHA-256 over the whole file on the main loop), posted, and the next one only once that event is =SENT= --- then the =m.text=, built exactly as the libsoup channel builds it (speech tags stripped, mentions resolved against the room into =m.mentions= and pills, =m.in_reply_to= for a smart reply) --- except that an answer to a message written in a thread goes into the thread (see [[*Threads (VENTURE #723)][Threads]]). Whether an attachment is encrypted is decided once, when it is loaded, and carried to the end of its upload (VENTURE #763): the upload's callback used to ask the room again, so a room turned encrypted while a plain upload was in flight had that upload finished as an encrypted one, and the process crashed.  Tests: =/mg-channel/e2ee/reply-attachment-off-loop= and =/mg-channel/send/room-encrypted-mid-upload=.  The caller's task finishes when the text is =SENT=. =upload_deadline_seconds= and the caller's cancellable stop an upload; a disconnect fails every unfinished send once. matrix-glib's send queue retries a dropped connection and a 5xx, and never sends plaintext to an encrypted room.
+
+*A send the server refuses does not stop the room* (VENTURE #1000).  matrix-glib keeps an event it gave up on at the head of its room's queue until somebody retries or cancels it.  The channel cancels it as soon as its caller has been told, so the next reply goes out; before, one refused message (too large, a permission missing) held back every later one until a restart.  The same holds for reactions and the Matrix tools' sends, which use the same queue.
 
 * Creating rooms (VENTURE #478, Since 0.43.0)
 
