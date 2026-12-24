@@ -308,7 +308,7 @@ The routing and session paths pass session keys as plain strings. Since 0.30.18 
 - Auto-generated message IDs (=msg-<seq>-<timestamp>=)
 - Body preview truncation (~50 chars at word boundary)
 - Auto-save on add/remove
-- Resume-on-startup: resends "continue" for messages still in-flight after a restart
+- Resume-on-startup: resends "continue" for messages still in-flight after a restart, or asks for a message to be sent again when its session had no AI conversation yet (Since 0.47.0)
 
 *** Smart Routing (=src/routing/=)
 *LcSmartRouter* -- Per-message routing function. Given a prompt and routing config, scores the prompt using ai-glib's =AiPromptScorer= (14 weighted dimensions, sigmoid-calibrated confidence, < 1 ms) and selects the appropriate provider from the tier mapping for the active profile. Returns an =LcRouteDecision= or NULL if routing is disabled or the profile is OFF.

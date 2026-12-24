@@ -1239,6 +1239,40 @@ resume_prepare(LcSession *session, gpointer user_data)
         lc_session_set_ai_session_id(session, data->ai_session_id);
 }
 
+/* Tells the room a tracked message came from about it, on the channel
+ * its answer would have taken */
+static void
+resume_tell_room(
+    ResumeData  *data,
+    const gchar *session_key,
+    const gchar *notice
+){
+    g_autoptr(LcApp)   app = (LcApp *)g_weak_ref_get(&data->app_ref);
+    LcChannel         *channel;
+    LcOutboundMessage *note;
+
+    if (app == NULL)
+        return;
+
+    channel = lc_channel_manager_get_channel(app->channel_manager,
+                                             data->channel_id);
+    if (channel == NULL ||
+        LC_CHANNEL_GET_IFACE(channel)->send_message_async == NULL ||
+        LC_IS_WEBHOOK_CHANNEL(channel))
+    {
+        g_message("Notice for resumed message '%s' (session '%s') "
+                  "dropped: channel '%s' cannot reply",
+                  data->tracked_message_id, session_key,
+                  data->channel_id != NULL ? data->channel_id : "(none)");
+        return;
+    }
+
+    note = lc_outbound_message_new(data->channel_id, data->room_id, NULL,
+                                   notice, NULL, NULL);
+    lc_channel_send_message_async(channel, note, NULL, NULL, NULL);
+    lc_outbound_message_free(note);
+}
+
 /*
  * resume_refused:
  *
@@ -1253,33 +1287,9 @@ resume_refused(
     const gchar      *notice,
     gpointer          user_data
 ){
-    ResumeData        *data = (ResumeData *)user_data;
-    g_autoptr(LcApp)   app = (LcApp *)g_weak_ref_get(&data->app_ref);
-    LcChannel         *channel;
-    LcOutboundMessage *note;
-
     (void)manager;
 
-    if (app == NULL)
-        return;
-
-    channel = lc_channel_manager_get_channel(app->channel_manager,
-                                             data->channel_id);
-    if (channel == NULL ||
-        LC_CHANNEL_GET_IFACE(channel)->send_message_async == NULL ||
-        LC_IS_WEBHOOK_CHANNEL(channel))
-    {
-        g_message("Busy notice for resumed message '%s' (session '%s') "
-                  "dropped: channel '%s' cannot reply",
-                  data->tracked_message_id, session_key,
-                  data->channel_id != NULL ? data->channel_id : "(none)");
-        return;
-    }
-
-    note = lc_outbound_message_new(data->channel_id, data->room_id, NULL,
-                                   notice, NULL, NULL);
-    lc_channel_send_message_async(channel, note, NULL, NULL, NULL);
-    lc_outbound_message_free(note);
+    resume_tell_room((ResumeData *)user_data, session_key, notice);
 }
 
 /* ------------------------------------------------------------------ */
@@ -6256,6 +6266,26 @@ on_channels_connected(
                 continue;
             }
 
+            /*
+             * It came to a session with no conversation yet, and only its
+             * first words are kept: "continue" would continue nothing.
+             * Its sender is asked for it again.
+             */
+            if (msg_ai_session_id == NULL || *msg_ai_session_id == '\0') {
+                g_autofree gchar *id = g_strdup(msg_id);
+                g_autofree gchar *notice = g_strdup_printf(
+                    "I was restarted before I could answer your message "
+                    "(\"%s\"). Please send it again.",
+                    lc_tracked_message_get_body_preview(tmsg) != NULL
+                        ? lc_tracked_message_get_body_preview(tmsg) : "");
+
+                rdata = resume_data_new(self, id, msg_channel, msg_room);
+                resume_tell_room(rdata, msg_session_key, notice);
+                resume_data_free(rdata);
+                lc_message_tracker_remove(self->message_tracker, id);
+                continue;
+            }
+
             /* Send "continue" as a synthetic inbound message */
             resume_msg = lc_inbound_message_new(
                 msg_channel,
@@ -10673,6 +10703,20 @@ on_save_sessions_finish(
 }
 
 /*
+ * Writes down what a turn left, the CLI session it resumes above all, so
+ * that a kill before the next save does not start the conversation again.
+ * For every answered turn, whoever asked for it.
+ */
+static void
+app_save_sessions(LcApp *app)
+{
+    if (app != NULL && app->session_manager != NULL)
+        lc_session_manager_save_sessions_async(app->session_manager, NULL,
+                                               on_save_sessions_finish,
+                                               NULL);
+}
+
+/*
  * tts_strip_code_blocks:
  *
  * Returns a copy of @text with markdown code blocks removed so that
@@ -11472,6 +11516,9 @@ on_process_message_finish(
         goto out;
     }
 
+    /* Persist session state after successful AI call (async) */
+    app_save_sessions(app);
+
     if (outbound == NULL) {
         /* Tool-only response -- no text to send, not an error */
 
@@ -11523,11 +11570,6 @@ on_process_message_finish(
         lc_otel_set_str(data->otel_span, "ai.stop_reason",
                         ai_stop_reason_to_string((AiStopReason)stop_reason));
     }
-
-    /* Persist session state after successful AI call (async) */
-    lc_session_manager_save_sessions_async(app->session_manager,
-                                           NULL, on_save_sessions_finish,
-                                           NULL);
 
     /* Run outbound filter chain */
     if (app->plugin_manager != NULL) {
@@ -12659,6 +12701,11 @@ on_cron_ai_finish(
     GError                      *error    = NULL;
 
     outbound = lc_session_process_message_finish(session, result, &error);
+    if (error == NULL) {
+        g_autoptr(LcApp) app = (LcApp *)g_weak_ref_get(&data->app_ref);
+
+        app_save_sessions(app);
+    }
     if (outbound == NULL && error != NULL) {
         g_warning("Cron '%s': AI processing failed: %s",
                   data->name, error->message);
@@ -12871,6 +12918,11 @@ on_webhook_ai_finish(
     GError                      *error    = NULL;
 
     outbound = lc_session_process_message_finish(session, result, &error);
+    if (error == NULL) {
+        g_autoptr(LcApp) app = (LcApp *)g_weak_ref_get(&data->app_ref);
+
+        app_save_sessions(app);
+    }
     if (outbound == NULL && error != NULL) {
         g_warning("Webhook '%s': AI processing failed: %s",
                   data->name, error->message);
@@ -13293,6 +13345,11 @@ on_heartbeat_ai_finish(
     GError                      *error    = NULL;
 
     outbound = lc_session_process_message_finish(session, result, &error);
+    if (error == NULL) {
+        g_autoptr(LcApp) app = (LcApp *)g_weak_ref_get(&data->app_ref);
+
+        app_save_sessions(app);
+    }
     if (outbound == NULL && error != NULL) {
         g_warning("Heartbeat: AI processing failed: %s",
                   error->message);
@@ -13673,6 +13730,11 @@ on_command_ai_finish(
     GError                      *error    = NULL;
 
     outbound = lc_session_process_message_finish(session, result, &error);
+    if (error == NULL) {
+        g_autoptr(LcApp) app = (LcApp *)g_weak_ref_get(&data->app_ref);
+
+        app_save_sessions(app);
+    }
     if (outbound == NULL && error != NULL) {
         g_autofree gchar *err_msg = NULL;
 

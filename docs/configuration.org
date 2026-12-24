@@ -1512,7 +1512,7 @@ Controls in-flight message tracking. When a channel has =track_messages: true=, 
 1. When a message arrives on a channel with =track_messages: true=, it is registered in the message tracker with a unique ID (e.g., =msg-1-1740000000=).
 2. The tracker persists to =messages.yaml= in the =persist_dir=.
 3. When the AI response is delivered (or fails), the message is removed from the tracker.
-4. On restart, any messages still in the tracker are resumed: LibreClaw sets the AI session ID, sends ="continue"= to the session, and routes the response back to the original channel/room.
+4. On restart, any messages still in the tracker are resumed: LibreClaw sets the AI session ID, sends ="continue"= to the session, and routes the response back to the original channel/room. A message that came to a session with no AI conversation yet has nothing to continue, and only its first words were kept: its room is told that it went unanswered and asked to send it again (Since 0.47.0).
 
 *** Tracked Message State
 Messages are persisted to =messages.yaml=:

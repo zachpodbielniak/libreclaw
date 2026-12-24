@@ -185,11 +185,23 @@ write_config(Fx *fx, const gchar *rest)
 	g_assert_true(g_file_set_contents(fx->config_path, config, -1, NULL));
 }
 
+/* The app, over whatever a previous one left in the store */
+static void
+fx_start(Fx *fx)
+{
+	g_autoptr(GError) error = NULL;
+
+	fx->app = lc_app_new_embedded(fx->config_path, NULL, NULL);
+	g_assert_true(lc_app_start_embedded(fx->app, &error));
+	g_assert_no_error(error);
+	g_assert_true(lc_channel_manager_register(
+		lc_app_get_channel_manager(fx->app), LC_CHANNEL(fx->sink)));
+}
+
 static void
 fx_init(Fx *fx, const gchar *rest)
 {
 	g_autofree gchar *claude = NULL;
-	g_autoptr(GError) error = NULL;
 
 	fx->dir = g_dir_make_tmp("lc-turns-XXXXXX", NULL);
 	fx->config_path = g_build_filename(fx->dir, "config.yaml", NULL);
@@ -223,13 +235,8 @@ fx_init(Fx *fx, const gchar *rest)
 	write_script(fx->dir, "claude", "CLAUDE_CODE_PATH", claude);
 	write_config(fx, rest);
 
-	fx->app = lc_app_new_embedded(fx->config_path, NULL, NULL);
-	g_assert_true(lc_app_start_embedded(fx->app, &error));
-	g_assert_no_error(error);
-
 	fx->sink = g_object_new(TEST_TYPE_SINK_CHANNEL, NULL);
-	g_assert_true(lc_channel_manager_register(
-		lc_app_get_channel_manager(fx->app), LC_CHANNEL(fx->sink)));
+	fx_start(fx);
 }
 
 static void
@@ -391,6 +398,117 @@ test_usage_of_a_silent_turn(void)
 
 	rows = usage_rows(&fx);
 	g_assert_cmpuint(rows->len, ==, 2);
+	fx_clear(&fx);
+}
+
+/* The app's store, on a connection of the test's own */
+static LcDatabase *
+open_store(Fx *fx)
+{
+	g_autofree gchar *path = g_build_filename(fx->dir, "state",
+	                                          "libreclaw.db", NULL);
+	LcDatabase *db = LC_DATABASE(lc_sqlite_database_new());
+	g_autoptr(GError) error = NULL;
+
+	g_assert_true(lc_database_open(db, path, &error));
+	g_assert_no_error(error);
+	return db;
+}
+
+/* Does the store name the conversation of a session of @channel's? */
+static gboolean
+store_has_conversation(LcDatabase *db, const gchar *channel)
+{
+	g_autoptr(GError) error = NULL;
+	g_autoptr(GPtrArray) rows = lc_database_load_sessions(db, &error);
+	guint i;
+
+	g_assert_no_error(error);
+	for (i = 0; rows != NULL && i < rows->len; i++) {
+		LcDbSession *row = g_ptr_array_index(rows, i);
+
+		if (g_str_has_prefix(row->session_key, channel) &&
+		    g_strcmp0(row->ai_session_id, "sid") == 0)
+			return TRUE;
+	}
+	return FALSE;
+}
+
+/*
+ * Every answered turn is written down as it ends, not at the next chat
+ * reply or a clean stop: a cron job's, and one that said nothing.  Read
+ * while the app runs, which is what a kill would leave.
+ */
+static void
+test_turns_are_saved_as_they_end(void)
+{
+	Fx fx = { 0 };
+	g_autoptr(LcDatabase) db = NULL;
+
+	fx_init(&fx, FLAT_AI
+		"cron:\n"
+		"  - name: tick\n"
+		"    interval_seconds: 1\n"
+		"    payload_kind: ai_prompt\n"
+		"    prompt: hello\n");
+	db = open_store(&fx);
+	PUMP_UNTIL(store_has_conversation(db, "cron"));
+
+	say(&fx, "room", "SILENT");
+	PUMP_UNTIL(store_has_conversation(db, "sink"));
+	lc_database_close(db);
+	fx_clear(&fx);
+}
+
+/*
+ * A message in flight when the app went down, in a session that had no
+ * conversation yet: there is nothing to continue and its text is not
+ * kept, so its sender is asked for it again, once.  One with a
+ * conversation goes on in it.
+ */
+static void
+test_restart_asks_for_a_lost_message(void)
+{
+	Fx fx = { 0 };
+	g_autoptr(LcDatabase) db = NULL;
+	g_autoptr(LcMessageTracker) tracker = NULL;
+	guint i;
+	guint asked = 0;
+
+	fx_init(&fx, FLAT_AI);
+	fx_drop_app(&fx);
+
+	db = open_store(&fx);
+	tracker = lc_message_tracker_new(fx.dir);
+	lc_message_tracker_set_database(tracker, db);
+	lc_message_tracker_add(tracker, "lost", NULL, "sink", "lost-room",
+	                       "someone", "please water the plants");
+	lc_message_tracker_add(tracker, "kept", "sid", "sink", "kept-room",
+	                       "someone", "and the garden");
+
+	fx_start(&fx);
+	PUMP_UNTIL(fx.sink->sent->len == 2);
+	for (i = 0; i < 2; i++) {
+		const gchar *body = g_ptr_array_index(fx.sink->sent, i);
+
+		if (strstr(body, "please water the plants") != NULL) {
+			g_assert_nonnull(strstr(body, "send it again"));
+			asked++;
+		} else {
+			g_assert_true(g_str_has_prefix(body, "answer from "));
+		}
+	}
+	g_assert_cmpuint(asked, ==, 1);
+	g_assert_cmpuint(count_lines(fx.dir, "turns"), ==, 1);
+
+	/* Neither is in flight any more */
+	fx_drop_app(&fx);
+	g_clear_object(&tracker);
+	tracker = lc_message_tracker_new(fx.dir);
+	lc_message_tracker_set_database(tracker, db);
+	g_assert_true(lc_message_tracker_load(tracker, NULL));
+	g_assert_cmpuint(lc_message_tracker_get_count(tracker), ==, 0);
+	lc_database_close(db);
 	fx_clear(&fx);
 }
 
@@ -1009,6 +1127,10 @@ main(int argc, char *argv[])
 	                test_spoken_reply_leaves_the_next_turn_typing);
 	g_test_add_func("/app-turns/session/preview-is-whole-characters",
 	                test_preview_is_whole_characters);
+	g_test_add_func("/app-turns/session/saved-as-turns-end",
+	                test_turns_are_saved_as_they_end);
+	g_test_add_func("/app-turns/session/restart-asks-for-a-lost-message",
+	                test_restart_asks_for_a_lost_message);
 	g_test_add_func("/app-turns/cron/does-not-overlap",
 	                test_cron_does_not_overlap);
 	g_test_add_func("/app-turns/failover/reload-goes-back",
