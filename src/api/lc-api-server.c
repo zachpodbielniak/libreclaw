@@ -607,12 +607,63 @@ on_sse_client_finished(SoupServerMessage *msg, gpointer user_data)
     g_ptr_array_remove(self->sse_clients, msg);
 }
 
+/* Bytes appended to a stream and not yet written to its socket. */
+#define SSE_PENDING_KEY "lc-api-sse-pending"
+
+static void
+on_sse_wrote_data(
+    SoupServerMessage *msg,
+    guint              n_bytes,
+    gpointer           user_data
+){
+    gsize pending = GPOINTER_TO_SIZE(g_object_get_data(G_OBJECT(msg),
+                                                       SSE_PENDING_KEY));
+
+    (void)user_data;
+    pending -= MIN(pending, n_bytes);
+    g_object_set_data(G_OBJECT(msg), SSE_PENDING_KEY,
+                      GSIZE_TO_POINTER(pending));
+}
+
+static void
+sse_append(
+    SoupServerMessage *msg,
+    const gchar       *text,
+    gsize              length
+){
+    gsize pending = GPOINTER_TO_SIZE(g_object_get_data(G_OBJECT(msg),
+                                                       SSE_PENDING_KEY));
+
+    soup_message_body_append(soup_server_message_get_response_body(msg),
+                             SOUP_MEMORY_COPY, text, length);
+    g_object_set_data(G_OBJECT(msg), SSE_PENDING_KEY,
+                      GSIZE_TO_POINTER(pending + length));
+}
+
+/*
+ * sse_drop:
+ *
+ * Ends a stream whose client stopped reading.  Its socket is shut down
+ * rather than its response completed: a completed one would still wait to
+ * write what is held.  The failed write then finishes the message, which
+ * frees it all.
+ */
+static void
+sse_drop(SoupServerMessage *msg)
+{
+    GSocket *socket = soup_server_message_get_socket(msg);
+
+    if (socket != NULL)
+        g_socket_shutdown(socket, TRUE, TRUE, NULL);
+}
+
 static void
 broadcast_sse_event(LcApiServer *self,
                     const gchar *event_type,
                     const gchar *json_data)
 {
     guint i;
+    gsize length;
     g_autofree gchar *payload = NULL;
 
     if (self->sse_clients == NULL || self->sse_clients->len == 0)
@@ -621,15 +672,27 @@ broadcast_sse_event(LcApiServer *self,
     payload = g_strdup_printf("event: %s\ndata: %s\n\n",
                               event_type, json_data);
 
-    for (i = 0; i < self->sse_clients->len; i++) {
-        SoupServerMessage *client;
-        SoupMessageBody   *body;
+    length = strlen(payload);
 
-        client = (SoupServerMessage *)g_ptr_array_index(
-            self->sse_clients, i);
-        body = soup_server_message_get_response_body(client);
-        soup_message_body_append(body, SOUP_MEMORY_COPY,
-                                 payload, strlen(payload));
+    /* Downwards: a client may leave the array on the way. */
+    for (i = self->sse_clients->len; i-- > 0;) {
+        SoupServerMessage *client = g_ptr_array_index(self->sse_clients, i);
+        gsize pending = GPOINTER_TO_SIZE(
+            g_object_get_data(G_OBJECT(client), SSE_PENDING_KEY));
+
+        /*
+         * A client that stays connected and does not read -- a suspended
+         * laptop -- was sent every event into memory until its TCP
+         * connection died (VENTURE #1002).
+         */
+        if (pending > LC_API_SSE_MAX_PENDING) {
+            g_message("api: an event stream has %" G_GSIZE_FORMAT
+                      " unread bytes; closing it", pending);
+            g_ptr_array_remove_index(self->sse_clients, i);
+            sse_drop(client);
+            continue;
+        }
+        sse_append(client, payload, length);
         soup_server_message_unpause(client);
     }
 }
@@ -795,18 +858,18 @@ handle_ready(SoupServer        *server,
 /* message, do the async work, then unpause + send response.           */
 /* ------------------------------------------------------------------ */
 
+/* No pointer to the server: an answer can arrive after it was freed, since
+ * the call keeps the bridge alive and not the server (VENTURE #1002). */
 typedef struct
 {
-    LcApiServer       *server;       /* borrowed (lives longer than msg) */
     SoupServerMessage *msg;          /* ref'd: see _new below */
 } BridgeReqCtx;
 
 static BridgeReqCtx *
-bridge_req_ctx_new(LcApiServer *server, SoupServerMessage *msg)
+bridge_req_ctx_new(SoupServerMessage *msg)
 {
     BridgeReqCtx *ctx = g_new0(BridgeReqCtx, 1);
-    ctx->server = server;
-    ctx->msg    = g_object_ref(msg);
+    ctx->msg = g_object_ref(msg);
     return ctx;
 }
 
@@ -831,11 +894,11 @@ on_bridge_tools_list_done(GObject      *source,
     GList *tools;
     GList *it;
 
-    /* The registry is a boxed type — GTask source-object was NULL.
-     * Retrieve the registry from our ctx (lives on ctx->server). */
+    /* The registry is a boxed type, so the task has no source object, and
+     * the finish does not need it. */
     (void) source;
-    tools = lc_bridge_tool_registry_list_tools_live_finish(
-        ctx->server->bridge_registry, result, &error);
+    tools = lc_bridge_tool_registry_list_tools_live_finish(NULL, result,
+                                                           &error);
     if (error != NULL)
     {
         send_json_error(ctx->msg, 500, error->message);
@@ -911,7 +974,7 @@ handle_bridge_tools_list(LcApiServer *self, SoupServerMessage *msg)
     }
 
     soup_server_message_pause(msg);
-    ctx = bridge_req_ctx_new(self, msg);
+    ctx = bridge_req_ctx_new(msg);
     lc_bridge_tool_registry_list_tools_live_async(
         self->bridge_registry, NULL, on_bridge_tools_list_done, ctx);
 }
@@ -1054,7 +1117,7 @@ handle_bridge_tools_call(LcApiServer *self, SoupServerMessage *msg)
     request = json_builder_get_root(b);
 
     soup_server_message_pause(msg);
-    ctx = bridge_req_ctx_new(self, msg);
+    ctx = bridge_req_ctx_new(msg);
     lc_bridge_call_mcp_async(bridge, endpoint_id, request, NULL,
                               on_bridge_tools_call_done, ctx);
 
@@ -4194,12 +4257,11 @@ handle_events(
 
     /* Send initial heartbeat */
     {
-        SoupMessageBody *body;
         const gchar *hello = "event: connected\ndata: {}\n\n";
 
-        body = soup_server_message_get_response_body(msg);
-        soup_message_body_append(body, SOUP_MEMORY_COPY,
-                                 hello, strlen(hello));
+        g_signal_connect(msg, "wrote-body-data",
+                         G_CALLBACK(on_sse_wrote_data), NULL);
+        sse_append(msg, hello, strlen(hello));
     }
 
     /* Keep connection open; track for broadcast */
@@ -5094,6 +5156,7 @@ lc_api_server_load_credentials(LcApiServer *self,
         }
 
         ak = lc_api_key_new(name, key, scopes, rate_limit, allowed_ips);
+        lc_api_key_warn_rate_limit(ak, path);
         g_ptr_array_add(self->api_keys, ak);
 
         g_strfreev(scopes);

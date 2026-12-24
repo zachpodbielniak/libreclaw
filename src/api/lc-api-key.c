@@ -323,13 +323,28 @@ lc_api_rate_limiter_check(
         guint limit, window;
 
         if (!parse_rate_limit(spec, &limit, &window))
-            return TRUE;     /* unparseable = no limit */
+            return TRUE;     /* no limit; warned about when it was read */
 
         bucket = rate_bucket_new(limit, window);
         g_hash_table_insert(self->buckets, g_strdup(name), bucket);
     }
 
     return rate_bucket_check(bucket);
+}
+
+void
+lc_api_key_warn_rate_limit(
+    const LcApiKey *ak,
+    const gchar    *path
+){
+    guint limit, window;
+
+    if (ak->rate_limit == NULL ||
+        parse_rate_limit(ak->rate_limit, &limit, &window))
+        return;
+    g_warning("%s: key '%s': rate_limit '%s' is not understood, so the key "
+              "has NO limit; write it as COUNT/sec, COUNT/min or COUNT/hour",
+              path, ak->name, ak->rate_limit);
 }
 
 guint

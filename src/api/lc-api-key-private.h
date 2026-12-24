@@ -34,6 +34,15 @@ G_GNUC_INTERNAL gboolean lc_api_rate_limiter_check(LcApiRateLimiter *self,
                                                    const LcApiKey   *ak);
 
 /*
+ * lc_api_key_warn_rate_limit:
+ *
+ * Warns when @ak, read from @path, has a rate_limit this cannot read:
+ * such a key has no limit (VENTURE #1002).  Called where keys are loaded.
+ */
+G_GNUC_INTERNAL void lc_api_key_warn_rate_limit(const LcApiKey *ak,
+                                                const gchar    *path);
+
+/*
  * lc_api_rate_limiter_retry_after:
  *
  * How many seconds until a use of @ak that was refused is counted

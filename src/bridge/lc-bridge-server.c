@@ -485,6 +485,7 @@ lc_bridge_server_load_credentials (LcBridgeServer *self,
         }
 
         ak = lc_api_key_new (name, key, scopes, rate_limit, allowed_ips);
+        lc_api_key_warn_rate_limit (ak, path);
         g_ptr_array_add (keys, ak);
 
         g_strfreev (scopes);
