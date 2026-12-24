@@ -15,6 +15,7 @@
 #include "libreclaw.h"
 #include "channel/lc-channel-private.h"
 #include "core/lc-app-private.h"
+#include "session/lc-session-private.h"
 
 /* ------------------------------------------------------------------ */
 /* Private structure                                                    */
@@ -170,6 +171,9 @@ lc_pod_module_get_help(PodModule *base)
 		"  write bindings.\n"
 		"\n"
 		"EVENTS (source)\n"
+		"  libreclaw itself never emits on_session_*, on_provider_*,\n"
+		"  on_hook_error, on_loop_detected, on_queue_overflow or on_dlq_*.\n"
+		"\n"
 		"  on_message         Inbound message received (before AI processing)\n"
 		"    Data: sender, channel, room, body, thread_id, origin\n"
 		"\n"
@@ -282,14 +286,10 @@ lc_pod_module_get_help(PodModule *base)
 		"  lc->on_message where event->sender == \"spambot\"\n"
 		"      => lc_event->block_message(\"Blocked sender\");\n"
 		"\n"
-		"  # Alert when a provider goes unhealthy\n"
-		"  lc->on_provider_unhealthy\n"
+		"  # Alert when a channel reports an error\n"
+		"  lc->on_channel_error\n"
 		"      => lc_event->send_message(\"matrix\", \"!ops:example.com\",\n"
-		"             \"Provider {event->provider} is UNHEALTHY\");\n"
-		"\n"
-		"  # Set default model for new sessions\n"
-		"  lc->on_session_created\n"
-		"      => lc_event->set_model(\"{event->session_key}\", \"sonnet\");\n"
+		"             \"{event->channel_id}: {event->error}\");\n"
 		"\n"
 		"  # Log delivery failures\n"
 		"  lc->on_message_failed\n"
@@ -601,7 +601,10 @@ handler_set_model(LcPodModule *self,
 		return FALSE;
 	}
 
+	/* Chosen for the session, as !swap_model does: every turn starts
+	 * from the configured model and lays the chosen one over it */
 	lc_session_set_model(session, model);
+	lc_session_set_chosen_model(session, model);
 	return TRUE;
 }
 

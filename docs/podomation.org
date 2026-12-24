@@ -146,6 +146,8 @@ A rule's own =send_message= and =send_notice= raise neither event. Otherwise a r
 | =on_provider_unhealthy= | =provider=, =consecutive_failures= | Provider entered UNHEALTHY state |
 
 *** Session Lifecycle
+/libreclaw does not emit these either/; a rule on them never fires. Bind =on_message= instead.
+
 | Event                  | Payload                | Description                |
 |------------------------+------------------------+----------------------------|
 | =on_session_created=   | =session_key=, =model= | New session created        |
@@ -159,7 +161,7 @@ A rule's own =send_message= and =send_notice= raise neither event. Otherwise a r
 | =on_channel_error=        | =channel_id=, =error= | Channel error occurred |
 
 *** System Events
-=on_hook_error=, =on_loop_detected=, =on_queue_overflow=, =on_dlq_exhausted= and =on_dlq_retry= are not emitted by libreclaw (VENTURE #1002); a rule on one of them never fires. =on_budget_exceeded= is emitted when a turn has taken its channel or room past the limit; from then until midnight that channel or room runs no further turn. =on_cron_fired= is emitted for every run that starts, and not for one skipped because the job is still running (Since 0.47.0; before, a rule on it was never called).
+=on_hook_error=, =on_loop_detected=, =on_queue_overflow=, =on_dlq_exhausted= and =on_dlq_retry= are not emitted by libreclaw (VENTURE #1002); a rule on one of them never fires. =on_budget_exceeded= is emitted when a turn has taken its channel or room past the limit; from then until midnight that channel or room runs no further turn. =on_cron_fired= is emitted for every run that starts, and not for one skipped because the job is still running (Since 0.47.0; before, a rule on it was never called). The =error= of =on_channel_error=, the =limit= and =consumed= of =on_budget_exceeded= and the =config_path= of =on_config_reloaded= are filled in since 0.47.0.
 
 | Event                | Payload                                                        | Description                   |
 |----------------------+----------------------------------------------------------------+-------------------------------|
@@ -194,7 +196,7 @@ If both block and modify are called in the same event dispatch, block takes prio
 *** Session Control
 | Handler                | Arguments              | Description                                |
 |------------------------+------------------------+--------------------------------------------|
-| =set_model=            | =session_key=, =model= | Change the AI model for a session          |
+| =set_model=            | =session_key=, =model= | Change the AI model for a session, until it is changed again, as =!swap_model= does (since 0.47.0; before, the next message put the configured one back) |
 | =session_reset=        | =session_key=          | Clear a session's conversation history; refused (logged) while its turn runs, and its API key is revoked (since 0.45.2) |
 | =inject_system_prompt= | =session_key=, =text=  | Inject text into the session system prompt |
 
@@ -275,18 +277,9 @@ podomation:
     pods: |
       pod lc = lc_event->new();
 
-      # Set default model for new sessions
-      lc->on_session_created
-          => lc_event->set_model("{event->session_key}", "sonnet");
-
-      # Log session lifecycle
-      lc->on_session_created
-          => lc_event->send_notice("matrix", "!logs:example.com",
-                 "Session created: {event->session_key} (model: {event->model})");
-
-      lc->on_session_destroyed
-          => lc_event->send_notice("matrix", "!logs:example.com",
-                 "Session destroyed: {event->session_key}");
+      # A word that changes the model of one conversation, once it is open
+      lc->on_message where event->body == "quick mode"
+          => lc_event->set_model("matrix:!ops:example.com:@me:example.com", "sonnet");
 #+end_src
 
 ** C API

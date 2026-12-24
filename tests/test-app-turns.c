@@ -710,6 +710,89 @@ test_swap_model_stays(void)
 	fx_clear(&fx);
 }
 
+/*
+ * A podomation rule's set_model is the session's as !swap_model is, over
+ * the flat form of the ai section too: the configured model at the start
+ * of the next turn does not undo it.
+ */
+static void
+test_pod_set_model_stays(void)
+{
+	Fx fx = { 0 };
+
+	fx_init(&fx, FLAT_AI
+		"podomation:\n"
+		"  enabled: \"true\"\n"
+		"  dsl: |\n"
+		"    pod lc = lc_event->new();\n"
+		"    lc->on_message where event->body == \"small\"\n"
+		"        => lc_event->set_model(\"sink:room:someone\", "
+		"\"sonnet\");\n");
+	g_assert_cmpstr(ask(&fx, "room", "one"), ==, "answer from opus");
+	g_assert_cmpstr(ask(&fx, "room", "small"), ==, "answer from sonnet");
+	g_assert_cmpstr(ask(&fx, "room", "$OVERRIDE(model=haiku) two"), ==,
+	                "answer from haiku");
+	g_assert_cmpstr(ask(&fx, "room", "three"), ==, "answer from sonnet");
+	fx_clear(&fx);
+}
+
+/* Whether the channel was given exactly @body, waiting for it. */
+static gboolean
+was_sent(Fx *fx, const gchar *body)
+{
+	return g_ptr_array_find_with_equal_func(fx->sink->sent, body,
+	                                        g_str_equal, NULL);
+}
+
+/*
+ * What podomation is told of the app's own signals, with what
+ * docs/podomation.org says each event carries.  Each callback is matched
+ * to its signal by hand and nothing else checks the pair.
+ */
+static void
+test_pod_events_carry_their_data(void)
+{
+	Fx fx = { 0 };
+	g_autoptr(GError) failure = g_error_new_literal(LC_ERROR,
+		LC_ERROR_CHANNEL_SEND, "the line is down");
+	g_autofree gchar *reloaded = NULL;
+
+#define SEND(event, text) \
+	"    lc->" event "\n" \
+	"        => lc_event->send_message(\"sink\", \"room\", \"" text "\");\n"
+	fx_init(&fx, FLAT_AI
+		"cron:\n"
+		"  - name: tick\n"
+		"    interval_seconds: 1\n"
+		"    command: 'true'\n"
+		"cost_budget:\n"
+		"  sink:\n"
+		"    daily_limit_tokens: 100\n"
+		"podomation:\n"
+		"  enabled: \"true\"\n"
+		"  dsl: |\n"
+		"    pod lc = lc_event->new();\n"
+		SEND("on_cron_fired", "{event->payload_kind} {event->job_name}")
+		SEND("on_channel_error", "{event->channel_id}: {event->error}")
+		SEND("on_config_reloaded", "read {event->config_path}")
+		SEND("on_budget_exceeded",
+		     "{event->channel} used {event->consumed}/{event->limit}"));
+#undef SEND
+	PUMP_UNTIL(was_sent(&fx, "shell_command tick"));
+
+	g_signal_emit_by_name(fx.sink, "error", failure);
+	PUMP_UNTIL(was_sent(&fx, "sink: the line is down"));
+
+	/* A turn is 150 tokens */
+	say(&fx, "room", "one");
+	PUMP_UNTIL(was_sent(&fx, "sink used 150/100"));
+
+	reloaded = g_strconcat("read ", fx.config_path, NULL);
+	g_assert_true(lc_config_reload(lc_app_get_config(fx.app), NULL));
+	PUMP_UNTIL(was_sent(&fx, reloaded));
+	fx_clear(&fx);
+}
+
 /* ── A queue's messages keep their own model and effort ──────────── */
 
 /* What the CLI was started with for turn @n, "MODEL EFFORT". */
@@ -1191,6 +1274,8 @@ main(int argc, char *argv[])
 	g_test_add_func("/app-turns/reload/reaches-open-sessions",
 	                test_reload_reaches_open_sessions);
 	g_test_add_func("/app-turns/swap-model/stays", test_swap_model_stays);
+	g_test_add_func("/app-turns/swap-model/pod-set-model-stays",
+	                test_pod_set_model_stays);
 	g_test_add_func("/app-turns/queue/keeps-model-and-effort",
 	                test_queued_messages_keep_their_choice);
 	g_test_add_func("/app-turns/queue/keeps-route",
@@ -1216,6 +1301,8 @@ main(int argc, char *argv[])
 	                test_connected_after_the_app);
 	g_test_add_func("/app-turns/cron/does-not-overlap",
 	                test_cron_does_not_overlap);
+	g_test_add_func("/app-turns/podomation/events-carry-their-data",
+	                test_pod_events_carry_their_data);
 	g_test_add_func("/app-turns/failover/reload-goes-back",
 	                test_reload_on_a_fallback);
 	ret = g_test_run();

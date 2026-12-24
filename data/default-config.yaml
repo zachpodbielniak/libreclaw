@@ -1760,8 +1760,6 @@ session:
 #   on_response          - AI response generated (before delivery)
 #   on_message_delivered - Message successfully delivered
 #   on_message_failed    - Message delivery failed
-#   on_session_created   - New session created
-#   on_session_destroyed - Session expired or removed
 #   on_channel_connected - Channel connected
 #   on_channel_disconnected - Channel disconnected
 #   on_channel_error     - Channel error occurred
@@ -1769,10 +1767,11 @@ session:
 #   on_budget_exceeded   - Cost budget limit exceeded
 #   on_cron_fired        - Cron job fired
 #
-# The module also names on_provider_healthy, on_provider_degraded,
-# on_provider_unhealthy, on_hook_error, on_loop_detected,
-# on_queue_overflow, on_dlq_exhausted and on_dlq_retry, which
-# libreclaw never emits (VENTURE #1002).
+# The module also names on_session_created, on_session_destroyed,
+# on_provider_healthy, on_provider_degraded, on_provider_unhealthy,
+# on_hook_error, on_loop_detected, on_queue_overflow,
+# on_dlq_exhausted and on_dlq_retry, which libreclaw never emits
+# (VENTURE #1002).
 #
 # Handler actions (podomation → libreclaw):
 #   send_message         - Send message to a channel/room
@@ -1839,12 +1838,6 @@ session:
 #           => lc_event->send_message("matrix", "!ops:matrix.example.com",
 #                  "{event->channel_id}: {event->error}");
 #
-#       # --- Session management ---
-#
-#       # Set default model for new sessions
-#       lc->on_session_created
-#           => lc_event->set_model("{event->session_key}", "sonnet");
-#
 #       # --- Delivery failure logging ---
 #
 #       # Log delivery failures as notices
@@ -1858,13 +1851,6 @@ session:
 #       lc->on_budget_exceeded
 #           => lc_event->send_message("matrix", "!admin:matrix.example.com",
 #                  "Budget exceeded: {event->channel}/{event->room} - {event->consumed}/{event->limit} tokens");
-#
-#       # --- DLQ monitoring ---
-#
-#       # Alert when dead letter exhausts retries
-#       lc->on_dlq_exhausted
-#           => lc_event->send_notice("matrix", "!ops:matrix.example.com",
-#                  "DLQ: msg {event->message_id} exhausted after {event->attempt_count} retries: {event->last_error}");
 
 # ---------------------------------------------------------------------------
 # Per-session MCP provisioning (Since 0.25.0)

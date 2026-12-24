@@ -77,7 +77,10 @@ build_event_dict(const gchar *first_key, ...)
 /* Signal bridge callbacks                                              */
 /*                                                                      */
 /* Each callback is connected to a libreclaw signal and translates it   */
-/* into a podomation event via lc_pod_module_emit_event().              */
+/* into a podomation event via lc_pod_module_emit_event().  Its         */
+/* arguments must be the signal's own: G_CALLBACK() hides a wrong one,  */
+/* and three of these read a struct as a string or a number as @self    */
+/* (VENTURE #1002).                                                     */
 /* ------------------------------------------------------------------ */
 
 /*
@@ -110,9 +113,9 @@ on_connection_changed(LcChannel *channel,
 }
 
 static void
-on_channel_error(LcChannel   *channel,
-                 const gchar *error_message,
-                 gpointer     user_data)
+on_channel_error(LcChannel    *channel,
+                 const GError *error,
+                 gpointer      user_data)
 {
 	LcPodomation *self = user_data;
 	GVariant *data;
@@ -122,7 +125,7 @@ on_channel_error(LcChannel   *channel,
 
 	data = build_event_dict(
 		"channel_id", g_variant_new_string(S(lc_channel_get_id(channel))),
-		"error",      g_variant_new_string(S(error_message)),
+		"error",      g_variant_new_string(error != NULL ? S(error->message) : ""),
 		NULL);
 
 	lc_pod_module_emit_event(self->module,
@@ -194,22 +197,34 @@ on_config_reloaded(LcConfig *config,
 	LcPodomation *self = user_data;
 	GVariant *data;
 
-	(void)config;
-
 	if (!self->running || self->module == NULL)
 		return;
 
 	data = build_event_dict(
 		"source", g_variant_new_string("embedded"),
+		"config_path", g_variant_new_string(S(lc_config_get_path(config))),
 		NULL);
 
 	lc_pod_module_emit_event(self->module,
 	                         LC_POD_EVENT_CONFIG_RELOADED, data);
 }
 
+/* As the config's payload_kind spells them */
+static const gchar *
+payload_kind_name(LcCronPayloadKind kind)
+{
+	switch (kind) {
+	case LC_CRON_PAYLOAD_SHELL_COMMAND: return "shell_command";
+	case LC_CRON_PAYLOAD_AI_PROMPT:     return "ai_prompt";
+	case LC_CRON_PAYLOAD_REPORT:        return "report";
+	case LC_CRON_PAYLOAD_THREAD_DUMP:   return "thread_dump";
+	}
+	return "";
+}
+
 static void
 on_cron_job_triggered(LcCronScheduler *scheduler,
-                      const gchar     *job_name,
+                      LcCronJob       *job,
                       gpointer         user_data)
 {
 	LcPodomation *self = user_data;
@@ -221,7 +236,10 @@ on_cron_job_triggered(LcCronScheduler *scheduler,
 		return;
 
 	data = build_event_dict(
-		"job_name", g_variant_new_string(S(job_name)),
+		"job_name", g_variant_new_string(S(lc_cron_job_get_name(job))),
+		"schedule", g_variant_new_string(S(lc_cron_job_get_schedule(job))),
+		"payload_kind", g_variant_new_string(
+			payload_kind_name(lc_cron_job_get_payload_kind(job))),
 		NULL);
 
 	lc_pod_module_emit_event(self->module,
@@ -232,6 +250,8 @@ static void
 on_budget_exceeded(LcCostBudget *budget,
                    const gchar  *channel,
                    const gchar  *room,
+                   gint64        limit,
+                   gint64        consumed,
                    gpointer      user_data)
 {
 	LcPodomation *self = user_data;
@@ -243,8 +263,10 @@ on_budget_exceeded(LcCostBudget *budget,
 		return;
 
 	data = build_event_dict(
-		"channel", g_variant_new_string(S(channel)),
-		"room",    g_variant_new_string(S(room)),
+		"channel",  g_variant_new_string(S(channel)),
+		"room",     g_variant_new_string(S(room)),
+		"limit",    g_variant_new_int64(limit),
+		"consumed", g_variant_new_int64(consumed),
 		NULL);
 
 	lc_pod_module_emit_event(self->module,
