@@ -154,6 +154,98 @@ raw_parameter(
     return NULL;
 }
 
+/*
+ * convert_charset:
+ *
+ * @data from the character set @charset into UTF-8, with U+FFFD for each
+ * byte that is not of it, or %NULL when iconv does not know @charset.
+ *
+ * g_convert_with_fallback() replaces only what the target cannot hold.
+ * On a byte the source cannot, it gives up, so one byte lost on the way
+ * cost the whole text its character set.
+ */
+static gchar *
+convert_charset(
+    const gchar *data,
+    gsize        length,
+    const gchar *charset
+){
+    GIConv converter = g_iconv_open("UTF-8", charset);
+    g_autoptr(GString) out = NULL;
+    gchar *in = (gchar *)data;
+    gsize left = length;
+
+    if (converter == (GIConv)-1)
+        return NULL;
+
+    out = g_string_sized_new(length + 16);
+    while (left > 0) {
+        gchar chunk[1024];
+        gchar *to = chunk;
+        gsize room = sizeof(chunk);
+        gsize done;
+        gint failure;
+
+        done = g_iconv(converter, &in, &left, &to, &room);
+        failure = errno;
+        g_string_append_len(out, chunk, to - chunk);
+
+        if (done != (gsize)-1 || failure == E2BIG)
+            continue;
+
+        g_string_append(out, "\xef\xbf\xbd");
+
+        /* EINVAL is a character the end cuts short: nothing is after it. */
+        if (failure != EILSEQ || left == 0)
+            break;
+        in++;
+        left--;
+    }
+
+    g_iconv_close(converter);
+    return g_utf8_make_valid(out->str, (gssize)out->len);
+}
+
+/*
+ * is_damaged_utf8:
+ *
+ * Whether @data, which is not valid UTF-8, is UTF-8 all the same, apart
+ * from a bad byte or two: it has at least as many characters of several
+ * bytes as it has bytes that belong to none.  Text in an 8-bit character
+ * set hardly ever makes one by chance, so the bytes tell, and mail that
+ * calls itself UTF-8 and is not is still read as what it is.
+ */
+static gboolean
+is_damaged_utf8(
+    const gchar *data,
+    gsize        length
+){
+    const gchar *p = data;
+    const gchar *end = data + length;
+    gsize whole = 0;
+    gsize stray = 0;
+
+    while (p < end) {
+        gunichar c;
+
+        if ((guchar)*p < 0x80) {
+            p++;
+            continue;
+        }
+
+        c = g_utf8_get_char_validated(p, end - p);
+        if (c == (gunichar)-1 || c == (gunichar)-2) {
+            stray++;
+            p++;
+        } else {
+            whole++;
+            p = g_utf8_next_char(p);
+        }
+    }
+
+    return whole > 0 && whole >= stray;
+}
+
 /* @data as valid UTF-8 from the character set @charset. */
 static gchar *
 to_utf8(
@@ -161,29 +253,36 @@ to_utf8(
     gsize        length,
     const gchar *charset
 ){
+    gboolean is_utf8 = charset != NULL &&
+        (g_ascii_strcasecmp(charset, "utf-8") == 0 ||
+         g_ascii_strcasecmp(charset, "utf8") == 0);
     gchar *text = NULL;
 
     /* A name goes to iconv only if it looks like one. */
-    if (charset != NULL && *charset != '\0' &&
+    if (charset != NULL && *charset != '\0' && !is_utf8 &&
         strspn(charset, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
                         "0123456789_.:-") == strlen(charset) &&
-        g_ascii_strcasecmp(charset, "utf-8") != 0 &&
-        g_ascii_strcasecmp(charset, "us-ascii") != 0)
+        g_ascii_strcasecmp(charset, "us-ascii") != 0) {
         text = g_convert_with_fallback(data, (gssize)length, "UTF-8",
                                        charset, "?", NULL, NULL, NULL);
+        /* It is not what it says, or it is and has a bad byte in it. */
+        if (text == NULL && !g_utf8_validate(data, (gssize)length, NULL))
+            text = convert_charset(data, length, charset);
+        if (text != NULL) {
+            gchar *valid = g_utf8_make_valid(text, -1);
+
+            g_free(text);
+            return valid;
+        }
+    }
+
     /* Not named, or named wrongly: UTF-8 if it is that, and otherwise the
      * character set mail that says nothing is most often in. */
-    if (text == NULL && !g_utf8_validate(data, (gssize)length, NULL))
-        text = g_convert_with_fallback(data, (gssize)length, "UTF-8",
-                                       "WINDOWS-1252", "?", NULL, NULL,
-                                       NULL);
-    if (text != NULL) {
-        gchar *valid = g_utf8_make_valid(text, -1);
+    if (!g_utf8_validate(data, (gssize)length, NULL) &&
+        !is_damaged_utf8(data, length))
+        text = convert_charset(data, length, "WINDOWS-1252");
 
-        g_free(text);
-        return valid;
-    }
-    return g_utf8_make_valid(data, (gssize)length);
+    return text != NULL ? text : g_utf8_make_valid(data, (gssize)length);
 }
 
 /*

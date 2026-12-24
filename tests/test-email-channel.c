@@ -1528,6 +1528,63 @@ test_mime_html_only(void)
     g_assert_null(strstr(text, "--b"));
 }
 
+/*
+ * One bad byte costs one character, not the character set of the text
+ * (VENTURE #1024): a UTF-8 part with one was read as WINDOWS-1252, every
+ * accented letter of it.
+ */
+static void
+test_mime_damaged_text(void)
+{
+#define FFFD "\xef\xbf\xbd"
+#define UTF8_TEXT "Gr\xc3\xbc\xc3\x9f" "e, 5 \xe2\x82\xac f\xc3\xbcr M\xc3\xbcller"
+    static const struct {
+        const gchar *charset;
+        const gchar *sent;
+        const gchar *read;
+    } cases[] = {
+        { "; charset=UTF-8", UTF8_TEXT " bad:\xff end",
+          UTF8_TEXT " bad:" FFFD " end" },
+        { "; charset=utf8", UTF8_TEXT " bad:\xff end",
+          UTF8_TEXT " bad:" FFFD " end" },
+        { "", UTF8_TEXT " bad:\xff end", UTF8_TEXT " bad:" FFFD " end" },
+        /* a character cut in two by the end of a line */
+        { "; charset=utf-8", "\xd0\x94\xd0\xb0\xd0\r\n\xd0\x94",
+          "\xd0\x94\xd0\xb0" FFFD "\r\n\xd0\x94" },
+        /* 8-bit text, whatever it calls itself */
+        { "; charset=utf-8", "caf\xe9 au lait", "caf\xc3\xa9 au lait" },
+        { "", "caf\xe9 \x93hi\x94 \x81.",
+          "caf\xc3\xa9 \xe2\x80\x9chi\xe2\x80\x9d " FFFD "." },
+        { "; charset=no-such-set", "caf\xe9 au lait",
+          "caf\xc3\xa9 au lait" },
+        /* another character set: "日本" with a bad byte between them */
+        { "; charset=shift_jis", "\x93\xfa \xff \x96\x7b",
+          "\xe6\x97\xa5 " FFFD " \xe6\x9c\xac" },
+        /* UTF-8 that calls itself something else, as before */
+        { "; charset=shift_jis", "\xc3\xa9\xf0\x9f\x99\x82",
+          "\xc3\xa9\xf0\x9f\x99\x82" }
+    };
+    guint i;
+
+    for (i = 0; i < G_N_ELEMENTS(cases); i++) {
+        g_autofree gchar *header = g_strdup_printf(
+            "Subject: x\r\nContent-Type: text/plain%s\r\n"
+            "Content-Transfer-Encoding: 8bit\r\n", cases[i].charset);
+        g_autofree gchar *body = g_strconcat(cases[i].sent, "\r\n", NULL);
+        g_autofree gchar *text = read_mail(header, body);
+
+        g_autofree gchar *expected = g_strconcat(
+            "Email from alice@company.com\nSubject: x\n\n",
+            cases[i].read, NULL);
+
+        /* The line that ends an 8-bit part is part of it. */
+        g_test_message("case %u", i);
+        g_assert_cmpstr(g_strchomp(text), ==, expected);
+    }
+#undef UTF8_TEXT
+#undef FFFD
+}
+
 /* raw-html hands HTML on as HTML, still decoded. */
 static void
 test_mime_raw_html(void)
@@ -1938,6 +1995,8 @@ main(int argc, char *argv[])
     g_test_add_func("/email-channel/mime/alternative",
                     test_mime_alternative);
     g_test_add_func("/email-channel/mime/html-only", test_mime_html_only);
+    g_test_add_func("/libreclaw/email/mime/damaged-text",
+                    test_mime_damaged_text);
     g_test_add_func("/email-channel/mime/raw-html", test_mime_raw_html);
     g_test_add_func("/email-channel/mime/attachments",
                     test_mime_attachments);
