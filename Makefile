@@ -154,6 +154,7 @@ LIB_SOURCES = \
 	$(SRCDIR)/channel/lc-channel-manager.c \
 	$(SRCDIR)/channel/lc-channel-info.c \
 	$(SRCDIR)/channel/lc-matrix-channel.c \
+	$(SRCDIR)/channel/lc-mention-pill.c \
 	$(SRCDIR)/channel/lc-matrix-backend.c \
 	$(SRCDIR)/channel/lc-device-verifier.c \
 	$(SRCDIR)/channel/lc-matrix-tools.c \

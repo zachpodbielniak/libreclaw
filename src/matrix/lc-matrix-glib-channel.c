@@ -59,6 +59,7 @@
 
 #include "matrix/lc-matrix-glib-channel.h"
 #include "matrix/lc-matrix-glib-channel-private.h"
+#include "channel/lc-mention-pill-private.h"
 #include "matrix/lc-matrix-crypto-state.h"
 #include "util/lc-source.h"
 #include "util/lc-text-transform.h"
@@ -407,9 +408,7 @@ static gboolean
 mention_token_in_body(
     const gchar *lower_body,
     const gchar *token,
-    gboolean     space_is_end,
-    gsize       *offset,
-    gsize       *pat_len
+    gboolean     space_is_end
 ){
     g_autofree gchar *pattern = NULL;
     g_autofree gchar *lower_pat = NULL;
@@ -429,10 +428,6 @@ mention_token_in_body(
         if (!space_is_end && g_ascii_isspace(next_ch))
             continue;
         if (next_ch == '\0' || !g_ascii_isalnum(next_ch)) {
-            if (offset != NULL)
-                *offset = (gsize)(pos - lower_body);
-            if (pat_len != NULL)
-                *pat_len = len;
             return TRUE;
         }
     }
@@ -450,102 +445,16 @@ user_mentioned_in(
     g_autofree gchar *localpart = NULL;
 
     if (display_name != NULL && display_name[0] != '\0' &&
-        mention_token_in_body(lower_body, display_name, TRUE, NULL, NULL))
+        mention_token_in_body(lower_body, display_name, TRUE))
         return TRUE;
 
     localpart = mxid_localpart(user_id);
     if (localpart != NULL &&
-        mention_token_in_body(lower_body, localpart, FALSE, NULL, NULL))
+        mention_token_in_body(lower_body, localpart, FALSE))
         return TRUE;
 
     return user_id != NULL &&
-           mention_token_in_body(lower_body, user_id, TRUE, NULL, NULL);
-}
-
-/*
- * inject_mention_pills:
- *
- * Replaces the first mention of each user in @html with a matrix.to
- * link.  Display name, then full id, then localpart; a longer token at
- * the same offset wins.  @names maps user id to this room's display name.
- */
-static gchar *
-inject_mention_pills(
-    const gchar *html,
-    GPtrArray   *mentions,
-    GHashTable  *names
-){
-    g_autoptr(GHashTable) seen = NULL;
-    gchar *result;
-    guint i;
-
-    if (html == NULL || mentions == NULL || mentions->len == 0)
-        return g_strdup(html);
-
-    result = g_strdup(html);
-    seen = g_hash_table_new(g_str_hash, g_str_equal);
-
-    for (i = 0; i < mentions->len; i++) {
-        const gchar *user_id = g_ptr_array_index(mentions, i);
-        const gchar *display_name = NULL;
-        const gchar *best_token = NULL;
-        g_autofree gchar *localpart = NULL;
-        g_autofree gchar *lower = NULL;
-        g_autofree gchar *pill = NULL;
-        g_autofree gchar *before = NULL;
-        gsize best_offset = 0;
-        gsize best_len = 0;
-        guint attempt;
-        gchar *joined;
-
-        /* A second pass would match inside the href already written. */
-        if (user_id == NULL || g_hash_table_contains(seen, user_id))
-            continue;
-        g_hash_table_add(seen, (gpointer)user_id);
-
-        if (names != NULL)
-            display_name = g_hash_table_lookup(names, user_id);
-        if (display_name != NULL && display_name[0] == '\0')
-            display_name = NULL;
-
-        localpart = mxid_localpart(user_id);
-        lower = g_utf8_strdown(result, -1);
-
-        for (attempt = 0; attempt < 3; attempt++) {
-            const gchar *token;
-            gsize offset;
-            gsize pat_len;
-
-            token = attempt == 0 ? display_name
-                  : attempt == 1 ? user_id : localpart;
-            if (token == NULL ||
-                !mention_token_in_body(lower, token, attempt != 2,
-                                       &offset, &pat_len))
-                continue;
-            if (best_token != NULL &&
-                (offset > best_offset ||
-                 (offset == best_offset && pat_len <= best_len)))
-                continue;
-
-            best_token  = token;
-            best_offset = offset;
-            best_len    = pat_len;
-        }
-
-        if (best_token == NULL)
-            continue;
-
-        pill = g_strdup_printf("<a href=\"https://matrix.to/#/%s\">%s</a>",
-                               user_id,
-                               display_name != NULL ? display_name : best_token);
-        before = g_strndup(result, best_offset);
-        joined = g_strconcat(before, pill, result + best_offset + best_len,
-                             NULL);
-        g_free(result);
-        result = joined;
-    }
-
-    return result;
+           mention_token_in_body(lower_body, user_id, TRUE);
 }
 
 /*
@@ -4350,9 +4259,9 @@ build_text_content(
     if (html != NULL && html[0] != '\0') {
         names = room_names(room);
         display_html = lc_text_strip_speech_tags(html);
-        pilled = inject_mention_pills(display_html != NULL ? display_html
-                                                           : html,
-                                      mentions, names);
+        pilled = lc_mention_pill_inject(display_html != NULL ? display_html
+                                                             : html,
+                                        mentions, names);
     }
     if (pilled != NULL && pilled[0] != '\0') {
         json_object_set_string_member(content, "format",

@@ -24,6 +24,7 @@
 
 #include "libreclaw.h"
 #include "channel/lc-matrix-channel-private.h"
+#include "channel/lc-mention-pill-private.h"
 #include <json-glib/json-glib.h>
 #include <libsoup/soup.h>
 #include <glib/gstdio.h>
@@ -5944,6 +5945,57 @@ test_an_edit_is_not_a_message(void)
 }
 
 
+/*
+ * A pill replaces exactly the mention, whatever comes before it, and shows
+ * a display name as text (VENTURE #1002).  \xc4\xb0 is a capital I with a
+ * dot, one byte longer in lower case; \xe1\xba\x9e is a capital sharp s,
+ * one byte shorter.
+ */
+static void
+test_pills(void)
+{
+    static const struct {
+        const gchar *html;
+        const gchar *want;
+    } cases[] = {
+        { "<p>hi @Zoe Q, ok</p>",
+          "<p>hi <a href=\"https://matrix.to/#/@zoe:h.example\">Zoe Q</a>,"
+          " ok</p>" },
+        { "<p>\xc4\xb0\xc4\xb0 @zoe q, ok</p>",
+          "<p>\xc4\xb0\xc4\xb0 <a href=\"https://matrix.to/#/@zoe:h.example\">"
+          "Zoe Q</a>, ok</p>" },
+        { "<p>\xe1\xba\x9e @zoe:h.example ok</p>",
+          "<p>\xe1\xba\x9e <a href=\"https://matrix.to/#/@zoe:h.example\">"
+          "Zoe Q</a> ok</p>" },
+        { "<p>@A &lt;b&gt; &amp; O'C!</p>",
+          "<p><a href=\"https://matrix.to/#/@amp:h.example\">"
+          "A &lt;b&gt; &amp; O'C</a>!</p>" },
+        { "<p>@zoes and @zoe later</p>", "<p>@zoes and @zoe later</p>" },
+        { "<p>@NoName.</p>",
+          "<p><a href=\"https://matrix.to/#/@noname:h.example\">noname</a>."
+          "</p>" }
+    };
+    g_autoptr(GPtrArray) mentions = g_ptr_array_new();
+    g_autoptr(GHashTable) names = g_hash_table_new(g_str_hash, g_str_equal);
+    guint i;
+
+    g_ptr_array_add(mentions, (gpointer)"@zoe:h.example");
+    g_ptr_array_add(mentions, (gpointer)"@amp:h.example");
+    g_ptr_array_add(mentions, (gpointer)"@noname:h.example");
+    g_ptr_array_add(mentions, (gpointer)"@zoe:h.example");
+    g_hash_table_insert(names, (gpointer)"@zoe:h.example", (gpointer)"Zoe Q");
+    g_hash_table_insert(names, (gpointer)"@amp:h.example",
+                        (gpointer)"A <b> & O'C");
+
+    for (i = 0; i < G_N_ELEMENTS(cases); i++) {
+        g_autofree gchar *got = lc_mention_pill_inject(cases[i].html,
+                                                       mentions, names);
+
+        g_assert_cmpstr(got, ==, cases[i].want);
+    }
+    g_assert_null(lc_mention_pill_inject(NULL, mentions, names));
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -6309,6 +6361,8 @@ main(int argc, char *argv[])
                     test_a_new_room_is_not_read_back);
     g_test_add_func("/matrix-channel/inbound/an-edit-is-not-a-message",
                     test_an_edit_is_not_a_message);
+
+    g_test_add_func("/matrix-channel/pills", test_pills);
 
     return g_test_run();
 }

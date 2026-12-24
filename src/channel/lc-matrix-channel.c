@@ -9,6 +9,7 @@
 
 #include "libreclaw.h"
 #include "channel/lc-matrix-channel-private.h"
+#include "channel/lc-mention-pill-private.h"
 #include "util/lc-source.h"
 #include "util/lc-http.h"
 #include "util/lc-text-transform.h"
@@ -5187,8 +5188,6 @@ mxid_localpart(const gchar *user_id)
  * mention_token_in_body:
  * @lower_body: the message, already lowercased
  * @token: a display name, a localpart, or a full MXID
- * @offset: (out): byte offset of the match in @lower_body
- * @pat_len: (out): byte length of the matched pattern
  *
  * A token that does not already start with '@' is matched as @token.
  * The character after the match must be the end of the string or not
@@ -5206,9 +5205,7 @@ static gboolean
 mention_token_in_body(
     const gchar *lower_body,
     const gchar *token,
-    gboolean     space_is_end,
-    gsize       *offset,
-    gsize       *pat_len
+    gboolean     space_is_end
 ){
     g_autofree gchar *pattern = NULL;
     g_autofree gchar *lower_pat = NULL;
@@ -5239,10 +5236,6 @@ mention_token_in_body(
         }
 
         if (next_ch == '\0' || !g_ascii_isalnum(next_ch)) {
-            if (offset != NULL)
-                *offset = (gsize)(pos - lower_body);
-            if (pat_len != NULL)
-                *pat_len = len;
             return TRUE;
         }
         pos++;
@@ -5274,132 +5267,6 @@ mentions_contains(
     }
 
     return FALSE;
-}
-
-/**
- * inject_mention_pills:
- * @html_body: the HTML body to modify
- * @mentions: (element-type utf8): array of Matrix user IDs to pill-ify
- * @display_name_cache: (nullable): this room's user_id -> display_name table
- *
- * Scans @html_body for this room's display name, the user's localpart,
- * and the full MXID. The earliest match wins; a longer token at the
- * same offset wins, so "@zach:example.com" is not cut down to "@zach".
- * The link text is the display name when that name is non-empty, and
- * the matched token otherwise. The href is always matrix.to for the
- * user id.
- *
- * Matching is case-insensitive with word-boundary enforcement.
- *
- * Returns: (transfer full): a new HTML string with pills injected,
- *   or a copy of the original if no replacements were made.
- */
-static gchar *
-inject_mention_pills(
-    const gchar *html_body,
-    GPtrArray   *mentions,
-    GHashTable  *display_name_cache
-){
-    g_autoptr(GHashTable) seen = NULL;
-    gchar *result;
-    guint  i;
-
-    if (html_body == NULL || mentions == NULL || mentions->len == 0)
-        return g_strdup(html_body);
-
-    result = g_strdup(html_body);
-
-    /* Track processed user IDs to avoid double-replacement when the
-     * same user_id appears multiple times in the mentions array
-     * (e.g. sender mention + resolve_mentions both add the same ID).
-     * A second pass would match @name inside the already-injected
-     * href URL and corrupt the HTML. */
-    seen = g_hash_table_new(g_str_hash, g_str_equal);
-
-    for (i = 0; i < mentions->len; i++) {
-        const gchar      *user_id = (const gchar *)g_ptr_array_index(mentions, i);
-        const gchar      *display_name = NULL;
-        const gchar      *visible;
-        const gchar      *best_token = NULL;
-        g_autofree gchar *localpart = NULL;
-        g_autofree gchar *pill = NULL;
-        g_autofree gchar *lower_result = NULL;
-        gsize             best_offset = 0;
-        gsize             best_len = 0;
-        gboolean          best_found = FALSE;
-        gsize             offset;
-        gsize             pat_len;
-        guint             attempt;
-
-        /* Skip if we already injected a pill for this user */
-        if (user_id == NULL || g_hash_table_contains(seen, user_id))
-            continue;
-
-        g_hash_table_add(seen, (gpointer)user_id);
-
-        if (display_name_cache != NULL)
-            display_name = (const gchar *)g_hash_table_lookup(
-                display_name_cache, user_id);
-        if (display_name != NULL && display_name[0] == '\0')
-            display_name = NULL;
-
-        localpart = mxid_localpart(user_id);
-        lower_result = g_utf8_strdown(result, -1);
-
-        /*
-         * Display name, then the full MXID, then the localpart.
-         * Same-offset longer match wins so a localpart does not
-         * eat the front of an MXID.
-         */
-        for (attempt = 0; attempt < 3; attempt++) {
-            const gchar *token = NULL;
-
-            if (attempt == 0)
-                token = display_name;
-            else if (attempt == 1)
-                token = user_id;
-            else
-                token = localpart;
-
-            if (token == NULL)
-                continue;
-            if (!mention_token_in_body(
-                    lower_result, token, attempt != 2,
-                    &offset, &pat_len))
-                continue;
-            if (best_found &&
-                (offset > best_offset ||
-                 (offset == best_offset && pat_len <= best_len)))
-                continue;
-
-            best_found = TRUE;
-            best_offset = offset;
-            best_len = pat_len;
-            best_token = token;
-        }
-
-        if (!best_found || best_token == NULL)
-            continue;
-
-        visible = (display_name != NULL) ? display_name : best_token;
-        pill = g_strdup_printf(
-            "<a href=\"https://matrix.to/#/%s\">%s</a>",
-            user_id, visible);
-
-        {
-            gchar *new_result;
-            gchar *before;
-
-            before = g_strndup(result, best_offset);
-            new_result = g_strdup_printf(
-                "%s%s%s", before, pill, result + best_offset + best_len);
-            g_free(before);
-            g_free(result);
-            result = new_result;
-        }
-    }
-
-    return result;
 }
 
 /* ========================================================================= */
@@ -5953,7 +5820,7 @@ matrix_send_text_async(
     /* Inject mention pill links into the HTML body */
     if (html_body != NULL && html_body[0] != '\0') {
         display_html = lc_text_strip_speech_tags(html_body);
-        pilled_html = inject_mention_pills(
+        pilled_html = lc_mention_pill_inject(
             display_html != NULL ? display_html : html_body,
             mentions, room_display_names(self, room, FALSE));
     }
@@ -6931,16 +6798,16 @@ user_mentioned_in(
     g_autofree gchar *localpart = NULL;
 
     if (display_name != NULL && display_name[0] != '\0' &&
-        mention_token_in_body(lower_body, display_name, TRUE, NULL, NULL))
+        mention_token_in_body(lower_body, display_name, TRUE))
         return TRUE;
 
     localpart = mxid_localpart(user_id);
     if (localpart != NULL &&
-        mention_token_in_body(lower_body, localpart, FALSE, NULL, NULL))
+        mention_token_in_body(lower_body, localpart, FALSE))
         return TRUE;
 
     if (user_id != NULL &&
-        mention_token_in_body(lower_body, user_id, TRUE, NULL, NULL))
+        mention_token_in_body(lower_body, user_id, TRUE))
         return TRUE;
 
     return FALSE;
