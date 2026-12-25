@@ -166,6 +166,13 @@ load_tokens_from_file(
             continue;
         }
 
+        /* An empty secret is no secret: "token=" would match it. */
+        if (value[0] == '\0') {
+            g_warning("Webhook token entry %u ('%s'): the value is empty, "
+                      "skipping", i, name);
+            continue;
+        }
+
         te = g_slice_new0(TokenEntry);
         te->name  = g_strdup(name);
         te->value = g_strdup(value);
@@ -543,7 +550,7 @@ on_http_request_dispatch(
         token = g_hash_table_lookup(query, "token");
     }
 
-    if (token == NULL) {
+    if (token == NULL || token[0] == '\0') {
         send_json(msg, 401, "{\"error\":\"Missing authentication token\"}");
         return;
     }
