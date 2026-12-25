@@ -695,6 +695,36 @@ lc_guarded_yaml_save(YamlGenerator *generator, const gchar *path,
            lc_guarded_set_contents(path, text, (gssize)length, 0666, error);
 }
 
+/*
+ * What SQLite opens beside a database by itself, and waits on: a FIFO there
+ * holds the open for ever.  Anything but a file of its own is taken away;
+ * SQLite makes what it misses.  0, or the errno that keeps it there.
+ */
+static gint
+clear_beside(gint dir, const gchar *name, const gchar *path)
+{
+    static const gchar * const suffixes[] = { "-journal", "-wal", "-shm" };
+    guint i;
+
+    for (i = 0; i < G_N_ELEMENTS(suffixes); i++) {
+        g_autofree gchar *beside = g_strconcat(name, suffixes[i], NULL);
+        struct stat st;
+
+        if (fstatat(dir, beside, &st, AT_SYMLINK_NOFOLLOW) != 0) {
+            if (errno != ENOENT)
+                return errno;
+            continue;
+        }
+        if (S_ISREG(st.st_mode))
+            continue;
+        if (unlinkat(dir, beside, S_ISDIR(st.st_mode) ? AT_REMOVEDIR : 0) != 0)
+            return errno;
+        g_warning("'%s%s' was not a regular file and was removed", path,
+                  suffixes[i]);
+    }
+    return 0;
+}
+
 gchar *
 lc_guarded_name_for(const gchar *path, gboolean *guarded)
 {
@@ -721,6 +751,8 @@ lc_guarded_name_for(const gchar *path, gboolean *guarded)
     } else if (!S_ISREG(st.st_mode)) {
         saved = S_ISLNK(st.st_mode) ? ELOOP : EINVAL;
     }
+    if (saved == 0)
+        saved = clear_beside(dir, name, path);
     if (saved == 0) {
         held = g_strdup_printf("/proc/self/fd/%d", dir);
         real = g_file_read_link(held, NULL);

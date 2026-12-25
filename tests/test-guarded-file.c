@@ -227,6 +227,65 @@ test_write(Dirs *d, gconstpointer data)
 }
 
 /*
+ * What SQLite opens beside a database by itself: a FIFO there was waited on
+ * for ever.  Ten seconds without an answer is the failure.
+ */
+static void
+test_beside_database(Dirs *d, gconstpointer data)
+{
+    static const gchar * const suffixes[] = { "-journal", "-wal", "-shm" };
+    g_autofree gchar *path = at(d->ws, "s.db");
+    g_autofree gchar *kept = NULL;
+    g_autoptr(GError) error = NULL;
+    guint round;
+    guint kind;
+    guint i;
+
+    (void)data;
+    alarm(10);
+    /* With no database yet, and with one. */
+    for (round = 0; round < 2; round++) {
+        for (kind = 0; kind < 3; kind++) {
+            g_autoptr(LcSqliteDatabase) db = lc_sqlite_database_new();
+
+            for (i = 0; i < G_N_ELEMENTS(suffixes); i++) {
+                g_autofree gchar *name = g_strconcat("s.db", suffixes[i], NULL);
+                g_autofree gchar *beside = at(d->ws, name);
+
+                g_unlink(beside);
+                if (kind == 0)
+                    g_assert_cmpint(mkfifo(beside, 0600), ==, 0);
+                else if (kind == 1)
+                    link_to(d->host, "secret", d->ws, name);
+                else
+                    g_assert_cmpint(g_mkdir(beside, 0700), ==, 0);
+            }
+            g_assert_true(lc_database_open(LC_DATABASE(db), path, &error));
+            g_assert_no_error(error);
+            lc_database_close(LC_DATABASE(db));
+            assert_text(d->host, "secret", "host-secret");
+        }
+        if (round == 0)
+            g_assert_cmpint(g_unlink(path), ==, 0);
+    }
+
+    /* One that cannot be taken away is refused. */
+    {
+        g_autoptr(LcSqliteDatabase) db = lc_sqlite_database_new();
+        g_autofree gchar *beside = at(d->ws, "s.db-journal");
+
+        g_assert_cmpint(g_mkdir(beside, 0700), ==, 0);
+        kept = at(beside, "x");
+        g_assert_true(g_file_set_contents(kept, "", 0, NULL));
+        g_assert_false(lc_database_open(LC_DATABASE(db), path, &error));
+        g_assert_error(error, LC_ERROR, LC_ERROR_CONFIG_IO);
+        g_unlink(kept);
+        g_rmdir(beside);
+    }
+    alarm(0);
+}
+
+/*
  * The persona: @data says whether the workspace is guarded.  Links are
  * read when it is not, which is what a Stow-managed persona needs.
  */
@@ -399,6 +458,7 @@ main(gint argc, gchar *argv[])
     ADD("covers", YES, test_covers);
     ADD("read", YES, test_read);
     ADD("write", YES, test_write);
+    ADD("beside-database", YES, test_beside_database);
     ADD("identity/guarded", YES, test_identity);
     ADD("identity/operator-links", NULL, test_identity);
     ADD("skills/guarded", YES, test_skills);

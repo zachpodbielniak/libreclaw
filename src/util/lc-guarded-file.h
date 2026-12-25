@@ -85,7 +85,8 @@ gboolean   lc_guarded_yaml_save     (YamlGenerator *generator,
 /*
  * For a library that opens by name (SQLite): @path with no link left in
  * it, once the file, or its absence, has been checked.  *@guarded says the
- * opener must refuse links too.  NULL with errno.
+ * opener must refuse links too.  What SQLite opens beside it (-journal, -wal,
+ * -shm) is a regular file or is removed.  NULL with errno.
  */
 gchar    * lc_guarded_name_for      (const gchar  *path,
                                      gboolean     *guarded);

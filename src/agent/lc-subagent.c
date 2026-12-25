@@ -539,6 +539,13 @@ job_usage_path(LcSubagent *self, const gchar *job_id)
     return g_strdup_printf("%s/%s.usage.json", self->jobs_dir, job_id);
 }
 
+/* The done file until the job has ended: job_done_path(). */
+static gchar *
+job_done_temp_name(const gchar *job_id)
+{
+    return g_strdup_printf("%s.done.tmp", job_id);
+}
+
 /*
  * The sentinel that says ::job-completed was emitted for a job
  * (VENTURE #886).  The in-memory table alone forgot it at every
@@ -841,12 +848,18 @@ pid_is_alive(pid_t pid)
  * child synchronously and returns the bash pid via @out_pid.
  *
  * The wrapped command writes its stdout+stderr to @out_fd and its
- * exit code to @done_path on clean termination.
+ * exit code to @done_fd on clean termination: a file the parent has made
+ * and holds, called @done_temp in @jobs_fd, which is then given its name,
+ * @done_name.  The directory may be the agent's, so nothing is written by
+ * name: a link planted under either name is replaced, never followed.
  */
 static gboolean
 spawn_detached_worker(const gchar  *command,
                       gint          out_fd,
-                      const gchar  *done_path,
+                      gint          jobs_fd,
+                      gint          done_fd,
+                      const gchar  *done_temp,
+                      const gchar  *done_name,
                       const gchar  *workdir,
                       gboolean      ephemeral,
                       pid_t        *out_pid,
@@ -858,7 +871,9 @@ spawn_detached_worker(const gchar  *command,
     pid_t worker_pid = 0;
     int wstatus = 0;
     long maxfd;
-    g_autofree gchar *qdone = NULL;
+    g_autofree gchar *qfrom = NULL;
+    g_autofree gchar *qto = NULL;
+    g_autofree gchar *finish = NULL;
     g_autofree gchar *qcommand = NULL;
     g_autofree gchar *wrapped = NULL;
 
@@ -873,9 +888,9 @@ spawn_detached_worker(const gchar  *command,
      * read of this already-built string.
      *
      * Subshell isolates `exit N` inside the user command so the
-     * wrapper's sentinel-write always runs.  done_path is shell-quoted
-     * so a state_dir containing quotes can't escape the wrapper.  The
-     * user command itself is the caller's contract (see header) — the
+     * wrapper's sentinel-write always runs.  The sentinel's file and the
+     * jobs directory are the wrapper's descriptors 3 and 4, closed for
+     * the user command.  The command itself is the caller's contract (see header) — the
      * CLI shell-quotes its argv before it reaches here.
      *
      * The command goes in as one quoted word for `eval`, never as text
@@ -885,7 +900,12 @@ spawn_detached_worker(const gchar  *command,
      * written (VENTURE #1001).  A command that does not parse now fails
      * inside the subshell, as a job that finished with an exit code.
      */
-    qdone = g_shell_quote(done_path);
+    qfrom = g_shell_quote(done_temp);
+    qto = g_shell_quote(done_name);
+    finish = g_strdup_printf(
+        "printf '%%s\\n' \"$__lc_rc\" >&3; "
+        "mv -fT -- /proc/self/fd/4/%s /proc/self/fd/4/%s; "
+        "exit \"$__lc_rc\"", qfrom, qto);
     qcommand = g_shell_quote(command);
     /*
      * Where the job runs.
@@ -914,24 +934,20 @@ spawn_detached_worker(const gchar  *command,
          */
         wrapped = g_strdup_printf(
             "__lc_tmp=$(mktemp -d 2>/dev/null); "
-            "( cd \"$__lc_tmp\" || exit 1; eval %s ); __lc_rc=$?; "
+            "( exec 3>&- 4<&-; cd \"$__lc_tmp\" || exit 1; eval %s ); __lc_rc=$?; "
             "if [ -n \"$__lc_tmp\" ]; then cd / && rm -rf \"$__lc_tmp\"; fi; "
-            "printf '%%s\\n' \"$__lc_rc\" > %s; "
-            "exit \"$__lc_rc\"",
-            qcommand, qdone);
+            "%s",
+            qcommand, finish);
     } else if (workdir != NULL && workdir[0] != '\0') {
         g_autofree gchar *qdir = g_shell_quote(workdir);
 
         wrapped = g_strdup_printf(
-            "( cd %s || exit 1; eval %s ); __lc_rc=$?; "
-            "printf '%%s\\n' \"$__lc_rc\" > %s; "
-            "exit \"$__lc_rc\"",
-            qdir, qcommand, qdone);
+            "( exec 3>&- 4<&-; cd %s || exit 1; eval %s ); __lc_rc=$?; %s",
+            qdir, qcommand, finish);
     } else {
         wrapped = g_strdup_printf(
-            "( eval %s ); __lc_rc=$?; printf '%%s\\n' \"$__lc_rc\" > %s; "
-            "exit \"$__lc_rc\"",
-            qcommand, qdone);
+            "( exec 3>&- 4<&-; eval %s ); __lc_rc=$?; %s",
+            qcommand, finish);
     }
 
     maxfd = sysconf(_SC_OPEN_MAX);
@@ -979,6 +995,8 @@ spawn_detached_worker(const gchar  *command,
              * `wrapped` was built by the parent before fork().
              */
             int fd;
+            int done;
+            int jobs;
             char *argv[4];
 
             close(pipefd[1]);
@@ -998,15 +1016,22 @@ spawn_detached_worker(const gchar  *command,
             if (dup2(out_fd, STDERR_FILENO) < 0)
                 _exit(127);
 
+            /* Out of the way first: either may be 3 or 4 already. */
+            done = fcntl(done_fd, F_DUPFD, 5);
+            jobs = fcntl(jobs_fd, F_DUPFD, 5);
+            if (done < 0 || jobs < 0 || dup2(done, 3) < 0 || dup2(jobs, 4) < 0)
+                _exit(127);
+
             /*
              * Close every other inherited descriptor (sockets to the
              * Matrix/HTTP sessions, sqlite handles, the registry lock,
              * the listening socket, …) so the detached worker can't pin
-             * them open or act on them.  std{in,out,err} (0-2) are kept.
+             * them open or act on them.  std{in,out,err} (0-2) and
+             * the sentinel's two (3 and 4) are kept.
              * close() is async-signal-safe; closing an already-closed
              * fd just returns EBADF, which we ignore.
              */
-            for (fd = 3; fd < (int)maxfd; fd++)
+            for (fd = 5; fd < (int)maxfd; fd++)
                 close(fd);
 
             argv[0] = (char *)"bash";
@@ -1240,8 +1265,11 @@ dispatch_internal(LcSubagent       *self,
     g_autofree gchar *state_path = NULL;
     g_autofree gchar *out_path = NULL;
     gint out_fd;
+    gint jobs_fd = -1;
+    gint done_fd = -1;
     gboolean spawned;
-    g_autofree gchar *done_path = NULL;
+    g_autofree gchar *done_name = NULL;
+    g_autofree gchar *done_temp = NULL;
     g_autofree gchar *usage_path = NULL;
     g_autofree gchar *built_command = NULL;
     pid_t worker_pid = 0;
@@ -1300,7 +1328,8 @@ dispatch_internal(LcSubagent       *self,
     job_id = g_uuid_string_random();
     state_path = job_state_path(self, job_id);
     out_path   = job_out_path(self, job_id);
-    done_path  = job_done_path(self, job_id);
+    done_name  = g_strconcat(job_id, ".done", NULL);
+    done_temp  = job_done_temp_name(job_id);
     usage_path = job_usage_path(self, job_id);
 
     /* Only now can the worker be told where to write its usage. */
@@ -1334,9 +1363,28 @@ dispatch_internal(LcSubagent       *self,
         }
     }
 
-    spawned = spawn_detached_worker(command, out_fd, done_path,
-                                    self->workspace, ephemeral, &worker_pid,
-                                    error);
+    /* Made here, and held, for the reason given at the worker. */
+    jobs_fd = lc_guarded_dir_fd(self->jobs_dir);
+    if (jobs_fd >= 0)
+        done_fd = openat(jobs_fd, done_temp,
+                         O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
+                         0600);
+    if (done_fd < 0) {
+        g_set_error(error, LC_SUBAGENT_ERROR, LC_SUBAGENT_ERROR_IO,
+                    "Cannot create %s in %s: %s", done_temp, self->jobs_dir,
+                    g_strerror(errno));
+        spawned = FALSE;
+    } else {
+        spawned = spawn_detached_worker(command, out_fd, jobs_fd, done_fd,
+                                        done_temp, done_name,
+                                        self->workspace, ephemeral,
+                                        &worker_pid, error);
+        close(done_fd);
+        if (!spawned)
+            unlinkat(jobs_fd, done_temp, 0);
+    }
+    if (jobs_fd >= 0)
+        close(jobs_fd);
     close(out_fd);
     if (!spawned) {
         lc_guarded_unlink(out_path);
@@ -1635,6 +1683,8 @@ reap_locked(LcSubagent  *self,
         g_autofree gchar *done_path = NULL;
         g_autofree gchar *usage_path = NULL;
         g_autofree gchar *announced_path = NULL;
+        g_autofree gchar *temp_name = NULL;
+        g_autofree gchar *temp_path = NULL;
         JobRecord rec = { 0 };
         LcSubagentStatus status = LC_SUBAGENT_STATUS_RUNNING;
 
@@ -1654,6 +1704,8 @@ reap_locked(LcSubagent  *self,
         done_path  = job_done_path(self, id);
         usage_path = job_usage_path(self, id);
         announced_path = job_announced_path(self, id);
+        temp_name  = job_done_temp_name(id);
+        temp_path  = g_build_filename(self->jobs_dir, temp_name, NULL);
 
         if (ttl_seconds > 0) {
             gint64 age;
@@ -1681,6 +1733,7 @@ reap_locked(LcSubagent  *self,
         }
 
         delete_if_exists(done_path,  NULL);
+        delete_if_exists(temp_path,  NULL);   /* a job that was killed */
         delete_if_exists(out_path,   NULL);
         delete_if_exists(usage_path, NULL);
         delete_if_exists(announced_path, NULL);
