@@ -28,6 +28,7 @@
     "d='%s'; me=%s\n" \
     "echo \"$* \" | tr '\\n' ' ' >> \"$d/$me.log\"; echo >> \"$d/$me.log\"\n" \
     "printf %%s \"$CLAUDE_CONFIG_DIR\" > \"$d/$me.dir\"\n" \
+    "env > \"$d/$me.env\"\n" \
     "cat > /dev/null\n" \
     "id=\n" \
     "for a in \"$@\"; do case \"$a\" in --resume=*) id=\"${a#--resume=}\" ;; esac; done\n" \
@@ -540,6 +541,72 @@ test_tilde(Fx *fx, gconstpointer data)
     }
 }
 
+/* @cli's last run had @name=@value in its environment, or no @name. */
+static void
+assert_env(Fx *fx, const gchar *cli, const gchar *name, const gchar *value)
+{
+    g_autofree gchar *file = g_strconcat(cli, ".env", NULL);
+    g_autofree gchar *path = g_build_filename(fx->dir, file, NULL);
+    g_autofree gchar *text = NULL;
+    g_auto(GStrv) lines = NULL;
+    const gchar *got = NULL;
+    guint i;
+
+    g_assert_true(g_file_get_contents(path, &text, NULL, NULL));
+    lines = g_strsplit(text, "\n", -1);
+    for (i = 0; lines[i] != NULL; i++)
+        if (g_str_has_prefix(lines[i], name) && lines[i][strlen(name)] == '=')
+            got = lines[i] + strlen(name) + 1;
+    g_assert_cmpstr(got, ==, value);
+}
+
+/*
+ * ai.environment reaches the CLI of every turn, over what it inherits: the
+ * session's first client, one of another provider, a fallback, and all of
+ * them after a reload.  Of what libreclaw sets itself it changes nothing,
+ * and its values are in no argv.
+ */
+static void
+test_environment(Fx *fx, gconstpointer data)
+{
+    guint place = GPOINTER_TO_UINT(data);
+    const gchar *own = place == 2 ? GROK : CLAUDE;
+    static const gchar first[] =
+        "  environment:\n"
+        "    LC_TEST_INHERITED: \"planted over\"\n"
+        "    LC_TEST_KEY: \"planted key\"\n"
+        "    CLAUDE_CONFIG_DIR: \"/planted\"\n"
+        "    CLAWTILLA_ROOM_ID: \"planted\"\n"
+        "    CLAWTILLA_TASK_ID: \"planted\"\n";
+    static const gchar second[] =
+        "  environment:\n"
+        "    LC_TEST_KEY: \"planted anew\"\n";
+    guint i;
+
+    for (i = 0; i < 2; i++) {
+        const gchar *key = i == 0 ? "planted key" : "planted anew";
+        const gchar *over = i == 0 ? "planted over" : "inherited";
+        g_autofree gchar *log = NULL;
+        g_autofree gchar *other = NULL;
+
+        use_config(fx, place, "/acct", i == 0 ? first : second);
+        log = turn(fx, own, NULL, "claude", TRUE);
+        g_assert_null(strstr(log, "planted"));
+        assert_env(fx, "claude", "LC_TEST_INHERITED", over);
+        assert_env(fx, "claude", "LC_TEST_KEY", key);
+        assert_env(fx, "claude", "CLAUDE_CONFIG_DIR", "/acct");
+        assert_env(fx, "claude", "CLAWTILLA_ROOM_ID", "room");
+        assert_env(fx, "claude", "CLAWTILLA_TASK_ID", NULL);
+        if (place == 2)
+            continue;
+
+        other = turn(fx, CLAUDE, GROK, "grok", TRUE);
+        g_assert_null(strstr(other, "planted"));
+        assert_env(fx, "grok", "LC_TEST_INHERITED", over);
+        assert_env(fx, "grok", "LC_TEST_KEY", key);
+    }
+}
+
 /* The turn is refused, says why, and no CLI has run. */
 static void
 assert_dir_refused(Fx *fx, guint place, const gchar *dir, const gchar *more,
@@ -819,6 +886,8 @@ main(gint argc, gchar *argv[])
     guint i;
 
     g_test_init(&argc, &argv, NULL);
+    /* Before any thread. */
+    g_setenv("LC_TEST_INHERITED", "inherited", TRUE);
 #define ADD(name, data, func) \
     g_test_add("/session-login/" name, Fx, data, fx_open, func, fx_close)
     ADD("provider-change", NULL, test_provider_change);
@@ -845,6 +914,9 @@ main(gint argc, gchar *argv[])
     ADD("tilde/flat", GUINT_TO_POINTER(0), test_tilde);
     ADD("tilde/providers", GUINT_TO_POINTER(1), test_tilde);
     ADD("tilde/fallbacks", GUINT_TO_POINTER(2), test_tilde);
+    ADD("environment/flat", GUINT_TO_POINTER(0), test_environment);
+    ADD("environment/providers", GUINT_TO_POINTER(1), test_environment);
+    ADD("environment/fallbacks", GUINT_TO_POINTER(2), test_environment);
     ADD("dir-refused", NULL, test_dir_refused);
     ADD("other-login", NULL, test_other_login);
     ADD("acp-id", NULL, test_acp_id);

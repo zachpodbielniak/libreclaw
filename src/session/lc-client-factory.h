@@ -135,11 +135,36 @@ lc_client_factory_type_name(
 );
 
 /**
+ * lc_client_factory_set_environment:
+ * @client: (nullable): the client to give the variables to
+ * @environment: (nullable) (element-type utf8 utf8): the variables, copied;
+ *   see lc_config_get_ai_environment()
+ *
+ * Has the CLI of @client started with @environment, over what it inherits
+ * from this process.  Called again, what it gave before and is not in
+ * @environment any more is taken back.
+ *
+ * Every other variable of @client stays, and wins: its account directory
+ * (`config_dir`), what a session sets for each turn, and a tool endpoint's.
+ * A variable that stands for the account directory of @client's CLI is
+ * left out, with a message: `config_dir` is what sets it, since a session
+ * keeps its conversations by login.
+ *
+ * Since: 0.48.0
+ */
+void
+lc_client_factory_set_environment(
+    AiCliClient *client,
+    GHashTable  *environment
+);
+
+/**
  * lc_client_factory_apply_config:
  * @client: (nullable): the #AiCliClient to tune
  * @config: (nullable): the #LcConfig to read
  *
- * Applies every `ai.tmux.*` and `ai.process_timeout_ms` knob to @client.
+ * Applies every `ai.tmux.*` and `ai.process_timeout_ms` knob and
+ * `ai.environment` to @client.
  * An absent process timeout clears any previous deadline (default 0).
  *
  * Separate from lc_client_factory_new() because a session's client is

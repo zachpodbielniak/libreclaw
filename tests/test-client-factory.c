@@ -686,6 +686,106 @@ test_apply_config_confine_tools(Fixture       *f,
 }
 
 /* NULL for either argument is a no-op, so no caller needs a guard. */
+/*
+ * ai.environment on every backend: what it no longer names is taken back,
+ * what others set on the client stays, and a variable that stands for the
+ * account directory is config_dir's alone.
+ */
+static void
+test_apply_config_environment(Fixture       *f,
+                              gconstpointer  user_data)
+{
+    static const gchar *const types[] = {
+        "claude-code", "claude-tmux", "opencode", "grok-build",
+        "antigravity", "cursor", "codex-cli", "acp"
+    };
+    g_autoptr(LcConfig) one = load_yaml(f, BASE_AGENT
+        "ai:\n"
+        "  environment:\n"
+        "    A: \"1\"\n"
+        "    B: 2\n"
+        "    EMPTY: \"\"\n"
+        "    CLAUDE_CONFIG_DIR: /planted\n");
+    g_autoptr(LcConfig) two = NULL;
+    g_autoptr(LcConfig) none = NULL;
+    guint i;
+
+    (void)user_data;
+    g_assert_cmpuint(g_hash_table_size(lc_config_get_ai_environment(one)),
+                     ==, 4);
+    two = load_yaml(f, BASE_AGENT "ai:\n  environment:\n    B: \"3\"\n");
+    none = load_yaml(f, BASE_AGENT "ai:\n  environment:\n");
+    g_assert_cmpuint(g_hash_table_size(lc_config_get_ai_environment(none)),
+                     ==, 0);
+
+    for (i = 0; i < G_N_ELEMENTS(types); i++) {
+        g_autoptr(AiCliClient) client = lc_client_factory_new(
+            types[i], "m", NULL, NULL, FALSE);
+        gboolean claude = g_str_has_prefix(types[i], "claude");
+
+        ai_cli_client_set_env(client, "OTHER", "kept");
+        if (claude)
+            g_assert_true(ai_cli_client_set_config_dir(client, "/acct", NULL));
+
+        lc_client_factory_apply_config(client, one);
+        g_assert_cmpstr(ai_cli_client_get_env(client, "A"), ==, "1");
+        g_assert_cmpstr(ai_cli_client_get_env(client, "B"), ==, "2");
+        g_assert_cmpstr(ai_cli_client_get_env(client, "EMPTY"), ==, "");
+        g_assert_cmpstr(ai_cli_client_get_env(client, "CLAUDE_CONFIG_DIR"),
+                        ==, claude ? "/acct" : "/planted");
+
+        lc_client_factory_apply_config(client, two);
+        g_assert_null(ai_cli_client_get_env(client, "A"));
+        g_assert_cmpstr(ai_cli_client_get_env(client, "B"), ==, "3");
+        lc_client_factory_apply_config(client, none);
+        g_assert_null(ai_cli_client_get_env(client, "B"));
+        g_assert_cmpstr(ai_cli_client_get_env(client, "OTHER"), ==, "kept");
+        g_assert_cmpstr(ai_cli_client_get_env(client, "CLAUDE_CONFIG_DIR"),
+                        ==, claude ? "/acct" : NULL);
+    }
+}
+
+/* What is no variable is left out.  The whole message: no value is in it. */
+static const struct {
+    const gchar *name;
+    const gchar *yaml;
+    const gchar *says;
+} refused[] = {
+    { "equals", "    \"KEY=planted\": \"planted\"\n",
+      "ai.environment: 'KEY=...' is not a variable's name; write it as a "
+      "key and a value. It is not used" },
+    { "no-name", "    \"\": \"planted\"\n",
+      "ai.environment: a variable with no name is not used" },
+    { "list", "    KEY: [ planted ]\n",
+      "ai.environment: KEY is not used: its value is not a string (write "
+      "\"\" for an empty one)" },
+    { "null", "    KEY:\n",
+      "ai.environment: KEY is not used: its value is not a string (write "
+      "\"\" for an empty one)" },
+    { "own", "    CLAWT_SESSION_DIR: planted\n",
+      "ai.environment: CLAWT_SESSION_DIR is not used: libreclaw sets it "
+      "itself, for each turn" }
+};
+
+static void
+test_environment_refused(Fixture       *f,
+                         gconstpointer  user_data)
+{
+    guint n = GPOINTER_TO_UINT(user_data);
+    g_autofree gchar *yaml = g_strconcat(BASE_AGENT
+        "ai:\n  environment:\n    GOOD: \"yes\"\n", refused[n].yaml, NULL);
+    g_autoptr(LcConfig) config = load_yaml(f, yaml);
+    GHashTable *got;
+
+    g_test_expect_message("LibreClaw", G_LOG_LEVEL_WARNING, refused[n].says);
+    got = lc_config_get_ai_environment(config);
+    g_test_assert_expected_messages();
+    /* Said once. */
+    g_assert_true(lc_config_get_ai_environment(config) == got);
+    g_assert_cmpuint(g_hash_table_size(got), ==, 1);
+    g_assert_cmpstr(g_hash_table_lookup(got, "GOOD"), ==, "yes");
+}
+
 static void
 test_apply_config_null_safe(Fixture       *f,
                             gconstpointer  user_data)
@@ -750,6 +850,22 @@ main(int argc, char *argv[])
     g_test_add("/lc/client-factory/apply/null-safe", Fixture, NULL,
                fixture_setup, test_apply_config_null_safe,
                fixture_teardown);
+
+    g_test_add("/lc/client-factory/apply-config/environment", Fixture, NULL,
+               fixture_setup, test_apply_config_environment,
+               fixture_teardown);
+    {
+        guint i;
+
+        for (i = 0; i < G_N_ELEMENTS(refused); i++) {
+            g_autofree gchar *name = g_strconcat(
+                "/lc/client-factory/environment-refused/", refused[i].name,
+                NULL);
+
+            g_test_add(name, Fixture, GUINT_TO_POINTER(i), fixture_setup,
+                       test_environment_refused, fixture_teardown);
+        }
+    }
 
     return g_test_run();
 }

@@ -66,6 +66,7 @@ write_fake_cli(Fixture *f)
     static const gchar script[] =
         "#!/bin/sh\n"
         "printf '%s\\n' \"$@\" > \"$FAKE_ARGV_LOG\"\n"
+        "env > \"$FAKE_ARGV_LOG.env\"\n"
         /*
          * And what the CLI would have *read*, not only what it was
          * handed.
@@ -182,10 +183,11 @@ fixture_teardown(Fixture       *f,
  * a stray diagnostic there corrupts it.
  */
 static gint
-run_worker(Fixture      *f,
-           const gchar **extra_args,
-           gchar       **out_stdout,
-           gchar       **out_stderr)
+run_command(Fixture      *f,
+            const gchar  *command,
+            const gchar **extra_args,
+            gchar       **out_stdout,
+            gchar       **out_stderr)
 {
     g_autoptr(GPtrArray) argv = g_ptr_array_new_with_free_func(g_free);
     g_autoptr(GError) error = NULL;
@@ -194,7 +196,7 @@ run_worker(Fixture      *f,
     gsize i;
 
     g_ptr_array_add(argv, g_strdup(worker_binary()));
-    g_ptr_array_add(argv, g_strdup("subagent-run"));
+    g_ptr_array_add(argv, g_strdup(command));
     for (i = 0; extra_args != NULL && extra_args[i] != NULL; i++)
         g_ptr_array_add(argv, g_strdup(extra_args[i]));
     g_ptr_array_add(argv, NULL);
@@ -231,6 +233,70 @@ run_worker(Fixture      *f,
     g_assert_no_error(error);
 
     return status;
+}
+
+static gint
+run_worker(Fixture      *f,
+           const gchar **extra_args,
+           gchar       **out_stdout,
+           gchar       **out_stderr)
+{
+    return run_command(f, "subagent-run", extra_args, out_stdout, out_stderr);
+}
+
+/*
+ * The commands that make their own client give it ai.environment as a
+ * session does: a prompt job, and the two that talk to the operator, which
+ * end with their standard input.
+ */
+static void
+test_environment(Fixture       *f,
+                 gconstpointer  user_data)
+{
+    static const gchar *const job[] = {
+        "subagent-run", "--prompt", "hi", "--config" };
+    static const gchar *const hatch[] = { "hatch", "--config" };
+    static const gchar *const skill[] = {
+        "skill", "new", "--skills-dir", "DIR", "--config" };
+    static const struct { const gchar *const *words; guint n; } commands[] = {
+        { job, G_N_ELEMENTS(job) }, { hatch, G_N_ELEMENTS(hatch) },
+        { skill, G_N_ELEMENTS(skill) }
+    };
+    guint n = GPOINTER_TO_UINT(user_data);
+    const gchar *args[6] = { NULL };
+    g_autofree gchar *path = g_strconcat(f->argv_log, ".env", NULL);
+    g_autofree gchar *env = NULL;
+    g_autofree gchar *log = NULL;
+    g_auto(GStrv) lines = NULL;
+    guint i;
+
+    write_config(f, DEFAULT_AI
+        "  environment:\n"
+        "    FAKE_KEY: \"planted key\"\n"
+        "    OPENCODE_PATH: \"/planted\"\n");
+    for (i = 1; i < commands[n].n; i++)
+        args[i - 1] = g_str_equal(commands[n].words[i], "DIR")
+            ? f->dir : commands[n].words[i];
+    args[i - 1] = f->config_path;
+    if (commands[n].words == hatch) {
+        /* It makes the workspace. */
+        g_autofree gchar *soul = g_build_filename(f->workspace, "SOUL.md",
+                                                  NULL);
+
+        g_assert_cmpint(g_unlink(soul), ==, 0);
+        g_assert_cmpint(g_rmdir(f->workspace), ==, 0);
+    }
+
+    run_command(f, commands[n].words[0], args, NULL, NULL);
+    g_assert_true(g_file_get_contents(path, &env, NULL, NULL));
+    lines = g_strsplit(env, "\n", -1);
+    g_assert_true(g_strv_contains((const gchar *const *)lines,
+                                  "FAKE_KEY=planted key"));
+    /* Over the inherited one. */
+    g_assert_true(g_strv_contains((const gchar *const *)lines,
+                                  "OPENCODE_PATH=/planted"));
+    g_assert_true(g_file_get_contents(f->argv_log, &log, NULL, NULL));
+    g_assert_null(strstr(log, "planted"));
 }
 
 static gchar *
@@ -841,6 +907,16 @@ main(int argc, char *argv[])
                fixture_teardown);
     g_test_add("/lc/subagent-run/opencode-alias", Fixture, NULL,
                fixture_setup, test_opencode_alias_uses_opencode,
+               fixture_teardown);
+
+    g_test_add("/lc/subagent-run/environment/job", Fixture,
+               GUINT_TO_POINTER(0), fixture_setup, test_environment,
+               fixture_teardown);
+    g_test_add("/lc/subagent-run/environment/hatch", Fixture,
+               GUINT_TO_POINTER(1), fixture_setup, test_environment,
+               fixture_teardown);
+    g_test_add("/lc/subagent-run/environment/skill-new", Fixture,
+               GUINT_TO_POINTER(2), fixture_setup, test_environment,
                fixture_teardown);
 
     g_test_add("/lc/subagent-run/usage/written", Fixture, NULL,

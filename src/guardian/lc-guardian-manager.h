@@ -117,6 +117,24 @@ lc_guardian_manager_reload(
 );
 
 /**
+ * lc_guardian_manager_set_environment:
+ * @self: an #LcGuardianManager
+ * @environment: (nullable) (element-type utf8 utf8): the variables a CLI
+ *   that runs the model guardian is started with; not to be changed any
+ *   more
+ *
+ * Kept over lc_guardian_manager_reload().
+ * See lc_client_factory_set_environment().
+ *
+ * Since: 0.48.0
+ */
+void
+lc_guardian_manager_set_environment(
+    LcGuardianManager *self,
+    GHashTable        *environment
+);
+
+/**
  * lc_guardian_manager_get_config:
  * @self: an #LcGuardianManager
  *

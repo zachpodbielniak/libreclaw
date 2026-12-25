@@ -130,6 +130,7 @@ struct _LcConfig {
 
     gchar           *ai_claude_settings;   /* "~" expanded */
     gchar           *ai_mcp_config;        /* "~" expanded */
+    GHashTable      *ai_environment;       /* never changed once made */
 };
 
 G_DEFINE_FINAL_TYPE(LcConfig, lc_config, G_TYPE_OBJECT)
@@ -272,6 +273,7 @@ config_clear(LcConfig *self)
     g_clear_pointer(&self->ai_models, g_strfreev);
     g_clear_pointer(&self->ai_claude_settings, g_free);
     g_clear_pointer(&self->ai_mcp_config, g_free);
+    g_clear_pointer(&self->ai_environment, g_hash_table_unref);
     g_clear_pointer(&self->ai_providers, g_ptr_array_unref);
     self->ai_providers_parsed = FALSE;
     g_clear_pointer(&self->database_provider, g_free);
@@ -1183,6 +1185,70 @@ lc_config_get_ai_confine_tools(LcConfig *self)
            g_ascii_strcasecmp(val, "yes") == 0 ||
            g_ascii_strcasecmp(val, "on") == 0 ||
            g_strcmp0(val, "1") == 0;
+}
+
+/*
+ * What libreclaw gives a CLI itself, turn by turn, or takes away again: a
+ * value from the config would answer for a turn that has none.
+ */
+static const gchar *const own_variables[] = {
+    "CLAWTILLA_TASK_ID", "CLAWTILLA_ROOM_ID", "CLAWTILLA_CHANNEL_ID",
+    "CLAWTILLA_SESSION_PEER", "CLAWT_SESSION_DIR", NULL
+};
+
+GHashTable *
+lc_config_get_ai_environment(LcConfig *self)
+{
+    YamlMapping *ai;
+    YamlMapping *map;
+    guint i;
+
+    g_return_val_if_fail(LC_IS_CONFIG(self), NULL);
+
+    if (self->ai_environment != NULL)
+        return self->ai_environment;
+
+    self->ai_environment = g_hash_table_new_full(g_str_hash, g_str_equal,
+                                                 g_free, g_free);
+    ai = self->root != NULL
+        ? yaml_mapping_get_mapping_member(self->root, "ai") : NULL;
+    if (ai == NULL || !yaml_mapping_has_member(ai, "environment"))
+        return self->ai_environment;
+
+    map = yaml_mapping_get_mapping_member(ai, "environment");
+    if (map == NULL) {
+        if (!yaml_mapping_get_null_member(ai, "environment"))
+            g_warning("ai.environment is not a map of names to values; "
+                      "none of it is used");
+        return self->ai_environment;
+    }
+
+    /* A value may be a credential: no message here has one, nor what
+     * follows a '=' in a name. */
+    for (i = 0; i < yaml_mapping_get_size(map); i++) {
+        const gchar *name = yaml_mapping_get_key(map, i);
+        YamlNode *node = yaml_mapping_get_value(map, i);
+        const gchar *value = node != NULL ? yaml_node_get_string(node) : NULL;
+        const gchar *equals = name != NULL ? strchr(name, '=') : NULL;
+
+        if (name == NULL || *name == '\0')
+            g_warning("ai.environment: a variable with no name is not used");
+        else if (equals != NULL)
+            g_warning("ai.environment: '%.*s=...' is not a variable's name; "
+                      "write it as a key and a value. It is not used",
+                      (gint)(equals - name), name);
+        else if (value == NULL)
+            g_warning("ai.environment: %s is not used: its value is not a "
+                      "string (write \"\" for an empty one)", name);
+        else if (g_strv_contains(own_variables, name))
+            g_warning("ai.environment: %s is not used: libreclaw sets it "
+                      "itself, for each turn", name);
+        else
+            g_hash_table_replace(self->ai_environment, g_strdup(name),
+                                 g_strdup(value));
+    }
+
+    return self->ai_environment;
 }
 
 const gchar *

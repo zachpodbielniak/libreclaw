@@ -442,6 +442,28 @@ gboolean
 lc_config_get_ai_confine_tools(LcConfig *self);
 
 /**
+ * lc_config_get_ai_environment:
+ * @self: an #LcConfig
+ *
+ * Returns "ai.environment": the variables every CLI client this agent
+ * builds is started with, over what it inherits from this process.  See
+ * lc_client_factory_set_environment().  An entry whose name is empty or
+ * has a '=' in it, whose value is not a string, or which libreclaw sets
+ * for each turn itself, is left out with a warning.
+ *
+ * The values may be credentials: do not log or show them.  The table is
+ * not changed afterwards, also not by a reload, which makes a new one:
+ * another thread may read it while it holds a reference.
+ *
+ * Returns: (transfer none) (element-type utf8 utf8): the variables, empty
+ *   when there are none
+ *
+ * Since: 0.48.0
+ */
+GHashTable *
+lc_config_get_ai_environment(LcConfig *self);
+
+/**
  * lc_config_get_mcp_config:
  * @self: an #LcConfig
  *
