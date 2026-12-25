@@ -452,7 +452,7 @@ lc_config_get_ai_confine_tools(LcConfig *self);
  * a host whose agent can write its workspace: the file belongs where the
  * agent cannot.
  *
- * Returned as it is written.  A path that is not absolute is refused by
+ * A leading `~/` is the home directory.  A path that is not absolute is refused by
  * ai-glib at every turn.
  *
  * Returns: (transfer none) (nullable) (type filename): the path, or %NULL

@@ -494,15 +494,7 @@ add_claude_dir(
         (type != NULL && !g_str_has_prefix(type, "claude")))
         return;
 
-    if (config_dir[0] == '~' &&
-        (config_dir[1] == '/' || config_dir[1] == '\0')) {
-        g_autofree gchar *path = g_build_filename(g_get_home_dir(),
-                                                  config_dir + 1, NULL);
-
-        g_strv_builder_add(dirs, path);
-    } else {
-        g_strv_builder_add(dirs, config_dir);
-    }
+    g_strv_builder_add(dirs, config_dir);
 }
 
 /*

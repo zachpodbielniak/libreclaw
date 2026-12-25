@@ -235,7 +235,7 @@ Off by default. Enabling it hands every spawned session a live credential for th
 mcp:
   session_provisioning:
     enabled: true
-    # command: libreclaw-mcp-server     # default; resolved via PATH
+    # command: libreclaw-mcp-server     # default; resolved via PATH. ~/ is expanded
     # api_url: http://127.0.0.1:8081    # default: the port the API actually bound
     # allow: status,inbox,costs         # default: the server's read-only policy
     # ttl_seconds: 86400                # default: 0, no expiry

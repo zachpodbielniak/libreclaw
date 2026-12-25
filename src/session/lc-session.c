@@ -546,6 +546,101 @@ session_set_setup_error(LcSession *self, GError *error)
     g_mutex_unlock(&self->step_lock);
 }
 
+static gboolean session_is_confined(LcSession *self);
+
+/* @path with every link of what there is of it resolved. */
+static gchar *
+session_resolve_path(const gchar *path)
+{
+    g_autofree gchar *head = g_canonicalize_filename(path, "/");
+    g_autofree gchar *rest = g_strdup("");
+
+    while (TRUE) {
+        gchar *real = realpath(head, NULL);
+        g_autofree gchar *up = NULL;
+        g_autofree gchar *name = NULL;
+        gchar *longer;
+
+        if (real != NULL) {
+            gchar *whole = g_canonicalize_filename(
+                *rest != '\0' ? rest : ".", real);
+
+            free(real);
+            return whole;
+        }
+        if (g_str_equal(head, "/"))
+            return g_canonicalize_filename(path, "/");
+
+        up = g_path_get_dirname(head);
+        name = g_path_get_basename(head);
+        longer = *rest != '\0' ? g_build_filename(name, rest, NULL)
+                               : g_strdup(name);
+        g_free(rest);
+        rest = longer;
+        g_free(head);
+        head = g_steal_pointer(&up);
+    }
+}
+
+static gboolean
+session_path_is_below(const gchar *path, const gchar *root)
+{
+    gsize n = strlen(root);
+
+    return strncmp(path, root, n) == 0 &&
+           (path[n] == '\0' || path[n] == '/' || g_str_equal(root, "/"));
+}
+
+/* As it is written, or once its links are followed. */
+static gboolean
+session_path_is_in_workspace(LcSession *self, const gchar *path)
+{
+    g_autofree gchar *spelled = NULL;
+    g_autofree gchar *root = NULL;
+    g_autofree gchar *real = NULL;
+    g_autofree gchar *real_root = NULL;
+
+    if (self->workspace == NULL)
+        return FALSE;
+
+    spelled = g_canonicalize_filename(path, "/");
+    root = g_canonicalize_filename(self->workspace, NULL);
+    real = session_resolve_path(path);
+    real_root = session_resolve_path(root);
+    return session_path_is_below(spelled, root) ||
+           session_path_is_below(real, real_root);
+}
+
+/*
+ * Whether a CLI may be given @dir as its login directory.  What is in there
+ * is the CLI's own configuration, its hooks included, and they run on this
+ * host: it must not be a directory of the workspace, which is where a
+ * relative one ends up, when the workspace is all that the agent is to
+ * reach (VENTURE #1030).
+ */
+static gboolean
+session_check_config_dir(LcSession *self, const gchar *dir, GError **error)
+{
+    if (!g_path_is_absolute(dir)) {
+        g_set_error(error, LC_ERROR, LC_ERROR_CONFIG_INVALID,
+                    "config_dir '%s' is not an absolute path, so the %s CLI "
+                    "would look for it in the workspace. Write the whole path "
+                    "(or ~/...) in ai.config_dir, ai.providers or "
+                    "ai.fallbacks", dir, self->cli_type);
+        return FALSE;
+    }
+    if (session_is_confined(self) && session_path_is_in_workspace(self, dir)) {
+        g_set_error(error, LC_ERROR, LC_ERROR_CONFIG_INVALID,
+                    "config_dir '%s' is in the workspace, where a confined "
+                    "agent can change what the %s CLI runs. Move the login "
+                    "directory out of %s and change config_dir, or turn "
+                    "ai.confine_tools off", dir, self->cli_type,
+                    self->workspace);
+        return FALSE;
+    }
+    return TRUE;
+}
+
 /*
  * The account: the config directory configured for this client's CLI
  * type, or the default account when none is.  Keyed on CLI type, so a
@@ -580,6 +675,8 @@ session_apply_account(LcSession *self, GError **error)
 
     if (chosen == NULL && !ai_cli_client_supports_config_dir(self->ai_client))
         return TRUE;
+    if (chosen != NULL && !session_check_config_dir(self, chosen, error))
+        return FALSE;
 
     return ai_cli_client_set_config_dir(self->ai_client, chosen, error);
 }
@@ -954,13 +1051,10 @@ session_config_dir_for(LcSession *self, const gchar *cli_type)
     return g_hash_table_lookup(self->config_dirs, cli_type);
 }
 
-/*
- * @config_dir in its one spelling, and "" when it is where a CLI of
- * @cli_type looks by itself: "ai.config_dir: ~/.claude" names the login an
- * agent without one already has.  Links are not looked through.
- */
+/* Where a CLI of @cli_type keeps its login by itself, or NULL when it is
+ * not one directory. */
 static gchar *
-session_canonical_config_dir(const gchar *cli_type, const gchar *config_dir)
+session_default_config_dir(const gchar *cli_type)
 {
     static const struct {
         const gchar *cli_type;
@@ -972,9 +1066,33 @@ session_canonical_config_dir(const gchar *cli_type, const gchar *config_dir)
         { "codex-cli",   "CODEX_HOME",        ".codex" },
         { "grok-build",  "GROK_HOME",         ".grok" }
     };
+    guint i;
+
+    for (i = 0; i < G_N_ELEMENTS(defaults); i++) {
+        g_autofree gchar *home = NULL;
+        const gchar *set;
+
+        if (g_strcmp0(cli_type, defaults[i].cli_type) != 0)
+            continue;
+        set = g_getenv(defaults[i].variable);
+        home = g_build_filename(g_get_home_dir(), defaults[i].directory, NULL);
+        return g_canonicalize_filename((set != NULL && *set != '\0') ? set : home,
+                                       NULL);
+    }
+    return NULL;
+}
+
+/*
+ * @config_dir in its one spelling, and "" when it is where a CLI of
+ * @cli_type looks by itself: "ai.config_dir: ~/.claude" names the login an
+ * agent without one already has.  Links are not looked through.
+ */
+static gchar *
+session_canonical_config_dir(const gchar *cli_type, const gchar *config_dir)
+{
     g_autofree gchar *expanded = NULL;
     g_autofree gchar *path = NULL;
-    guint i;
+    g_autofree gchar *own = NULL;
 
     if (config_dir == NULL || *config_dir == '\0')
         return g_strdup("");
@@ -983,23 +1101,9 @@ session_canonical_config_dir(const gchar *cli_type, const gchar *config_dir)
         expanded = g_build_filename(g_get_home_dir(), config_dir + 1, NULL);
     path = g_canonicalize_filename(expanded != NULL ? expanded : config_dir,
                                    NULL);
+    own = session_default_config_dir(cli_type);
 
-    for (i = 0; i < G_N_ELEMENTS(defaults); i++) {
-        g_autofree gchar *home = NULL;
-        g_autofree gchar *own = NULL;
-        const gchar *set;
-
-        if (g_strcmp0(cli_type, defaults[i].cli_type) != 0)
-            continue;
-        set = g_getenv(defaults[i].variable);
-        home = g_build_filename(g_get_home_dir(), defaults[i].directory, NULL);
-        own = g_canonicalize_filename((set != NULL && *set != '\0') ? set : home,
-                                      NULL);
-        if (g_str_equal(path, own))
-            return g_strdup("");
-    }
-
-    return g_steal_pointer(&path);
+    return g_strcmp0(path, own) == 0 ? g_strdup("") : g_steal_pointer(&path);
 }
 
 static gchar *
@@ -1244,13 +1348,17 @@ lc_session_set_client_config(LcSession *self,
     /*
      * Where the servers come from is part of the config, and a client that
      * takes an endpoint was handed its servers when it was built: hand them
-     * over again when that changed.  A turn waits for it.
+     * over again when that changed.  A turn waits for it.  Confinement
+     * also decides which login directories will do.
      */
     was = g_strdup(ai_cli_client_get_exclusive_mcp_config(self->ai_client));
     was_confined = ai_cli_client_get_confine_tools(self->ai_client);
+    if (was_confined != session_is_confined(self)) {
+        session_apply_client_setup(self);
+        return;
+    }
     lc_client_factory_apply_config(self->ai_client, self->client_config);
-    if (g_strcmp0(was, session_get_mcp_config(self)) != 0 ||
-        was_confined != session_is_confined(self))
+    if (g_strcmp0(was, session_get_mcp_config(self)) != 0)
         session_apply_mcp_config(self);
 }
 
@@ -2133,13 +2241,50 @@ session_login_is_configured(LcSession *self, const gchar *login)
     return FALSE;
 }
 
+/* Whether the directory of @login is there.  One nobody can name is taken
+ * to be. */
+static gboolean
+session_login_exists(const gchar *login)
+{
+    const gchar *dir = strchr(login, '\x1f');
+    g_autofree gchar *type = NULL;
+    g_autofree gchar *own = NULL;
+
+    if (dir == NULL)
+        return TRUE;
+    if (dir[1] != '\0')
+        return g_file_test(dir + 1, G_FILE_TEST_EXISTS);
+
+    type = session_login_type(login);
+    own = session_default_config_dir(type);
+    return own == NULL || g_file_test(own, G_FILE_TEST_EXISTS);
+}
+
+/* Whether @id is the conversation of a login that is configured. */
+static gboolean
+session_id_is_in_use(LcSession *self, const gchar *id)
+{
+    GHashTableIter iter;
+    gpointer key;
+    gpointer other;
+
+    g_hash_table_iter_init(&iter, self->session_ids);
+    while (g_hash_table_iter_next(&iter, &key, &other)) {
+        if (g_strcmp0(other, id) == 0 && session_login_is_configured(self, key))
+            return TRUE;
+    }
+    return FALSE;
+}
+
 /*
  * The client's login has no part of the conversation.  One of the same CLI
- * that nothing configures any more may be this one before its directory was
- * renamed, and then the CLI knows the id: it is asked, by being given it.
- * The one the store's own id was filed under, else the only one.  It stays
- * filed there: a CLI that does not know it starts afresh, has an id of its
- * own from then on, and is not asked again.
+ * that nothing configures any more, and whose directory is gone, may be
+ * this one before its directory was renamed, and then the CLI knows the id:
+ * it is asked, by being given it.  The one the store's own id was filed
+ * under, else the only one; but not an id that a configured login has taken
+ * over already, for then that one is the renamed login.  It stays filed
+ * there: a CLI that does not know it starts afresh, has an id of its own
+ * from then on, and is not asked again.
  */
 static const gchar *
 session_renamed_id(LcSession *self)
@@ -2159,7 +2304,8 @@ session_renamed_id(LcSession *self)
     while (g_hash_table_iter_next(&iter, &key, &id)) {
         g_autofree gchar *of = session_login_type(key);
 
-        if (!g_str_equal(of, type) || session_login_is_configured(self, key))
+        if (!g_str_equal(of, type) || session_login_is_configured(self, key) ||
+            session_login_exists(key) || session_id_is_in_use(self, id))
             continue;
         if (g_strcmp0(key, self->stored_login) == 0)
             return id;

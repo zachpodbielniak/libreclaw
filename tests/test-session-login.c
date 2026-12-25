@@ -17,6 +17,7 @@
 #include <ai-glib.h>
 #include <glib/gstdio.h>
 #include <string.h>
+#include <unistd.h>
 
 /* %1: the directory, %2: the CLI's name, %3 and %4: its answer around the
  * id.  A run with $d/broken does that first, whatever it is given; "$d/late"
@@ -26,6 +27,7 @@
     "#!/bin/sh\n" \
     "d='%s'; me=%s\n" \
     "echo \"$* \" | tr '\\n' ' ' >> \"$d/$me.log\"; echo >> \"$d/$me.log\"\n" \
+    "printf %%s \"$CLAUDE_CONFIG_DIR\" > \"$d/$me.dir\"\n" \
     "cat > /dev/null\n" \
     "id=\n" \
     "for a in \"$@\"; do case \"$a\" in --resume=*) id=\"${a#--resume=}\" ;; esac; done\n" \
@@ -448,6 +450,204 @@ test_renamed_dir(Fx *fx, gconstpointer data)
     g_assert_nonnull(strstr(logins, "claude-code\t/acct/old"));
 }
 
+/* The login directory of the last run of claude, after a turn (transfer
+ * full). */
+static gchar *
+claude_dir(Fx *fx)
+{
+    g_autofree gchar *path = g_build_filename(fx->dir, "claude.dir", NULL);
+    gchar *text = NULL;
+
+    g_assert_true(g_file_get_contents(path, &text, NULL, NULL));
+    return text;
+}
+
+/* Where the config names a login directory, DIR. */
+static const gchar *const places[] = {
+    "ai:\n  provider: claude-code\n  model: m\n  config_dir: \"DIR\"\n",
+    "ai:\n  providers:\n    - name: own\n      provider: claude-code\n"
+        "      model: m\n      config_dir: \"DIR\"\n",
+    "ai:\n  provider: grok-build\n  model: m\n  fallbacks:\n"
+        "    - provider: claude-code\n      model: m\n"
+        "      config_dir: \"DIR\"\n"
+};
+
+/* The session set up from such a config, as the app does it. */
+static void
+use_config(Fx *fx, guint place, const gchar *dir, const gchar *more)
+{
+    g_autofree gchar *path = g_build_filename(fx->dir, "config.yaml", NULL);
+    g_autoptr(GString) text = g_string_new(places[place]);
+    g_autoptr(LcConfig) config = lc_config_new();
+    g_autoptr(GPtrArray) fallbacks = NULL;
+    g_autoptr(GError) error = NULL;
+    LcProviderConfig *own;
+
+    g_string_replace(text, "DIR", dir, 0);
+    g_string_append(text, more);
+    g_assert_true(g_file_set_contents(path, text->str, -1, NULL));
+    g_assert_true(lc_config_load_from_path(config, path, &error));
+    g_assert_no_error(error);
+
+    lc_session_set_client_config(fx->session, config);
+    own = g_ptr_array_index(lc_config_get_ai_providers(config), 0);
+    lc_session_set_config_dir(fx->session,
+                              lc_provider_config_get_provider_type(own),
+                              lc_provider_config_get_config_dir(own));
+
+    fallbacks = lc_config_get_ai_fallbacks(config);
+    if (fallbacks->len > 0) {
+        LcFailoverEntry *entry = lc_failover_entry_new(GROK, "m", NULL, FALSE);
+        g_autoptr(LcFailover) failover = lc_failover_new(entry);
+
+        lc_failover_entry_free(entry);
+        g_assert_true(lc_failover_add_fallback(failover,
+            g_ptr_array_index(fallbacks, 0), &error));
+        g_assert_no_error(error);
+        lc_failover_set_client_config(failover, G_OBJECT(config));
+        lc_failover_note_refusal(failover, 0, LC_FAILOVER_REASON_USAGE_LIMIT, 0,
+                                 g_get_real_time() / G_USEC_PER_SEC);
+        lc_session_set_failover(fx->session, failover);
+    }
+}
+
+/*
+ * "~/x" reaches the CLI as the directory in the home directory, wherever
+ * the config says it: the CLI was given the "~", which is a directory of
+ * the workspace.  The conversation goes on in it, one stored under the whole
+ * path included.
+ */
+static void
+test_tilde(Fx *fx, gconstpointer data)
+{
+    guint place = GPOINTER_TO_UINT(data);
+    const gchar *own = place == 2 ? GROK : CLAUDE;
+    g_autofree gchar *want = g_build_filename(g_get_home_dir(),
+                                              ".claude-of-a-test", NULL);
+    g_autofree gchar *line = g_strdup_printf("claude-1\tclaude-code\t%s\n",
+                                             want);
+    guint i;
+
+    lc_session_restore_ai_session_id(fx->session, "claude-1", line);
+    use_config(fx, place, "~/.claude-of-a-test", "");
+    for (i = 0; i < 2; i++) {
+        g_autofree gchar *log = turn(fx, own, NULL, "claude", TRUE);
+        g_autofree gchar *dir = claude_dir(fx);
+
+        g_assert_cmpstr(dir, ==, want);
+        g_assert_cmpuint(runs(log), ==, 1);
+        g_assert_nonnull(strstr(log, "--resume=claude-1 "));
+    }
+}
+
+/* The turn is refused, says why, and no CLI has run. */
+static void
+assert_dir_refused(Fx *fx, guint place, const gchar *dir, const gchar *more,
+                   const gchar *why)
+{
+    g_autofree gchar *log = NULL;
+    g_autoptr(GError) error = NULL;
+
+    g_clear_object(&fx->session);
+    fx->session = fx_session(fx);
+    use_config(fx, place, dir, more);
+    log = turn(fx, place == 2 ? GROK : CLAUDE, NULL, "claude", FALSE);
+    g_assert_null(log);
+    error = lc_session_dup_setup_error(fx->session);
+    g_assert_error(error, LC_ERROR, LC_ERROR_CONFIG_INVALID);
+    g_assert_nonnull(strstr(error->message, dir));
+    g_assert_nonnull(strstr(error->message, why));
+}
+
+/*
+ * A directory the CLI would look for in the workspace is refused, and with
+ * the agent confined to the workspace so is any that is in there, by
+ * whatever path.
+ */
+static void
+test_dir_refused(Fx *fx, gconstpointer data)
+{
+    static const gchar confined[] = "  confine_tools: true\n";
+    g_autofree gchar *inside = g_build_filename(fx->dir, "login", NULL);
+    g_autofree gchar *dotted = g_strconcat(fx->dir, "/../",
+                                           strrchr(fx->dir, '/') + 1, "/a/b",
+                                           NULL);
+    g_autofree gchar *base = g_dir_make_tmp("lc-session-login-XXXXXX", NULL);
+    g_autofree gchar *link = g_build_filename(base, "link", NULL);
+    g_autofree gchar *below = g_build_filename(link, "login", NULL);
+    g_autofree gchar *beside = g_strconcat(fx->dir, "-not", NULL);
+    g_autofree gchar *log = NULL;
+    g_autofree gchar *free_log = NULL;
+    guint i;
+
+    (void)data;
+    g_assert_cmpint(symlink(fx->dir, link), ==, 0);
+    for (i = 0; i < G_N_ELEMENTS(places); i++) {
+        assert_dir_refused(fx, i, "logins/work", "", "absolute");
+        assert_dir_refused(fx, i, "~work/x", "", "absolute");
+        assert_dir_refused(fx, i, inside, confined, "workspace");
+    }
+    assert_dir_refused(fx, 0, dotted, confined, "workspace");
+    assert_dir_refused(fx, 0, below, confined, "workspace");
+
+    /* Next to it is not in it, and an agent that is not confined may. */
+    use_config(fx, 0, beside, confined);
+    log = turn(fx, CLAUDE, NULL, "claude", TRUE);
+    g_assert_cmpuint(runs(log), ==, 1);
+    use_config(fx, 0, inside, "");
+    free_log = turn(fx, CLAUDE, NULL, "claude", TRUE);
+    g_assert_cmpuint(runs(free_log), ==, 1);
+
+    /* Confinement that comes with a reload finds it as well. */
+    use_config(fx, 0, inside, confined);
+    {
+        g_autoptr(GError) error = lc_session_dup_setup_error(fx->session);
+
+        g_assert_error(error, LC_ERROR, LC_ERROR_CONFIG_INVALID);
+    }
+    g_unlink(link);
+    g_rmdir(base);
+}
+
+/*
+ * The old directory is still there, so it is another login, not one that
+ * was renamed; or a configured login has the id already.
+ */
+static void
+test_not_renamed(Fx *fx, gconstpointer data)
+{
+    gboolean taken = GPOINTER_TO_INT(data);
+    LcFailoverEntry *own = lc_failover_entry_new(CLAUDE, "sonnet", fx->dir,
+                                                 FALSE);
+    LcFailoverEntry *other = lc_failover_entry_new(CLAUDE, "m", "/acct/b", TRUE);
+    g_autoptr(LcFailover) failover = lc_failover_new(own);
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *old = g_build_filename(fx->dir, "old", NULL);
+    g_autofree gchar *line = NULL;
+    g_autofree gchar *log = NULL;
+    g_autofree gchar *after = NULL;
+
+    g_assert_true(lc_failover_add_fallback(failover, other, &error));
+    g_assert_no_error(error);
+    lc_failover_entry_free(own);
+    lc_failover_entry_free(other);
+    lc_session_set_failover(fx->session, failover);
+
+    if (taken)
+        line = g_strdup("claude-1\tclaude-code\t/acct/old\n"
+                        "claude-1\tclaude-code\t/acct/b\n");
+    else
+        line = g_strdup_printf("claude-1\tclaude-code\t%s\n", old);
+    g_assert_cmpint(g_mkdir(old, 0700), ==, 0);
+    lc_session_restore_ai_session_id(fx->session, "claude-1", line);
+    lc_session_set_config_dir(fx->session, CLAUDE, fx->dir);
+    log = turn(fx, CLAUDE, NULL, "claude", TRUE);
+    g_assert_cmpuint(runs(log), ==, 1);
+    g_assert_null(strstr(log, "--resume"));
+    after = turn(fx, CLAUDE, NULL, "claude", TRUE);
+    g_assert_nonnull(strstr(after, "--resume=claude-new "));
+}
+
 /* A login that is still somebody's is no renamed one: another CLI's, or a
  * fallback's. */
 static void
@@ -640,6 +840,12 @@ main(gint argc, gchar *argv[])
     ADD("default-dir", NULL, test_default_dir);
     ADD("renamed-dir/known", "claude-1", test_renamed_dir);
     ADD("renamed-dir/not-known", "gone", test_renamed_dir);
+    ADD("not-renamed/still-there", NULL, test_not_renamed);
+    ADD("not-renamed/taken", GINT_TO_POINTER(1), test_not_renamed);
+    ADD("tilde/flat", GUINT_TO_POINTER(0), test_tilde);
+    ADD("tilde/providers", GUINT_TO_POINTER(1), test_tilde);
+    ADD("tilde/fallbacks", GUINT_TO_POINTER(2), test_tilde);
+    ADD("dir-refused", NULL, test_dir_refused);
     ADD("other-login", NULL, test_other_login);
     ADD("acp-id", NULL, test_acp_id);
     ADD("after-output", NULL, test_after_output);

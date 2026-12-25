@@ -3738,6 +3738,49 @@ test_config_channel_int_invalid_is_default(void)
     }
 }
 
+/* A path that goes to a CLI or a child is not read by a shell: "~" is the
+ * home directory already here. */
+static void
+test_paths_expanded(void)
+{
+    static const gchar text[] =
+        "ai:\n  provider: acp\n  mcp_config: \"~/m.json\"\n"
+        "  command: \"~/bin/agent --at ~/x\"\n"
+        "  claude:\n    settings_path: \"~/s.json\"\n"
+        "attachments:\n  tmpdir: \"~/tmp\"\n"
+        "mcp:\n  session_provisioning:\n    command: \"~/bin/mcp\"\n";
+    g_autoptr(LcConfig) config = lc_config_new();
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *path = NULL;
+    g_autofree gchar *mcp = g_build_filename(g_get_home_dir(), "m.json", NULL);
+    g_autofree gchar *settings = g_build_filename(g_get_home_dir(), "s.json",
+                                                  NULL);
+    g_autofree gchar *tmp = g_build_filename(g_get_home_dir(), "tmp", NULL);
+    g_autofree gchar *agent = g_build_filename(g_get_home_dir(), "bin/agent",
+                                               NULL);
+    g_autofree gchar *server = g_build_filename(g_get_home_dir(), "bin/mcp",
+                                                NULL);
+    g_autofree gchar *command = NULL;
+    g_auto(GStrv) argv = NULL;
+
+    g_assert_true(write_temp_config_str(text, &path, &error));
+    g_assert_true(lc_config_load_from_path(config, path, &error));
+    g_assert_no_error(error);
+    g_unlink(path);
+
+    g_assert_cmpstr(lc_config_get_mcp_config(config), ==, mcp);
+    g_assert_cmpstr(lc_config_get_ai_claude_settings(config), ==, settings);
+    g_assert_cmpstr(lc_attachments_config_get_tmpdir(
+                        lc_config_get_attachments_config(config)), ==, tmp);
+    command = lc_config_get_mcp_provisioning_command(config);
+    g_assert_cmpstr(command, ==, server);
+    g_assert_true(g_shell_parse_argv(lc_config_get_ai_command_for(config, "acp"),
+                                     NULL, &argv, &error));
+    g_assert_no_error(error);
+    g_assert_cmpstr(argv[0], ==, agent);
+    g_assert_cmpstr(argv[1], ==, "--at");
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -3920,6 +3963,8 @@ main(int argc, char *argv[])
 
     g_test_add_func("/config/channel-int/invalid-is-default",
                     test_config_channel_int_invalid_is_default);
+
+    g_test_add_func("/config/paths-expanded", test_paths_expanded);
 
     return g_test_run();
 }
