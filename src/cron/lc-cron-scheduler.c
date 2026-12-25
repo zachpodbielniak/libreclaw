@@ -409,6 +409,39 @@ cron_field_is_understood(const gchar *field, int vmin, int vmax)
     return cron_term_value(field, vmin, vmax, &scratch);
 }
 
+/*
+ * cron_range_bounds:
+ *
+ * The two ends of a range, with @hi never below @lo: a range that wraps --
+ * FRI-MON, 22-2 -- is allowed by crontab(5), and ends past @vmax by as much
+ * as it goes round.  A weekday range that ends on 7 ends on the Sunday after
+ * its start, not on the one before it: 0-7 is the whole week.
+ *
+ * The one reading of a range, with a step and without: they were two, and
+ * only the one without a step could wrap, so "1-7/2" passed
+ * lc_cron_expression_check() and never ran.
+ */
+static gboolean
+cron_range_bounds(
+    const gchar *lo_text,
+    const gchar *hi_text,
+    int          vmin,
+    int          vmax,
+    int         *lo,
+    int         *hi
+){
+    if (!cron_term_value(lo_text, vmin, vmax, lo) ||
+        !cron_term_value(hi_text, vmin, vmax, hi))
+        return FALSE;
+
+    if (*hi < *lo ||
+        (vmin == 0 && vmax == 6 && *hi == 0 && g_ascii_isdigit(*hi_text) &&
+         g_ascii_strtoll(hi_text, NULL, 10) == 7 &&
+         g_ascii_strtoll(lo_text, NULL, 10) != 7))
+        *hi += vmax - vmin + 1;
+    return TRUE;
+}
+
 static gboolean
 cron_field_matches(const gchar *field, int value, int vmin, int vmax)
 {
@@ -451,8 +484,8 @@ cron_field_matches(const gchar *field, int value, int vmin, int vmax)
             g_autofree gchar *lo_text = g_strndup(base,
                                                   (gsize)(dash - base));
 
-            if (!cron_term_value(lo_text, vmin, vmax, &start) ||
-                !cron_term_value(dash + 1, vmin, vmax, &end)) {
+            if (!cron_range_bounds(lo_text, dash + 1, vmin, vmax,
+                                   &start, &end)) {
                 g_free(base);
                 return FALSE;
             }
@@ -468,7 +501,7 @@ cron_field_matches(const gchar *field, int value, int vmin, int vmax)
 
         match = FALSE;
         for (v = start; v <= end && !match; v += step)
-            if (v == value)
+            if (vmin + (v - vmin) % (vmax - vmin + 1) == value)
                 match = TRUE;
         return match;
     }
@@ -481,18 +514,12 @@ cron_field_matches(const gchar *field, int value, int vmin, int vmax)
         int lo;
         int hi;
 
-        if (!cron_term_value(lo_text, vmin, vmax, &lo) ||
-            !cron_term_value(dash + 1, vmin, vmax, &hi))
+        if (!cron_range_bounds(lo_text, dash + 1, vmin, vmax, &lo, &hi))
             return FALSE;
 
-        /*
-         * A wrapped range -- FRI-MON, 22-2 -- is two ranges.  crontab(5)
-         * allows it and reading it as lo <= v <= hi matches nothing.
-         */
-        if (lo > hi)
-            return value >= lo || value <= hi;
-
-        return value >= lo && value <= hi;
+        /* A value below the start may still be past the wrap. */
+        return (value >= lo && value <= hi) ||
+               value + (vmax - vmin + 1) <= hi;
     }
 
     /* A plain term: a number, or a name */
@@ -944,8 +971,9 @@ lc_cron_scheduler_remove_job(
     for (i = 0; i < self->jobs->len; i++) {
         LcCronJob *job = (LcCronJob *)g_ptr_array_index(self->jobs, i);
         if (g_str_equal(lc_cron_job_get_name(job), name)) {
-            g_ptr_array_remove_index(self->jobs, i);
+            /* Before the job goes: @name may be the job's own string. */
             g_info("Cron job removed: '%s'", name);
+            g_ptr_array_remove_index(self->jobs, i);
             break;
         }
     }

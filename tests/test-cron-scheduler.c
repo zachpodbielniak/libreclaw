@@ -94,8 +94,14 @@ test_cron_scheduler_remove_job(void)
     g_assert_cmpuint(g_list_length(jobs), ==, 1);
     g_list_free(jobs);
 
-    /* Remove and verify */
-    lc_cron_scheduler_remove_job(sched, "cleanup");
+    /* Remove and verify.  By the job's own name string, as a config reload
+     * does: the log line used to read it after the job was freed. */
+    jobs = lc_cron_scheduler_list_jobs(sched);
+    g_test_expect_message("LibreClaw", G_LOG_LEVEL_INFO,
+                          "Cron job removed: 'cleanup'");
+    lc_cron_scheduler_remove_job(sched, lc_cron_job_get_name(jobs->data));
+    g_test_assert_expected_messages();
+    g_list_free(jobs);
 
     jobs = lc_cron_scheduler_list_jobs(sched);
     g_assert_null(jobs);
@@ -271,6 +277,57 @@ test_seven_is_sunday(void)
 }
 
 /*
+ * A range that wraps, with a step: walked on past the end of the field and
+ * round.  It passed lc_cron_expression_check() and matched nothing, and
+ * "0-7" was Sunday alone.
+ */
+static void
+test_wrapped_range_with_a_step(void)
+{
+    static const struct {
+        const gchar *weekdays;
+        const gchar *runs;        /* Sunday to Saturday */
+    } days[] = {
+        { "1-7/2",   "YY.Y.Y." },
+        { "5-7/1",   "Y....YY" },
+        { "FRI-MON/2", "Y....Y." },
+        { "0-7/2",   "Y.Y.Y.Y" },
+        { "0-7",     "YYYYYYY" },
+        { "1-7",     "YYYYYYY" },
+        { "5-1",     "YY...YY" },
+        { "7-2",     "YYY...." },
+        { "7-7",     "Y......" },
+        { "1-5/2",   ".Y.Y.Y." },
+        { "*/3",     "Y..Y..Y" },
+    };
+    guint i;
+    gint n;
+
+    for (i = 0; i < G_N_ELEMENTS(days); i++) {
+        g_autofree gchar *expr = g_strdup_printf("0 9 * * %s", days[i].weekdays);
+
+        g_assert_true(lc_cron_expression_check(expr, NULL));
+        for (n = 0; n < 7; n++) {
+            struct tm day = at(2026, 3, 15 + n, 9, 0);   /* the 15th: Sunday */
+
+            g_test_message("%s, weekday %d", expr, n);
+            g_assert_cmpint(day.tm_wday, ==, n);
+            g_assert_cmpint(lc_cron_expression_matches(expr, &day), ==,
+                            days[i].runs[n] == 'Y');
+        }
+    }
+
+    for (n = 0; n < 24; n++) {
+        struct tm hour = at(2026, 3, 15, n, 0);
+
+        g_assert_cmpint(lc_cron_expression_matches("0 22-6/2 * * *", &hour), ==,
+                        n % 2 == 0 && (n >= 22 || n <= 6));
+        g_assert_cmpint(lc_cron_expression_matches("0 22-6 * * *", &hour), ==,
+                        n >= 22 || n <= 6);
+    }
+}
+
+/*
  * Three-letter names, and the reason this one is worse than the others:
  * an unparseable field fell through to g_ascii_strtoll(), which returns
  * 0 -- so MON matched *Sunday* and JAN matched nothing at all.  A name
@@ -432,6 +489,8 @@ main(int argc, char *argv[])
                     test_both_day_fields_restricted_is_an_or);
     g_test_add_func("/cron-expression/one-day-field-still-ands",
                     test_one_day_field_unrestricted_still_ands);
+    g_test_add_func("/cron-scheduler/wrapped-range-with-a-step",
+                    test_wrapped_range_with_a_step);
     g_test_add_func("/cron-expression/seven-is-sunday",
                     test_seven_is_sunday);
     g_test_add_func("/cron-expression/month-and-day-names",
