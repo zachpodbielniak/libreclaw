@@ -46,6 +46,47 @@ typedef struct {
     LcSessionTurnPrepare prepare;   /* called with @data as its turn starts */
 } QueuedMessage;
 
+/*
+ * SteeredText:
+ *
+ * The words of a message handed to the running turn, for as long as the
+ * turn lasts.  A turn may be run again from its prompt -- by a fallback
+ * backend, the next model of the chain, or as a new CLI session -- and what
+ * was steered into the attempt that failed is nowhere in that prompt.
+ * Shared by the turn and the steer that is waiting for its answer.
+ */
+typedef struct {
+    grefcount refs;
+    gchar    *text;
+    gboolean  carried;   /* step_lock: in a prompt the turn was run with */
+} SteeredText;
+
+static SteeredText *
+steered_text_new(const gchar *text)
+{
+    SteeredText *steered = g_new0(SteeredText, 1);
+
+    g_ref_count_init(&steered->refs);
+    steered->text = g_strdup(text);
+    return steered;
+}
+
+static SteeredText *
+steered_text_ref(SteeredText *steered)
+{
+    g_ref_count_inc(&steered->refs);
+    return steered;
+}
+
+static void
+steered_text_unref(SteeredText *steered)
+{
+    if (!g_ref_count_dec(&steered->refs))
+        return;
+    g_free(steered->text);
+    g_free(steered);
+}
+
 static QueuedMessage *
 queued_message_new(
     LcInboundMessage   *msg,
@@ -291,6 +332,7 @@ struct _LcSession
     gchar               *steer_turn;         /* step_lock */
     LcSteerJournal      *steer_journal;      /* nullable, owned ref */
     guint                steers_in_flight;
+    GPtrArray           *turn_steers;        /* SteeredText; step_lock */
 
     /*
      * The room of the turn that is running.  Under the agent routing
@@ -1048,6 +1090,9 @@ void
 lc_session_set_client_config(LcSession *self,
                              LcConfig  *config)
 {
+    g_autofree gchar *was = NULL;
+    gboolean was_confined;
+
     g_return_if_fail(LC_IS_SESSION(self));
     g_return_if_fail(config == NULL || LC_IS_CONFIG(config));
 
@@ -1094,9 +1139,6 @@ lc_session_set_cli_command(LcSession   *self,
                            const gchar *cli_type,
                            const gchar *command)
 {
-    g_autofree gchar *was = NULL;
-    gboolean was_confined;
-
     g_return_if_fail(LC_IS_SESSION(self));
     g_return_if_fail(cli_type != NULL);
 
@@ -1306,6 +1348,7 @@ lc_session_finalize(GObject *object)
     g_clear_object(&self->steer_client);
     g_free(self->steer_turn);
     g_clear_object(&self->steer_journal);
+    g_clear_pointer(&self->turn_steers, g_ptr_array_unref);
     g_free(self->turn_room);
     g_clear_error(&self->config_error);
     g_clear_pointer(&self->cli_commands, g_hash_table_unref);
@@ -1579,6 +1622,8 @@ lc_session_init(LcSession *self)
     self->step_dropped          = 0;
     self->step_handler_id       = 0;
     g_mutex_init(&self->step_lock);
+    self->turn_steers = g_ptr_array_new_with_free_func(
+        (GDestroyNotify)steered_text_unref);
     self->watchdog_timeout_s    = 0;
     self->watchdog_source       = NULL;
     self->turn_cancellable      = NULL;
@@ -3278,6 +3323,37 @@ session_replace_error_if_task_ended(LcSession              *self,
 }
 
 /*
+ * session_turn_messages:
+ *
+ * The turn's prompt as one user message, made for each attempt: @body, and
+ * whatever was steered into an attempt before this one.  The sender of a
+ * steered message was told it is in this turn, and nobody will send it
+ * again.  Worker thread.
+ *
+ * Returns: (transfer full): the messages
+ */
+static GList *
+session_turn_messages(LcSession *self, const gchar *body)
+{
+    g_autoptr(GString) text = g_string_new(body);
+    guint i;
+
+    g_mutex_lock(&self->step_lock);
+    for (i = 0; i < self->turn_steers->len; i++) {
+        SteeredText *steered = g_ptr_array_index(self->turn_steers, i);
+
+        if (i == 0)
+            g_string_append(text, "\n\n[Sent while the message above was "
+                                  "being worked on:]");
+        g_string_append_printf(text, "\n\n%s", steered->text);
+        steered->carried = TRUE;
+    }
+    g_mutex_unlock(&self->step_lock);
+
+    return g_list_append(NULL, ai_message_new_user(text->str));
+}
+
+/*
  * Thread function for processing a message synchronously via the
  * AI CLI client. Runs in a GTask worker thread to avoid blocking
  * the main loop.
@@ -3291,14 +3367,13 @@ process_message_thread_func(
 ){
     LcSession        *self = LC_SESSION(source_object);
     LcInboundMessage *msg  = (LcInboundMessage *)task_data;
-    g_autoptr(AiMessage)  user_msg = NULL;
     g_autoptr(AiResponse) response = NULL;
     g_autofree gchar     *response_text = NULL;
     gboolean              non_answer = FALSE;
     g_autofree gchar     *final_body = NULL;
     g_autofree gchar     *used_model = NULL;
     LcOutboundMessage    *outbound = NULL;
-    GList                *messages = NULL;
+    g_autolist(AiMessage) messages = NULL;
     GError               *error = NULL;
 
     /*
@@ -3487,8 +3562,7 @@ process_message_thread_func(
      */
 
     /* Build a single user message from the (possibly augmented) body */
-    user_msg = ai_message_new_user(final_body);
-    messages = g_list_append(NULL, user_msg);
+    messages = session_turn_messages(self, final_body);
 
     /* Perform the synchronous chat call */
     response = session_chat_blocking(
@@ -3521,6 +3595,8 @@ process_message_thread_func(
         /* Re-run session_start hooks for fresh bootstrap context */
         run_session_start_hooks(self, msg, cli_client);
 
+        g_list_free_full(messages, g_object_unref);
+        messages = session_turn_messages(self, final_body);
         response = session_chat_blocking(
             self,
             cli_client,
@@ -3553,6 +3629,8 @@ process_message_thread_func(
             ai_cli_client_set_model(cli_client,
                                     self->model_chain[mi]);
 
+            g_list_free_full(messages, g_object_unref);
+            messages = session_turn_messages(self, final_body);
             response = session_chat_blocking(
                 self,
                 cli_client,
@@ -3579,8 +3657,6 @@ process_message_thread_func(
     /* For the non-fallback path, capture the model now (no restore occurred) */
     if (used_model == NULL)
         used_model = g_strdup(ai_cli_client_get_model(cli_client));
-
-    g_list_free(messages);
 
     /* Spent, whatever becomes of the reply below. */
     session_note_usage(self, cli_client, response, used_model);
@@ -4833,6 +4909,9 @@ drain_next_message(LcSession *self)
     g_mutex_lock(&self->step_lock);
     if (self->step_text != NULL)
         g_string_truncate(self->step_text, 0);
+    /* What was steered into a turn stays with it on another backend. */
+    if (!qm->continuation)
+        g_ptr_array_set_size(self->turn_steers, 0);
     g_mutex_unlock(&self->step_lock);
 
     /*
@@ -4995,6 +5074,7 @@ session_enqueue(LcSession *self, QueuedMessage *qm)
 typedef struct {
     LcSession     *session;   /* strong ref */
     QueuedMessage *qm;        /* owned */
+    SteeredText   *steered;   /* owned ref */
 } SteerRequest;
 
 /*
@@ -5074,6 +5154,19 @@ on_session_steered(GObject *source, GAsyncResult *result, gpointer user_data)
     if (self->steers_in_flight > 0)
         self->steers_in_flight--;
 
+    /*
+     * Refused by the attempt it was offered to -- but the turn has been run
+     * again since with these words in its prompt, so they are delivered.
+     */
+    g_mutex_lock(&self->step_lock);
+    if (outcome == AI_STEER_REFUSED && req->steered->carried) {
+        outcome = AI_STEER_DELIVERED;
+        word = ai_steer_result_to_string(outcome);
+    } else if (outcome == AI_STEER_REFUSED) {
+        g_ptr_array_remove(self->turn_steers, req->steered);
+    }
+    g_mutex_unlock(&self->step_lock);
+
     if (outcome == AI_STEER_REFUSED) {
         /*
          * Provably not delivered, so it is queued exactly as it would
@@ -5109,6 +5202,7 @@ on_session_steered(GObject *source, GAsyncResult *result, gpointer user_data)
         session_finish_steered(self, g_steal_pointer(&req->qm), word);
     }
 
+    steered_text_unref(req->steered);
     g_object_unref(req->session);
     g_free(req);
 }
@@ -5187,7 +5281,14 @@ session_try_steer(LcSession *self, QueuedMessage *qm)
     req = g_new0(SteerRequest, 1);
     req->session = g_object_ref(self);
     req->qm = qm;
+    req->steered = steered_text_new(text);
     self->steers_in_flight++;
+
+    /* Before it is asked: the attempt may end first, and the next one's
+     * prompt be made before the answer is read here. */
+    g_mutex_lock(&self->step_lock);
+    g_ptr_array_add(self->turn_steers, steered_text_ref(req->steered));
+    g_mutex_unlock(&self->step_lock);
 
     /*
      * With the turn's own id, so the words land in the turn that was
