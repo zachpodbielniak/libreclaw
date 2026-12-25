@@ -125,6 +125,60 @@ void lc_session_set_chosen_model(LcSession *self, const gchar *name);
  */
 const gchar *lc_session_get_chosen_model(LcSession *self);
 
+/* A turn's end, held back by a LcSession::turn-usage handler. */
+typedef struct _LcTurnHold LcTurnHold;
+
+/*
+ * LC_TURN_HOLD_MAX_MS:
+ *
+ * How long a hold keeps an answer back at the most: a database that does
+ * not answer costs the order below, never the reply.
+ */
+#define LC_TURN_HOLD_MAX_MS (5000)
+
+/*
+ * lc_session_hold_turn:
+ * @self: an #LcSession that is emitting ::turn-usage
+ *
+ * Keeps the rest of the turn's end -- its caller's answer, the next
+ * message, ::turn-finished -- until lc_turn_hold_release(), so whoever
+ * gets the answer finds what the turn spent already written.  Without it
+ * a host that reads the usage when the reply arrives could be told of the
+ * spend with the next turn's.  Main thread.
+ *
+ * Returns: (transfer full) (nullable): the hold, or %NULL when there is no
+ *   turn to hold or it is held already
+ */
+LcTurnHold *lc_session_hold_turn(LcSession *self);
+
+/*
+ * lc_turn_hold_release:
+ * @hold: (transfer full): the hold
+ *
+ * Lets the turn end, on the main context it was held on.  Any thread.
+ */
+void lc_turn_hold_release(LcTurnHold *hold);
+
+/*
+ * lc_session_stop_turns:
+ *
+ * For a host that is stopping: cancels the running turn, which kills its
+ * CLI and what that started, and answers every queued message, and any
+ * that comes later, with %G_IO_ERROR_CANCELLED.  For good.  Main thread;
+ * does not wait.
+ */
+void lc_session_stop_turns(LcSession *self);
+
+/*
+ * lc_session_wait_worker:
+ * @end_time: a g_get_monotonic_time() deadline
+ *
+ * Blocks until no turn's worker is running.
+ *
+ * Returns: %FALSE when one still was at @end_time
+ */
+gboolean lc_session_wait_worker(LcSession *self, gint64 end_time);
+
 #endif /* __GI_SCANNER__ */
 
 G_END_DECLS

@@ -31,6 +31,11 @@ static GThread *main_thread;
 static gint     hook_hits;        /* atomic */
 static gint     hook_on_main;     /* atomic */
 static gchar   *hook_what;        /* which write to stall */
+static gint     hits_at_send = -1; /* hook_hits as the first reply went out */
+
+/* What app_fx_init() runs an agent on: a CLI that fails, unless a test
+ * writes one of its own as <dir>/claude. */
+static const gchar *claude_script;
 
 static void
 slow_write(const gchar *what)
@@ -141,6 +146,8 @@ sink_send_message_async(
 	g_autoptr(GTask) task = g_task_new(self, cancellable, callback,
 	                                   user_data);
 
+	if (hits_at_send < 0)
+		hits_at_send = g_atomic_int_get(&hook_hits);
 	g_ptr_array_add(self->sent,
 	                g_strdup(lc_outbound_message_get_body(msg)));
 	g_task_return_boolean(task, TRUE);
@@ -211,6 +218,13 @@ app_fx_init(AppFx *fx)
 		"---\nname: deploy\ntriggers:\n  - deploy\n---\nDeploy carefully.\n",
 		-1, NULL));
 	fake_cli_install(fx->dir, "GROK_PATH", "grok");
+	if (claude_script != NULL) {
+		g_autofree gchar *cli = g_build_filename(fx->dir, "claude", NULL);
+
+		g_assert_true(g_file_set_contents(cli, claude_script, -1, NULL));
+		g_assert_cmpint(g_chmod(cli, 0700), ==, 0);
+		g_setenv("CLAUDE_CODE_PATH", cli, TRUE);
+	}
 
 	config_path = g_build_filename(fx->dir, "config.yaml", NULL);
 	config = g_strdup_printf(
@@ -219,11 +233,13 @@ app_fx_init(AppFx *fx)
 		"  workspace: %s\n"
 		"  skills_dir: %s\n"
 		"ai:\n"
-		"  provider: grok-build\n"
-		"  model: grok-4.7\n"
+		"  provider: %s\n"
+		"  model: %s\n"
 		"session:\n"
 		"  persist_dir: %s/state\n",
-		fx->dir, skills, fx->dir);
+		fx->dir, skills,
+		claude_script != NULL ? "claude-code" : "grok-build",
+		claude_script != NULL ? "sonnet" : "grok-4.7", fx->dir);
 	g_assert_true(g_file_set_contents(config_path, config, -1, NULL));
 
 	fx->app = lc_app_new_embedded(config_path, NULL, NULL);
@@ -473,6 +489,146 @@ test_usage_rows_in_order(void)
 	g_free(fx.dir);
 }
 
+/* Runs the loop until @done(@data) or thirty seconds have passed. */
+static void
+run_until(gboolean (*done)(gpointer), gpointer data)
+{
+	gint64 end = g_get_monotonic_time() + 30 * G_USEC_PER_SEC;
+
+	while (!done(data)) {
+		g_assert_cmpint(g_get_monotonic_time(), <, end);
+		g_main_context_iteration(NULL, FALSE);
+		g_usleep(2000);
+	}
+}
+
+static gboolean
+sink_has_two(gpointer data)
+{
+	return TEST_SINK_CHANNEL(data)->sent->len >= 2;
+}
+
+static gboolean
+file_is_there(gpointer data)
+{
+	return g_file_test(data, G_FILE_TEST_EXISTS);
+}
+
+static void
+say(AppFx *fx, const gchar *body)
+{
+	LcInboundMessage *msg = lc_inbound_message_new("sink", "someone",
+		"Someone", "room", NULL, body, 0);
+
+	g_signal_emit_by_name(fx->sink, "message-received", msg);
+	lc_inbound_message_free(msg);
+}
+
+/*
+ * A turn is answered after its usage row is written, however slow the
+ * write (VENTURE #1034): a host that reads the rows as the reply arrives
+ * charged the turn's spend to the next one.  And the next message still
+ * gets its own turn.
+ */
+static void
+test_reply_waits_for_usage(void)
+{
+	AppFx fx = { NULL, NULL, NULL };
+
+	claude_script =
+		"#!/bin/sh\ncat > /dev/null\n"
+		"echo '{\"type\":\"result\",\"subtype\":\"success\","
+		"\"is_error\":false,\"result\":\"done\",\"session_id\":\"s-1\","
+		"\"total_cost_usd\":0.01,"
+		"\"usage\":{\"input_tokens\":10,\"output_tokens\":5}}'\n";
+	app_fx_init(&fx);
+	g_atomic_int_set(&hook_hits, 0);
+	hits_at_send = -1;
+	hook_what = g_strdup("token_usage");
+	lc_sqlite_database_test_set_write_hook(slow_write);
+
+	say(&fx, "one");
+	say(&fx, "two");
+	run_until(sink_has_two, fx.sink);
+	g_assert_cmpint(hits_at_send, ==, 1);
+	g_assert_cmpint(g_atomic_int_get(&hook_hits), ==, 2);
+	g_assert_cmpstr(g_ptr_array_index(fx.sink->sent, 0), ==, "done");
+
+	lc_sqlite_database_test_set_write_hook(NULL);
+	g_clear_pointer(&hook_what, g_free);
+	app_fx_clear(&fx);
+	claude_script = NULL;
+}
+
+static gboolean
+pid_in_file_is_gone(const gchar *path)
+{
+	g_autofree gchar *text = NULL;
+	g_autofree gchar *proc = NULL;
+
+	g_assert_true(g_file_get_contents(path, &text, NULL, NULL));
+	proc = g_strdup_printf("/proc/%d", atoi(text));
+	return !g_file_test(proc, G_FILE_TEST_EXISTS);
+}
+
+/*
+ * When lc_app_stop_embedded() returns, the CLI of the turn that was
+ * running and what it started are gone, and the message that waited behind
+ * it never runs.  Both went on for as long as they liked, beside whatever
+ * the host started next in the same workspace.
+ */
+static void
+test_stop_ends_the_turn(void)
+{
+	AppFx fx = { NULL, NULL, NULL };
+	g_autofree gchar *cli_pid = NULL;
+	g_autofree gchar *child_pid = NULL;
+	g_autofree gchar *runs_path = NULL;
+	g_autofree gchar *runs = NULL;
+	g_autofree gchar *cmd = NULL;
+	gint64 t0;
+	guint i;
+
+	claude_script =
+		"#!/bin/sh\nd=$(dirname \"$0\")\necho run >> \"$d/runs\"\n"
+		"echo $$ > \"$d/cli\"\nsleep 120 &\n"
+		"echo $! > \"$d/child.tmp\"\nmv \"$d/child.tmp\" \"$d/child\"\n"
+		"wait\n";
+	app_fx_init(&fx);
+	cli_pid = g_build_filename(fx.dir, "cli", NULL);
+	child_pid = g_build_filename(fx.dir, "child", NULL);
+	runs_path = g_build_filename(fx.dir, "runs", NULL);
+
+	say(&fx, "one");
+	say(&fx, "two");
+	run_until(file_is_there, child_pid);
+
+	lc_channel_manager_unregister(lc_app_get_channel_manager(fx.app),
+	                              "sink");
+	t0 = g_get_monotonic_time();
+	lc_app_stop_embedded(fx.app);
+	g_assert_cmpint(g_get_monotonic_time() - t0, <, 5 * G_USEC_PER_SEC);
+	g_assert_true(pid_in_file_is_gone(cli_pid));
+	/* Killed with it; init may take a moment to reap what it adopts. */
+	for (i = 0; i < 300 && !pid_in_file_is_gone(child_pid); i++)
+		g_usleep(10 * 1000);
+	g_assert_true(pid_in_file_is_gone(child_pid));
+
+	for (i = 0; i < 100; i++) {
+		g_main_context_iteration(NULL, FALSE);
+		g_usleep(3000);
+	}
+	g_assert_true(g_file_get_contents(runs_path, &runs, NULL, NULL));
+	g_assert_cmpstr(runs, ==, "run\n");
+
+	g_clear_object(&fx.app);
+	g_clear_object(&fx.sink);
+	cmd = g_strdup_printf("rm -rf '%s'", fx.dir);
+	g_assert_cmpint(system(cmd), ==, 0);
+	g_free(fx.dir);
+	claude_script = NULL;
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -489,6 +645,11 @@ main(int argc, char *argv[])
 	                test_usage_drained_on_dispose);
 	g_test_add_func("/db-writes-off-loop/usage-rows-in-order",
 	                test_usage_rows_in_order);
+
+	g_test_add_func("/db-writes-off-loop/reply-waits-for-usage",
+	                test_reply_waits_for_usage);
+	g_test_add_func("/app/embedded/stop-ends-the-turn",
+	                test_stop_ends_the_turn);
 
 	return g_test_run();
 }

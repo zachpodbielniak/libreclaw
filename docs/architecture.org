@@ -513,6 +513,17 @@ build/
 the supported in-process route: the host drives its own =GMainContext=
 and =lc_app_run()= returns after setup rather than blocking.
 
+=lc_app_stop_embedded()= ends the running turns first (since 0.48.0): each
+is cancelled, which kills its CLI and what that started, the messages
+queued behind it are answered as cancelled, and the call waits up to 5
+seconds for the workers to return. The host's process goes on after a
+stop, so a CLI left to itself went on too.
+
+A turn's =token_usage= row is written before the turn is answered (since
+0.48.0), so a host that reads the usage as the reply arrives finds that
+turn's. The reply waits for the write at most 5 seconds, then goes without
+it and a warning says so.
+
 *Every source libreclaw attaches has to reach that context, and the GLib
 functions that look like they would do not.* =g_timeout_add()=,
 =g_timeout_add_seconds()= and =g_idle_add()= attach to the *global

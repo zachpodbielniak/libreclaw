@@ -152,6 +152,18 @@ lc_session_manager_process_when_free(
     GDestroyNotify         destroy
 );
 
+/*
+ * lc_session_manager_stop_turns:
+ * @timeout_ms: how long to wait for all of them together
+ *
+ * lc_session_stop_turns() for every session, those made later included,
+ * and a bounded wait for the turns that were running.
+ *
+ * Returns: %FALSE when a turn was still running at the bound
+ */
+gboolean lc_session_manager_stop_turns(LcSessionManager *self,
+                                       guint             timeout_ms);
+
 #endif /* __GI_SCANNER__ */
 
 G_END_DECLS

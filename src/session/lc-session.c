@@ -10,6 +10,7 @@
 #include "libreclaw.h"
 #include "ai-glib.h"
 #include "session/lc-session-private.h"
+#include "util/lc-source.h"
 
 #include <cmark.h>
 #include <glib-unix.h>
@@ -114,6 +115,18 @@ queued_message_free(QueuedMessage *qm)
     lc_inbound_message_free(qm->msg);
     g_clear_object(&qm->cancellable);
     g_slice_free(QueuedMessage, qm);
+}
+
+/* Answers the caller of @qm that it was cancelled, and frees @qm. */
+static void
+queued_message_cancel(LcSession *self, QueuedMessage *qm)
+{
+    GTask *task = g_task_new(self, NULL, qm->cb, qm->data);
+
+    g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_CANCELLED,
+                            "The agent was stopped");
+    g_object_unref(task);
+    queued_message_free(qm);
 }
 
 static void session_watch_client(LcSession *self, AiCliClient *client);
@@ -334,6 +347,23 @@ struct _LcSession
     guint                steers_in_flight;
     GPtrArray           *turn_steers;        /* SteeredText; step_lock */
 
+    /* How many turn workers are running, under step_lock: one, or two for
+     * the moment in which an ended one unwinds. */
+    guint                workers;
+    GCond                worker_cond;
+    gboolean             stopped;            /* lc_session_stop_turns() */
+
+    /*
+     * The end of the turn a ::turn-usage handler holds (see
+     * lc_session_hold_turn()).  hold_id names the latest hold, so that one
+     * released after its timeout does nothing to a later turn.
+     */
+    struct _TurnEnd     *held_end;
+    guint64              hold_id;
+    gboolean             hold_offered;       /* ::turn-usage is running */
+    gboolean             hold_taken;
+    guint                hold_timeout_id;
+
     /*
      * The room of the turn that is running.  Under the agent routing
      * mode one session serves every room, so "a turn is running" is not
@@ -543,9 +573,7 @@ session_apply_claude_settings(LcSession *self)
         g_object_set(self->ai_client, "settings", self->claude_settings, NULL);
 }
 
-static void process_message_thread_func(GTask *task, gpointer source_object,
-                                        gpointer task_data,
-                                        GCancellable *cancellable);
+static void session_start_worker(LcSession *self, GTask *task);
 
 /* Test seam: run on the MCP worker before it reads anything. */
 static LcSessionMcpHook mcp_test_hook;
@@ -685,7 +713,7 @@ session_mcp_round_end(LcSession *self)
     if (task != NULL) {
         g_info("Session '%s': MCP servers applied; the waiting turn starts",
                self->session_key);
-        g_task_run_in_thread(task, process_message_thread_func);
+        session_start_worker(self, task);
         g_object_unref(task);
     }
 }
@@ -1302,6 +1330,7 @@ lc_session_finalize(GObject *object)
         g_string_free(self->step_text, TRUE);
     g_clear_pointer(&self->step_context, g_main_context_unref);
     g_mutex_clear(&self->step_lock);
+    g_cond_clear(&self->worker_cond);
     g_clear_fd(&self->task_cgroup_fd, NULL);
 
     g_free(self->session_key);
@@ -1622,6 +1651,7 @@ lc_session_init(LcSession *self)
     self->step_dropped          = 0;
     self->step_handler_id       = 0;
     g_mutex_init(&self->step_lock);
+    g_cond_init(&self->worker_cond);
     self->turn_steers = g_ptr_array_new_with_free_func(
         (GDestroyNotify)steered_text_unref);
     self->watchdog_timeout_s    = 0;
@@ -4141,6 +4171,67 @@ clear_turn_watchdog(LcSession *self)
     g_clear_object(&self->turn_cancellable);
 }
 
+/* The worker of one turn, counted for lc_session_wait_worker(). */
+static void
+turn_worker(GTask *task, gpointer source_object, gpointer task_data,
+            GCancellable *cancellable)
+{
+    LcSession *self = LC_SESSION(source_object);
+
+    /* Cancelled while it waited: nothing of the turn runs, hooks included. */
+    if (g_cancellable_is_cancelled(cancellable)) {
+        self->state = LC_SESSION_STATE_IDLE;
+        g_task_return_error_if_cancelled(task);
+    } else {
+        process_message_thread_func(task, source_object, task_data,
+                                    cancellable);
+    }
+
+    g_mutex_lock(&self->step_lock);
+    self->workers--;
+    g_cond_broadcast(&self->worker_cond);
+    g_mutex_unlock(&self->step_lock);
+}
+
+static void
+session_start_worker(LcSession *self, GTask *task)
+{
+    g_mutex_lock(&self->step_lock);
+    self->workers++;
+    g_mutex_unlock(&self->step_lock);
+    g_task_run_in_thread(task, turn_worker);
+}
+
+void
+lc_session_stop_turns(LcSession *self)
+{
+    QueuedMessage *qm;
+
+    g_return_if_fail(LC_IS_SESSION(self));
+
+    self->stopped = TRUE;
+    while ((qm = g_queue_pop_head(self->message_queue)) != NULL)
+        queued_message_cancel(self, qm);
+    if (self->turn_cancellable != NULL)
+        g_cancellable_cancel(self->turn_cancellable);
+}
+
+gboolean
+lc_session_wait_worker(LcSession *self, gint64 end_time)
+{
+    gboolean ended = TRUE;
+
+    g_return_val_if_fail(LC_IS_SESSION(self), TRUE);
+
+    g_mutex_lock(&self->step_lock);
+    while (self->workers > 0 && ended)
+        ended = g_cond_wait_until(&self->worker_cond, &self->step_lock,
+                                  end_time);
+    ended = self->workers == 0;
+    g_mutex_unlock(&self->step_lock);
+    return ended;
+}
+
 /*
  * on_turn_watchdog_expired:
  * @user_data: the #LcSession
@@ -4417,7 +4508,7 @@ session_failover_settle(LcSession     *self,
     turn_error = g_steal_pointer(&self->turn_error);
     g_mutex_unlock(&self->step_lock);
 
-    if (self->failover == NULL || self->failover_index < 0)
+    if (self->failover == NULL || self->failover_index < 0 || self->stopped)
         return FALSE;
 
     index = (guint)self->failover_index;
@@ -4497,6 +4588,112 @@ turn_model_end(LcSession *self)
     g_clear_pointer(&self->turn_model, g_free);
 }
 
+/*
+ * TurnEnd:
+ *
+ * A turn whose worker has returned and whose caller has not been told:
+ * what session_end_turn() needs, on the stack or held.
+ */
+typedef struct _TurnEnd {
+    GAsyncResult  *result;       /* and through it the session */
+    QueuedMessage *qm;
+    gchar         *ran_login;
+    gchar         *ran_session_id;
+} TurnEnd;
+
+struct _LcTurnHold {
+    LcSession    *session;       /* owned ref */
+    GMainContext *context;       /* owned ref */
+    guint64       id;
+};
+
+static void session_end_turn(LcSession *self, TurnEnd *end);
+
+/* Goes on with the held turn @id, once. */
+static void
+session_unhold(LcSession *self, guint64 id)
+{
+    g_autofree TurnEnd *end = NULL;
+    g_autoptr(GAsyncResult) result = NULL;
+    GMainContext *context;
+
+    if (self->held_end == NULL || self->hold_id != id)
+        return;
+
+    lc_source_remove(self->hold_timeout_id);
+    self->hold_timeout_id = 0;
+    end = g_steal_pointer(&self->held_end);
+    result = end->result;
+
+    /* As the GTask had it for the callback it did not get to run. */
+    context = g_task_get_context(G_TASK(result));
+    g_main_context_push_thread_default(context);
+    session_end_turn(self, end);
+    g_main_context_pop_thread_default(context);
+}
+
+static gboolean
+on_turn_hold_expired(gpointer user_data)
+{
+    LcSession *self = LC_SESSION(user_data);
+
+    g_warning("Session '%s': the turn's usage is still not written after "
+              "%d ms; answering without it", self->session_key,
+              LC_TURN_HOLD_MAX_MS);
+    self->hold_timeout_id = 0;
+    session_unhold(self, self->hold_id);
+    return G_SOURCE_REMOVE;
+}
+
+LcTurnHold *
+lc_session_hold_turn(LcSession *self)
+{
+    LcTurnHold *hold;
+
+    g_return_val_if_fail(LC_IS_SESSION(self), NULL);
+
+    if (!self->hold_offered || self->hold_taken)
+        return NULL;
+
+    self->hold_taken = TRUE;
+    hold = g_new0(LcTurnHold, 1);
+    hold->session = g_object_ref(self);
+    hold->context = g_main_context_ref_thread_default();
+    hold->id = ++self->hold_id;
+    return hold;
+}
+
+static gboolean
+on_turn_hold_released(gpointer user_data)
+{
+    LcTurnHold *hold = user_data;
+
+    session_unhold(hold->session, hold->id);
+    return G_SOURCE_REMOVE;
+}
+
+static void
+turn_hold_free(gpointer data)
+{
+    LcTurnHold *hold = data;
+
+    g_object_unref(hold->session);
+    g_main_context_unref(hold->context);
+    g_free(hold);
+}
+
+void
+lc_turn_hold_release(LcTurnHold *hold)
+{
+    GSource *source = g_idle_source_new();
+
+    g_source_set_priority(source, G_PRIORITY_DEFAULT);
+    g_source_set_callback(source, on_turn_hold_released, hold,
+                          turn_hold_free);
+    g_source_attach(source, hold->context);
+    g_source_unref(source);
+}
+
 static void
 on_internal_process_finish(
     GObject      *source,
@@ -4505,8 +4702,7 @@ on_internal_process_finish(
 ){
     LcSession     *self = LC_SESSION(source);
     QueuedMessage *qm   = (QueuedMessage *)user_data;
-    g_autofree gchar *ran_login = NULL;
-    g_autofree gchar *ran_session_id = NULL;
+    TurnEnd        end  = { result, qm, NULL, NULL };
 
     /* The worker is done with the client: it is the session's again. */
     self->turn_running = FALSE;
@@ -4519,8 +4715,8 @@ on_internal_process_finish(
      * does only on a turn that succeeded.
      */
     if (self->ai_client != NULL) {
-        ran_login = g_strdup(self->client_login);
-        ran_session_id = g_strdup(
+        end.ran_login = g_strdup(self->client_login);
+        end.ran_session_id = g_strdup(
             ai_cli_client_get_session_id(self->ai_client));
         if (self->fork_in_flight &&
             !ai_cli_client_get_fork_session(self->ai_client))
@@ -4530,9 +4726,6 @@ on_internal_process_finish(
     /* The turn is over — disarm its watchdog before anything else */
     clear_turn_watchdog(self);
     g_clear_fd(&self->task_cgroup_fd, NULL);
-
-    /* Mark processing as done so drain_next_message can fire */
-    self->processing = FALSE;
 
     /* the model a per-turn override replaced, back before the next turn */
     turn_model_end(self);
@@ -4548,8 +4741,42 @@ on_internal_process_finish(
      */
     if (self->turn_usage_seen && qm != NULL) {
         self->turn_usage_seen = FALSE;
+        self->hold_offered = TRUE;
+        self->hold_taken = FALSE;
         g_signal_emit(self, signals[SIGNAL_TURN_USAGE], 0, qm->msg);
+        self->hold_offered = FALSE;
+
+        /* The rest waits until it is written: lc_session_hold_turn(). */
+        if (self->hold_taken) {
+            self->held_end = g_memdup2(&end, sizeof(end));
+            g_object_ref(result);
+            self->hold_timeout_id = lc_timeout_add(LC_TURN_HOLD_MAX_MS,
+                                                   on_turn_hold_expired,
+                                                   self);
+            return;
+        }
     }
+
+    session_end_turn(self, &end);
+}
+
+/*
+ * session_end_turn:
+ *
+ * The second half of a turn's end, after its usage: the failover, the
+ * caller's answer and the next message.  Takes what @end holds, but not
+ * its result.  Runs with the turn's main context pushed.
+ */
+static void
+session_end_turn(LcSession *self, TurnEnd *end)
+{
+    GAsyncResult     *result = end->result;
+    QueuedMessage    *qm = end->qm;
+    g_autofree gchar *ran_login = end->ran_login;
+    g_autofree gchar *ran_session_id = end->ran_session_id;
+
+    /* Mark processing as done so drain_next_message can fire */
+    self->processing = FALSE;
 
     /*
      * A limit another backend can take over: the message goes back on
@@ -4581,7 +4808,7 @@ on_internal_process_finish(
 
     /* Invoke the original caller's callback */
     if (qm != NULL && qm->cb != NULL)
-        qm->cb(source, result, qm->data);
+        qm->cb(G_OBJECT(self), result, qm->data);
 
     queued_message_free(qm);
 
@@ -4996,7 +5223,7 @@ drain_next_message(LcSession *self)
         self->parked_turn = g_object_ref(task);
     }
     else
-        g_task_run_in_thread(task, process_message_thread_func);
+        session_start_worker(self, task);
     g_object_unref(task);
 }
 
@@ -5010,6 +5237,11 @@ drain_next_message(LcSession *self)
 static void
 session_enqueue(LcSession *self, QueuedMessage *qm)
 {
+    if (self->stopped) {
+        queued_message_cancel(self, qm);
+        return;
+    }
+
     /* Backpressure: enforce max queue depth */
     if (self->max_queue_depth > 0 &&
         g_queue_get_length(self->message_queue) >= self->max_queue_depth)

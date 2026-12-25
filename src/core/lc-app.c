@@ -1325,6 +1325,9 @@ resume_refused(
 /* queued, losing the last turn's usage with a CRITICAL.               */
 /* ------------------------------------------------------------------ */
 
+/* How long lc_app_stop_embedded() waits for cancelled turns to end. */
+#define APP_STOP_TURNS_MS (5 * 1000)
+
 /* How long dispose waits for queued rows before leaving them. */
 #define DB_WRITER_DISPOSE_BOUND_MS (10 * 1000)
 
@@ -1351,6 +1354,7 @@ typedef struct {
     gchar       *trigger;
     gchar       *outcome;
     gint64       recorded_at;
+    LcTurnHold  *hold;          /* (nullable) the turn that waits for it */
     gboolean     stop;          /* the writer's last entry */
 } DbWrite;
 
@@ -1372,6 +1376,9 @@ db_write_free(gpointer data)
 {
     DbWrite *w = data;
 
+    /* Written, or never going to be: either way its turn may end. */
+    if (w->hold != NULL)
+        lc_turn_hold_release(g_steal_pointer(&w->hold));
     g_clear_object(&w->database);
     g_free(w->session_key);
     g_free(w->channel);
@@ -3379,8 +3386,9 @@ lc_app_start_embedded(LcApp *self, GError **error)
  * @self: an #LcApp created via lc_app_new_embedded()
  *
  * Tears down components brought up by lc_app_start_embedded().
- * Disconnects channels, stops the cron scheduler, deactivates
- * plugins, and unrefs the podomation integration.  Does NOT unref
+ * Ends the running turns and waits for their CLIs to go, up to
+ * APP_STOP_TURNS_MS.  Disconnects channels, stops the cron scheduler,
+ * deactivates plugins, and unrefs the podomation integration.  Does NOT unref
  * the shared_pod_engine — the host owns that.  Sessions are saved
  * synchronously first, while the manager is still alive.
  *
@@ -3419,6 +3427,33 @@ lc_app_stop_embedded(LcApp *self)
 
     if (self->bridge_server != NULL)
         lc_bridge_server_stop(self->bridge_server);
+
+    /*
+     * A process that is stopped takes its turns' CLIs with it.  Here the
+     * process goes on, and so did they: with all their tools, beside
+     * whatever the host started next in the same workspace.  After
+     * everything above that could start a turn.  The cancellables of
+     * messages cover a turn whose session was removed while it ran.
+     */
+    if (self->session_manager != NULL) {
+        GHashTableIter iter;
+        gpointer value;
+        guint i;
+
+        g_main_context_push_thread_default(self->main_context);
+        g_hash_table_iter_init(&iter, self->session_cancellables);
+        while (g_hash_table_iter_next(&iter, NULL, &value)) {
+            GPtrArray *pending = value;
+
+            for (i = 0; i < pending->len; i++)
+                g_cancellable_cancel(g_ptr_array_index(pending, i));
+        }
+        if (!lc_session_manager_stop_turns(self->session_manager,
+                                           APP_STOP_TURNS_MS))
+            g_warning("A turn was still running %d ms after it was told to "
+                      "stop", APP_STOP_TURNS_MS);
+        g_main_context_pop_thread_default(self->main_context);
+    }
 
     if (self->podomation != NULL) {
         lc_podomation_stop(self->podomation);
@@ -11993,7 +12028,8 @@ lc_app_record_usage(
     gint64       output_tokens,
     gint64       reported_cost_micros,
     const gchar *provider_session,
-    gint64       provider_total_micros
+    gint64       provider_total_micros,
+    LcSession   *turn
 ){
     gint64 now;
 
@@ -12031,6 +12067,9 @@ lc_app_record_usage(
             w->kind   = DB_WRITE_TOKEN_USAGE;
             w->micros = cost_micros;
         }
+        /* The turn is answered once its row is there to be read. */
+        if (turn != NULL)
+            w->hold = lc_session_hold_turn(turn);
         /* On the writer (#804, #883): Postgres's PQexec() blocks. */
         db_write_start(self, w);
     }
@@ -12065,7 +12104,8 @@ lc_app_record_turn_usage(
         (gint64)lc_session_get_last_output_tokens(session),
         lc_session_get_last_cost_micros(session),
         lc_session_get_last_provider_session(session),
-        lc_session_get_last_provider_total_micros(session));
+        lc_session_get_last_provider_total_micros(session),
+        session);
 }
 
 /* LcSession::turn-usage: one turn is over and says what it spent. */
@@ -12340,7 +12380,7 @@ on_subagent_job_completed(
                                 /* The sidecar carries tokens and no
                                  * cost, so this one is still estimated
                                  * from the price table. */
-                                -1, NULL, -1);
+                                -1, NULL, -1, NULL);
         }
     }
 
@@ -14081,7 +14121,7 @@ lc_app_test_record_usage_total(
 
     lc_app_record_usage(self, session_key, "local", "r", "claude-code",
                         "sonnet", 100, 10, -1, provider_session,
-                        provider_total_micros);
+                        provider_total_micros, NULL);
 }
 
 /*
@@ -14102,5 +14142,5 @@ lc_app_test_record_usage(
 
     lc_app_record_usage(self, session_key, channel_id, room_id,
                         "claude-code", "sonnet", input_tokens,
-                        output_tokens, 0, NULL, -1);
+                        output_tokens, 0, NULL, -1, NULL);
 }

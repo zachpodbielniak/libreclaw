@@ -10,6 +10,7 @@
 #include "libreclaw.h"
 #include "util/lc-source.h"
 #include "session/lc-session-manager-private.h"
+#include "session/lc-session-private.h"
 #include <yaml-glib.h>
 #include <glib/gstdio.h>
 #include <stdlib.h>
@@ -95,6 +96,7 @@ struct _LcSessionManager
                                       * the LcSession default */
     LcDatabase     *database;         /* optional SQLite backend */
     guint           reap_timer_id;
+    gboolean        stopped;          /* lc_session_manager_stop_turns() */
 
     /*
      * The session limit (Since 0.30.13).  A full table used to refuse the
@@ -914,6 +916,9 @@ session_create(LcSessionManager *self, const gchar *session_key)
     if (self->watchdog_timeout_s >= 0)
         lc_session_set_watchdog_timeout(session,
                                         (guint)self->watchdog_timeout_s);
+
+    if (self->stopped)
+        lc_session_stop_turns(session);
 
     /* The conversation this key was parked with, if it was */
     row = parked_row(self->parked, session_key);
@@ -4857,4 +4862,29 @@ lc_session_manager_hold_to_json(LcSessionManager *self)
 
     return lc_failover_held_to_json(self->held_reason, self->held_reset,
                                     self->held_message);
+}
+
+gboolean
+lc_session_manager_stop_turns(LcSessionManager *self, guint timeout_ms)
+{
+    GHashTableIter iter;
+    gpointer value;
+    gint64 end_time;
+    gboolean ended = TRUE;
+
+    g_return_val_if_fail(LC_IS_SESSION_MANAGER(self), FALSE);
+
+    self->stopped = TRUE;
+
+    /* All of them first, so they end side by side and not in a row. */
+    g_hash_table_iter_init(&iter, self->sessions);
+    while (g_hash_table_iter_next(&iter, NULL, &value))
+        lc_session_stop_turns(LC_SESSION(value));
+
+    end_time = g_get_monotonic_time() +
+               (gint64)timeout_ms * G_TIME_SPAN_MILLISECOND;
+    g_hash_table_iter_init(&iter, self->sessions);
+    while (g_hash_table_iter_next(&iter, NULL, &value))
+        ended = lc_session_wait_worker(LC_SESSION(value), end_time) && ended;
+    return ended;
 }
