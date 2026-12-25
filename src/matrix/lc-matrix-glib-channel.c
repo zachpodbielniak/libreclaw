@@ -115,6 +115,14 @@ static guint connect_retry_ms = CONNECT_RETRY_MS;
 #define SEND_RETRIES               (3)
 #define SEND_RETRY_MS              (30000)
 static guint send_retry_ms = SEND_RETRY_MS;
+/* What one such retry takes, with the tries matrix-glib makes in it, and
+ * what all of them do.  A reply that waited behind one that failed that
+ * way has used up as much of it as it waited: a room's replies fail a few
+ * minutes after they were written, not a few minutes each, in turn. */
+#define SEND_ROUND_MS              ((gint64)send_retry_ms * 3 / 2)
+#define SEND_BUDGET_MS             (SEND_RETRIES * SEND_ROUND_MS)
+/* Replies waiting for their turn, per room; the oldest goes first. */
+#define SEND_WAITING_MAX           (50)
 
 /* An event the server calls too large although it is within the spec's
  * limit is made half as long, this often, and never shorter than this. */
@@ -255,7 +263,7 @@ struct _LcMatrixGlibChannel
 
     /* Sends not finished yet: SendJob. */
     GList               *sends;
-    guint64              send_serial;      /* order of waiting texts */
+    guint64              send_serial;      /* the last text's SendJob.turn */
     gboolean             failing_sends;    /* fail_sends() runs */
 
     /* Device verification (VENTURE #595): flow id -> VerifyFlow. */
@@ -4095,12 +4103,18 @@ struct _SendJob {
     gsize                size_max;    /* the largest event to send */
     gsize                size;        /* of the one sent last */
     guint                shrinks;
-    guint64              waiting;     /* place in line behind a text of
-                                       * several parts; 0: not waiting */
+    guint64              turn;        /* its text's place among the texts;
+                                       * 0: attachments still go out */
+    gboolean             waiting;     /* ... until the ones before it end */
+    gint64               ready_us;    /* monotonic: when it took its place */
+    gint64               waited_ms;   /* behind texts the server did not
+                                       * take, see SEND_BUDGET_MS */
+    gboolean             unreachable; /* failed for a reason that may pass */
 };
 
 static void send_next(SendJob *job);
-static void send_waiting_texts(LcMatrixGlibChannel *self, MatrixRoom *room);
+static void send_next_text(LcMatrixGlibChannel *self, MatrixRoom *room,
+                           gboolean unreachable);
 static gboolean send_smaller(SendJob *job);
 static void send_text_part(SendJob *job);
 
@@ -4144,6 +4158,7 @@ send_job_finish(
     g_autoptr(LcMatrixGlibChannel) self = g_object_ref(job->self);
     g_autoptr(MatrixRoom) room = g_object_ref(job->room);
     g_autoptr(MatrixEvent) unsent = NULL;
+    gboolean unreachable = job->unreachable;
 
     self->sends = g_list_remove(self->sends, job);
 
@@ -4183,25 +4198,26 @@ send_job_finish(
         send_job_free(job);
 
     if (!self->failing_sends)
-        send_waiting_texts(self, room);
+        send_next_text(self, room, unreachable);
 }
 
 /*
  * send_may_pass:
  *
- * Whether an event that was not sent may be sent later: no answer, a
- * server error, a rate limit, or a member's device that could not be
- * given the key because of one of these.  matrix-glib reports a 5xx that
- * names no better code as M_UNKNOWN.
+ * Whether the event of @job that was not sent is tried again later: no
+ * answer, a 5xx, a 429, or a member's device that could not be given the
+ * key because of one of these.  By the HTTP status, which matrix-glib
+ * knows: an errcode it has no name for is M_UNKNOWN under a 400 as well
+ * as under a 500, and a refusal held up the room for a minute and a half.
  */
 static gboolean
-send_may_pass(const GError *error)
-{
-    return g_error_matches(error, MATRIX_ERROR, MATRIX_ERROR_HTTP) ||
-           g_error_matches(error, MATRIX_SERVER_ERROR,
-                           MATRIX_SERVER_ERROR_LIMIT_EXCEEDED) ||
-           g_error_matches(error, MATRIX_SERVER_ERROR,
-                           MATRIX_SERVER_ERROR_UNKNOWN);
+send_may_pass(
+    SendJob     *job,
+    MatrixEvent *echo
+){
+    job->unreachable = matrix_event_is_send_error_transient(echo);
+    return job->unreachable && job->retries < SEND_RETRIES &&
+           job->waited_ms + job->retries * SEND_ROUND_MS < SEND_BUDGET_MS;
 }
 
 static gboolean
@@ -4309,8 +4325,8 @@ on_echo_state(
     if (state == MATRIX_SEND_STATE_FAILED || state == MATRIX_SEND_STATE_CANCELLED) {
         const GError *why = matrix_event_get_send_error(echo);
 
-        if (state == MATRIX_SEND_STATE_FAILED && send_may_pass(why) &&
-            job->retries < SEND_RETRIES && job->self->client != NULL) {
+        if (state == MATRIX_SEND_STATE_FAILED && job->self->client != NULL &&
+            send_may_pass(job, echo)) {
             job->retries++;
             g_info("matrix-glib: a reply to %s is not sent yet (%s); "
                    "retry %u of %u in %u s",
@@ -4336,6 +4352,8 @@ on_echo_state(
     if (state != MATRIX_SEND_STATE_SENT)
         return;
 
+    job->unreachable = FALSE;
+    job->waited_ms = 0;
     if (job->echo_is_text) {
         remember_own_message(job->self, matrix_event_get_event_id(echo),
                              job->sent_body);
@@ -4596,32 +4614,28 @@ send_text_part(SendJob *job)
     send_job_wait(job, echo, TRUE);
 }
 
-/*
- * text_must_wait:
- *
- * Whether @room has a reply in several parts under way, or others already
- * waiting for one.  matrix-glib keeps the order of what it was given, but
- * a job gives it one part at a time: the next reply would land between
- * two parts of this one.
- */
-static gboolean
-text_must_wait(
+/* The text of @room that comes first of those not finished, or NULL. */
+static SendJob *
+first_text(
     LcMatrixGlibChannel *self,
     MatrixRoom          *room,
-    gboolean             behind_waiting
+    gboolean             waiting,
+    guint               *count
 ){
+    SendJob *first = NULL;
     GList *l;
 
+    *count = 0;
     for (l = self->sends; l != NULL; l = l->next) {
         SendJob *job = l->data;
 
-        if (job->room != room)
+        if (job->room != room || job->turn == 0 || (waiting && !job->waiting))
             continue;
-        if (job->more_parts || job->parts_sent > 0 ||
-            (behind_waiting && job->waiting != 0))
-            return TRUE;
+        (*count)++;
+        if (first == NULL || job->turn < first->turn)
+            first = job;
     }
-    return FALSE;
+    return first;
 }
 
 /* The text of a job whose turn it is. */
@@ -4631,7 +4645,6 @@ start_text(SendJob *job)
     const gchar *body = lc_outbound_message_get_body(job->msg);
     const gchar *html = lc_outbound_message_get_html_body(job->msg);
 
-    job->waiting = 0;
     add_mentions(job->self, job->room, job->msg);
 
     /* Vocal tags are for the synthesizer, not the reader. */
@@ -4649,39 +4662,66 @@ start_text(SendJob *job)
     send_text_part(job);
 }
 
-/* A reply in several parts is out, or failed: the ones behind it, in the
- * order they came, up to the next one in several parts. */
+/*
+ * send_next_text:
+ *
+ * A text of @room is out, or failed: the next one's turn.  One at a time,
+ * and each from here: a text may need several events, or the same words
+ * again in smaller ones, and matrix-glib's queue would put whatever it
+ * was given meanwhile between them.  @unreachable: the one before failed
+ * because the server did not take it; those that waited for it longer
+ * than a reply is tried are not worth another try, of a server that has
+ * not come back.
+ */
 static void
-send_waiting_texts(
+send_next_text(
     LcMatrixGlibChannel *self,
-    MatrixRoom          *room
+    MatrixRoom          *room,
+    gboolean             unreachable
 ){
-    while (!text_must_wait(self, room, FALSE)) {
-        SendJob *next = NULL;
-        GList *l;
+    guint count;
+    SendJob *next = first_text(self, room, FALSE, &count);
 
-        for (l = self->sends; l != NULL; l = l->next) {
-            SendJob *job = l->data;
-
-            if (job->room == room && job->waiting != 0 &&
-                (next == NULL || job->waiting < next->waiting))
-                next = job;
-        }
-        if (next == NULL)
+    if (next == NULL || !next->waiting)
+        return;
+    next->waiting = FALSE;
+    if (unreachable) {
+        next->waited_ms = (g_get_monotonic_time() - next->ready_us) / 1000;
+        if (next->waited_ms >= SEND_BUDGET_MS) {
+            /* its end gives the next one its turn */
+            next->unreachable = TRUE;
+            send_job_finish(next, g_error_new(
+                LC_ERROR, LC_ERROR_CHANNEL_SEND,
+                "Matrix reply dropped: the homeserver took nothing for "
+                "%" G_GINT64_FORMAT " s", next->waited_ms / 1000));
             return;
-        start_text(next);
+        }
     }
+    start_text(next);
 }
 
-/* Posts the text, last.  The job finishes when all of it is SENT. */
+/* Posts the text, last, when those before it in the room are done.  The
+ * job finishes when all of it is SENT. */
 static void
 send_text(SendJob *job)
 {
-    if (text_must_wait(job->self, job->room, TRUE)) {
-        job->waiting = ++job->self->send_serial;
+    LcMatrixGlibChannel *self = job->self;
+    SendJob *oldest;
+    guint count;
+
+    job->ready_us = g_get_monotonic_time();
+    if (first_text(self, job->room, FALSE, &count) == NULL) {
+        job->turn = ++self->send_serial;
+        start_text(job);
         return;
     }
-    start_text(job);
+    oldest = first_text(self, job->room, TRUE, &count);
+    job->turn = ++self->send_serial;
+    job->waiting = TRUE;
+    if (count >= SEND_WAITING_MAX)
+        send_job_finish(oldest, g_error_new_literal(
+            LC_ERROR, LC_ERROR_CHANNEL_SEND,
+            "Matrix reply dropped: too many wait for the same room"));
 }
 
 /* The attachment @job->next_attachment - 1 is uploaded: post its event. */

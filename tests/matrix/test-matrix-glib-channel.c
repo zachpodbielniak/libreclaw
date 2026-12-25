@@ -2759,6 +2759,168 @@ test_send_disconnect_while_retrying(void)
     script_fx_free(fx);
 }
 
+/* What the bot sent ends with "second" and "third", in that order, and
+ * before them come the @words words of the first reply. */
+static void
+assert_long_then_two(
+    Fx    *fx,
+    guint  words
+){
+    g_autoptr(GPtrArray) sent = sent_contents(fx);
+    guint next = 0;
+    guint i;
+
+    g_assert_cmpuint(sent->len, >, 3);
+    for (i = 0; i + 2 < sent->len; i++)
+        assert_words_go_on(json_object_get_string_member(
+            g_ptr_array_index(sent, i), "body"), &next);
+    g_assert_cmpuint(next, ==, words);
+    g_assert_cmpstr(json_object_get_string_member(
+        g_ptr_array_index(sent, i), "body"), ==, "second");
+    g_assert_cmpstr(json_object_get_string_member(
+        g_ptr_array_index(sent, i + 1), "body"), ==, "third");
+}
+
+/* Two replies behind a long one, and behind one the server wants in
+ * smaller events, which nobody knew when they came. */
+static void
+test_send_keeps_the_order(void)
+{
+    guint round;
+
+    for (round = 0; round < 2; round++) {
+        Fx *fx = script_fx();
+        guint words = round == 0 ? 28000 : 5000;
+        g_autofree gchar *text = long_text(words);
+        SendResult first;
+        SendResult second;
+        SendResult third;
+
+        script.limit = round == 0 ? 0 : 20000;
+        start_send(fx, text, NULL, &first);
+        start_send(fx, "second", NULL, &second);
+        start_send(fx, "third", NULL, &third);
+        PUMP_UNTIL(third.done);
+        g_assert_true(first.ok);
+        g_assert_true(second.ok);
+        g_assert_true(third.ok);
+        assert_long_then_two(fx, words);
+        script_fx_free(fx);
+    }
+}
+
+/* A refusal is one by its HTTP status, whatever errcode it carries: it
+ * fails at once and does not hold up the room. */
+static void
+test_send_refused_by_status(void)
+{
+    Fx *fx = script_fx();
+    SendResult first;
+    SendResult second;
+
+    lc_matrix_glib_channel_test_set_send_retry(60000);
+    script.failures = 1;
+    script.status = 400;
+    script.answer = "{\"errcode\":\"M_WEIRD\"}";
+    start_send(fx, "first", NULL, &first);
+    start_send(fx, "second", NULL, &second);
+    PUMP_UNTIL(second.done);
+    g_assert_error(first.error, LC_ERROR, LC_ERROR_CHANNEL_SEND);
+    g_clear_error(&first.error);
+    g_assert_true(second.ok);
+    g_assert_cmpuint(script.puts, ==, 2);
+    script_fx_free(fx);
+}
+
+/*
+ * The server takes nothing.  The first reply is tried four times (of five
+ * tries each); one that waited for all of that has less left; and one
+ * that waited longer than a reply is tried is dropped without a try.
+ */
+static void
+test_send_an_outage_is_shared(void)
+{
+    guint round;
+
+    for (round = 0; round < 2; round++) {
+        Fx *fx = script_fx();
+        SendResult first;
+        SendResult second;
+        SendResult third;
+
+        /* 1.2 s of retries out of 1.8; and 60 ms of 90, which with
+         * matrix-glib's own waits is more than all */
+        lc_matrix_glib_channel_test_set_send_retry(round == 0 ? 400 : 20);
+        script.failures = 1000;
+        start_send(fx, "first", NULL, &first);
+        start_send(fx, "second", NULL, &second);
+        if (round == 1)
+            start_send(fx, "third", NULL, &third);
+        PUMP_UNTIL(second.done && (round == 0 || third.done));
+        g_assert_error(first.error, LC_ERROR, LC_ERROR_CHANNEL_SEND);
+        g_assert_error(second.error, LC_ERROR, LC_ERROR_CHANNEL_SEND);
+        g_clear_error(&first.error);
+        g_clear_error(&second.error);
+        g_assert_cmpuint(script.puts, ==, round == 0 ? 30 : 20);
+        if (round == 1) {
+            g_assert_error(third.error, LC_ERROR, LC_ERROR_CHANNEL_SEND);
+            g_assert_nonnull(strstr(third.error->message, "dropped"));
+            g_clear_error(&third.error);
+        }
+        script.failures = 0;
+        start_send(fx, "back", NULL, &first);
+        PUMP_UNTIL(first.done);
+        g_assert_true(first.ok);
+        script_fx_free(fx);
+    }
+}
+
+static void
+count_failed_signal(
+    LcChannel         *channel,
+    LcOutboundMessage *msg,
+    GError            *error,
+    gpointer           user_data
+){
+    (void)channel;
+    (void)msg;
+    (void)error;
+    (*(guint *)user_data)++;
+}
+
+/* Fifty wait for one room at most: the oldest goes, and is reported.
+ * Those that wait when the channel goes away are reported too. */
+static void
+test_send_the_line_is_bounded(void)
+{
+    Fx *fx = script_fx();
+    SendResult results[53];
+    guint failed = 0;
+    guint i;
+
+    g_signal_connect(fx->bot, "message-failed",
+                     G_CALLBACK(count_failed_signal), &failed);
+    lc_matrix_glib_channel_test_set_send_retry(60000);
+    script.failures = 1000;
+    for (i = 0; i < G_N_ELEMENTS(results); i++)
+        start_send(fx, "hello", NULL, &results[i]);
+    PUMP_UNTIL(results[1].done && results[2].done);
+    pump_for(50);
+    for (i = 0; i < G_N_ELEMENTS(results); i++)
+        g_assert_true(results[i].done == (i == 1 || i == 2));
+    g_assert_nonnull(strstr(results[1].error->message, "too many"));
+    g_assert_cmpuint(failed, ==, 2);
+    lc_channel_disconnect_async(LC_CHANNEL(fx->bot), NULL, NULL, NULL);
+    PUMP_UNTIL(failed == 53);
+    pump_for(50);
+    g_assert_cmpuint(script.puts, ==, 5);
+    for (i = 0; i < G_N_ELEMENTS(results); i++) {
+        g_assert_error(results[i].error, LC_ERROR, LC_ERROR_CHANNEL_SEND);
+        g_clear_error(&results[i].error);
+    }
+    script_fx_free(fx);
+}
+
 /* The next sync with more than one event of ROOM keeps the newest, says
  * `limited`, and leaves the rest here for /messages. */
 static JsonArray *gap_missed = NULL;
@@ -11142,6 +11304,14 @@ main(int argc, char *argv[])
     g_test_add_func("/mg-channel/send/part-refused", test_send_part_refused);
     g_test_add_func("/mg-channel/send/outlasts-the-queue",
                     test_send_outlasts_the_queue);
+    g_test_add_func("/mg-channel/send/keeps-the-order",
+                    test_send_keeps_the_order);
+    g_test_add_func("/mg-channel/send/refused-by-status",
+                    test_send_refused_by_status);
+    g_test_add_func("/mg-channel/send/an-outage-is-shared",
+                    test_send_an_outage_is_shared);
+    g_test_add_func("/mg-channel/send/the-line-is-bounded",
+                    test_send_the_line_is_bounded);
     g_test_add_func("/mg-channel/send/disconnect-while-retrying",
                     test_send_disconnect_while_retrying);
     g_test_add_func("/mg-channel/e2ee/send-long", test_e2ee_send_long);

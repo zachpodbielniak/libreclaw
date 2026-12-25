@@ -5123,6 +5123,203 @@ test_send_disconnect_ends_waiting_texts(void)
     long_teardown(&fx);
 }
 
+/* The bodies of all PUTs are @want, up to its NULL. */
+static void
+assert_puts(MockMatrixServer *mock, const gchar *const *want)
+{
+    guint i;
+
+    for (i = 0; want[i] != NULL; i++) {
+        g_autoptr(JsonObject) content = put_content(mock, i);
+
+        g_assert_cmpstr(json_object_get_string_member(content, "body"), ==,
+                        want[i]);
+    }
+    g_assert_cmpuint(mock->room_bodies->len, ==, i);
+}
+
+/* Several replies behind a long one: all of them, in the order they were
+ * written.  The second made the main loop spin for ever. */
+static void
+test_send_several_wait_for_one(void)
+{
+    static const gchar *const behind[] = { "second", "third", "fourth",
+                                           NULL };
+    LongFixture fx;
+    SendResult first;
+    SendResult results[3];
+    g_autofree gchar *text = long_text(28000);
+    guint i;
+
+    long_setup(&fx);
+    long_send(&fx, text, NULL, &first);
+    for (i = 0; i < 3; i++)
+        long_send(&fx, behind[i], NULL, &results[i]);
+    WAIT_UNTIL(results[2].finished, 20000);
+    g_assert_true(first.ok);
+    for (i = 0; i < 3; i++)
+        g_assert_true(results[i].ok);
+    while (fx.mock->room_bodies->len > 3)
+        g_ptr_array_remove_index(fx.mock->room_bodies, 0);
+    assert_puts(fx.mock, behind);
+    long_teardown(&fx);
+}
+
+/* A reply that is tried again keeps its place, a short one too. */
+static void
+test_send_a_retry_keeps_the_order(void)
+{
+    static const gchar *const want[] = { "one", "one", "two", "three",
+                                         NULL };
+    LongFixture fx;
+    SendResult one;
+    SendResult two;
+    SendResult three;
+
+    long_setup(&fx);
+    lc_matrix_channel_test_set_text_retry(300);
+    fx.mock->put_failures = 1;
+    fx.mock->put_status = 502;
+    fx.mock->put_answer = "bad gateway";
+    long_send(&fx, "one", NULL, &one);
+    drain_main_loop(100);
+    long_send(&fx, "two", NULL, &two);
+    long_send(&fx, "three", NULL, &three);
+    WAIT_UNTIL(three.finished, 8000);
+    g_assert_true(one.ok);
+    g_assert_true(two.ok);
+    g_assert_true(three.ok);
+    assert_puts(fx.mock, want);
+    long_teardown(&fx);
+}
+
+/*
+ * The server takes nothing, at the timings as they are: the first reply
+ * is tried for fifteen seconds, and those written with it once each, not
+ * for another fifteen seconds in turn.
+ */
+static void
+test_send_an_outage_is_shared(void)
+{
+    static const gchar *const want[] = { "one", "one", "one", "one", "one",
+                                         "two", "three", "back", NULL };
+    LongFixture fx;
+    SendResult one;
+    SendResult two;
+    SendResult three;
+    gint64 start;
+    guint i;
+
+    long_setup(&fx);
+    lc_matrix_channel_test_set_text_retry(0);
+    fx.mock->put_failures = 7;
+    fx.mock->put_status = 502;
+    fx.mock->put_answer = "bad gateway";
+    start = g_get_monotonic_time();
+    long_send(&fx, "one", NULL, &one);
+    long_send(&fx, "two", NULL, &two);
+    long_send(&fx, "three", NULL, &three);
+    for (i = 0; i < 4; i++)
+        g_test_expect_message("LibreClaw", G_LOG_LEVEL_INFO,
+                              "*not sent yet*");
+    g_test_expect_message("LibreClaw", G_LOG_LEVEL_WARNING, "*HTTP 502*");
+    g_test_expect_message("LibreClaw", G_LOG_LEVEL_WARNING, "*HTTP 502*");
+    g_test_expect_message("LibreClaw", G_LOG_LEVEL_WARNING, "*HTTP 502*");
+    WAIT_UNTIL(three.finished, 40000);
+    g_test_assert_expected_messages();
+    g_assert_cmpint(g_get_monotonic_time() - start, >,
+                    14 * G_TIME_SPAN_SECOND);
+    g_assert_cmpint(g_get_monotonic_time() - start, <,
+                    25 * G_TIME_SPAN_SECOND);
+    g_assert_false(one.ok || two.ok || three.ok);
+    g_clear_error(&one.error);
+    g_clear_error(&two.error);
+    g_clear_error(&three.error);
+    g_assert_cmpuint(fx.signals.failed, ==, 3);
+    long_send(&fx, "back", NULL, &one);
+    WAIT_UNTIL(one.finished, 8000);
+    g_assert_true(one.ok);
+    assert_puts(fx.mock, want);
+    long_teardown(&fx);
+}
+
+/* Those that waited much longer than a reply is tried go without a try,
+ * and each is reported. */
+static void
+test_send_a_long_wait_ends(void)
+{
+    static const gchar *const want[] = { "one", "one", "one", "one", "one",
+                                         NULL };
+    LongFixture fx;
+    SendResult one;
+    SendResult two;
+    SendResult three;
+    guint i;
+
+    long_setup(&fx);   /* tried for 75 ms, waited for 750 ms at most */
+    fx.mock->put_failures = 1000;
+    fx.mock->put_status = 429;
+    fx.mock->put_answer = "{\"errcode\":\"M_LIMIT_EXCEEDED\","
+                          "\"retry_after_ms\":250}";
+    long_send(&fx, "one", NULL, &one);
+    long_send(&fx, "two", NULL, &two);
+    long_send(&fx, "three", NULL, &three);
+    for (i = 0; i < 4; i++)
+        g_test_expect_message("LibreClaw", G_LOG_LEVEL_INFO,
+                              "*not sent yet*");
+    g_test_expect_message("LibreClaw", G_LOG_LEVEL_WARNING, "*HTTP 429*");
+    g_test_expect_message("LibreClaw", G_LOG_LEVEL_WARNING,
+                          "*dropping queued reply*does not take any*");
+    g_test_expect_message("LibreClaw", G_LOG_LEVEL_WARNING,
+                          "*dropping queued reply*does not take any*");
+    WAIT_UNTIL(three.finished, 8000);
+    g_test_assert_expected_messages();
+    g_assert_false(one.ok || two.ok || three.ok);
+    g_assert_error(three.error, LC_ERROR, LC_ERROR_CHANNEL_SEND);
+    g_clear_error(&one.error);
+    g_clear_error(&two.error);
+    g_clear_error(&three.error);
+    g_assert_cmpuint(fx.signals.failed, ==, 3);
+    assert_puts(fx.mock, want);
+    long_teardown(&fx);
+}
+
+/* Fifty wait for one room at most: the oldest goes, and is reported. */
+static void
+test_send_the_line_is_bounded(void)
+{
+    LongFixture fx;
+    SendResult results[53];
+    guint i;
+
+    long_setup(&fx);
+    lc_matrix_channel_test_set_text_retry(60000);
+    fx.mock->put_failures = 1000;
+    fx.mock->put_status = 502;
+    fx.mock->put_answer = "bad gateway";
+    g_test_expect_message("LibreClaw", G_LOG_LEVEL_WARNING, "*too many*");
+    g_test_expect_message("LibreClaw", G_LOG_LEVEL_WARNING, "*too many*");
+    for (i = 0; i < G_N_ELEMENTS(results); i++)
+        long_send(&fx, "hello", NULL, &results[i]);
+    g_test_assert_expected_messages();
+    WAIT_UNTIL(results[1].finished && results[2].finished &&
+               fx.mock->put_failures < 1000, 8000);
+    drain_main_loop(100);
+    for (i = 0; i < G_N_ELEMENTS(results); i++)
+        g_assert_true(results[i].finished == (i == 1 || i == 2));
+    g_assert_cmpuint(fx.signals.failed, ==, 2);
+
+    for (i = 0; i < 51; i++)
+        g_test_expect_message("LibreClaw", G_LOG_LEVEL_WARNING,
+                              "*disconnected*");
+    lc_channel_disconnect_async(LC_CHANNEL(fx.ch), NULL, NULL, NULL);
+    WAIT_UNTIL(fx.signals.failed == 53, 8000);
+    g_test_assert_expected_messages();
+    for (i = 0; i < G_N_ELEMENTS(results); i++)
+        g_clear_error(&results[i].error);
+    long_teardown(&fx);
+}
+
 /* ========================================================================= */
 /* /matrix-channel/reactions (Since 0.32.0)                                  */
 /* ========================================================================= */
@@ -6711,6 +6908,16 @@ main(int argc, char *argv[])
                     test_send_refused_part_ends_the_reply);
     g_test_add_func("/matrix-channel/send/transient-failure-is-retried",
                     test_send_transient_failure_is_retried);
+    g_test_add_func("/matrix-channel/send/several-wait-for-one",
+                    test_send_several_wait_for_one);
+    g_test_add_func("/matrix-channel/send/a-retry-keeps-the-order",
+                    test_send_a_retry_keeps_the_order);
+    g_test_add_func("/matrix-channel/send/an-outage-is-shared",
+                    test_send_an_outage_is_shared);
+    g_test_add_func("/matrix-channel/send/a-long-wait-ends",
+                    test_send_a_long_wait_ends);
+    g_test_add_func("/matrix-channel/send/the-line-is-bounded",
+                    test_send_the_line_is_bounded);
     g_test_add_func("/matrix-channel/send/disconnect-ends-waiting-texts",
                     test_send_disconnect_ends_waiting_texts);
     g_test_add_func("/matrix-channel/send/queue-sheds-oldest-when-full",

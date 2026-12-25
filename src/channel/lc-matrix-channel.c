@@ -66,6 +66,14 @@
 #define TEXT_RETRY_MS              (1000)
 #define TEXT_RETRY_AFTER_MAX_MS    (60000)
 static guint text_retry_ms = TEXT_RETRY_MS;
+/* What those waits add up to.  A reply that waited behind one that failed
+ * this way has used up as much of it as it waited, and after ten times
+ * that it is not tried at all: a room's replies fail soon after they were
+ * written, not one after the other. */
+#define TEXT_BUDGET_MS             (((gint64)text_retry_ms << TEXT_MAX_RETRIES) - text_retry_ms)
+#define TEXT_WAIT_MAX_MS           (TEXT_BUDGET_MS * 10)
+/* Replies waiting for their turn, per room; the oldest goes first. */
+#define TEXT_WAITING_MAX           (50)
 
 /* The reaction maps forget everything past this many entries: losing an
  * old entry only means an old reaction's removal goes unreported. */
@@ -321,7 +329,10 @@ struct _TextJob {
     gboolean           in_flight;
     gboolean           dropped;    /* the channel went away meanwhile */
     gboolean           started;
-    gboolean           waiting;    /* behind a reply in several parts */
+    gboolean           waiting;    /* for the ones before it in the room */
+    gint64             ready_us;   /* monotonic: when it took its place */
+    gint64             waited_ms;  /* behind texts the server did not take */
+    gboolean           unreachable; /* failed for a reason that may pass */
 };
 
 static void text_job_run(TextJob *job);
@@ -419,6 +430,8 @@ flush_pending_text(LcMatrixChannel *self)
          * around it.  Fail it rather than confuse the room.
          */
         if (now - pending->queued_at > PENDING_TEXT_MAX_AGE_US) {
+            /* nor are those that waited behind it for as long */
+            pending->job->unreachable = TRUE;
             pending_text_fail(pending, "channel did not reconnect in time");
             continue;
         }
@@ -5747,57 +5760,62 @@ text_job_free(TextJob *job)
     g_free(job);
 }
 
-/*
- * text_must_wait:
- *
- * Whether a reply in several parts is on its way to @room, or others wait
- * for one already: another reply now would land between two parts.
- */
-static gboolean
-text_must_wait(
+/* The first text to @room that is not finished, or NULL; with @waiting,
+ * of those that wait for their turn, and @count says how many do. */
+static TextJob *
+first_text(
     LcMatrixChannel *self,
     const gchar     *room,
-    gboolean         behind_waiting
+    gboolean         waiting,
+    guint           *count
 ){
+    TextJob *first = NULL;
     GList *l;
 
+    *count = 0;
     for (l = self->text_jobs; l != NULL; l = l->next) {
         TextJob *job = l->data;
 
-        if (g_strcmp0(lc_outbound_message_get_target_room(job->msg),
+        if ((waiting && !job->waiting) ||
+            g_strcmp0(lc_outbound_message_get_target_room(job->msg),
                       room) != 0)
             continue;
-        if (job->more_parts || job->parts_sent > 0 ||
-            (behind_waiting && job->waiting))
-            return TRUE;
+        (*count)++;
+        if (first == NULL)
+            first = job;
     }
-    return FALSE;
+    return first;
 }
 
-/* The replies to @room that waited, in order, up to the next one that
- * needs several parts. */
+/*
+ * run_next_text:
+ *
+ * A text to @room is out, or failed: the next one's turn, if it waits for
+ * it.  @unreachable: the one before failed because the server did not
+ * take it; one that waited for that long is not worth another try.
+ */
 static void
-run_waiting_texts(
+run_next_text(
     LcMatrixChannel *self,
-    const gchar     *room
+    const gchar     *room,
+    gboolean         unreachable
 ){
-    while (!text_must_wait(self, room, FALSE)) {
-        TextJob *next = NULL;
-        GList *l;
+    guint count;
+    TextJob *next = first_text(self, room, FALSE, &count);
 
-        for (l = self->text_jobs; l != NULL && next == NULL; l = l->next) {
-            TextJob *job = l->data;
-
-            if (job->waiting &&
-                g_strcmp0(lc_outbound_message_get_target_room(job->msg),
-                          room) == 0)
-                next = job;
-        }
-        if (next == NULL)
+    if (next == NULL || !next->waiting)
+        return;
+    next->waiting = FALSE;
+    if (unreachable) {
+        next->waited_ms = (g_get_monotonic_time() - next->ready_us) / 1000;
+        if (next->waited_ms >= TEXT_WAIT_MAX_MS) {
+            /* its end gives the next one its turn */
+            next->unreachable = TRUE;
+            text_job_drop(next, "the homeserver does not take any");
             return;
-        next->waiting = FALSE;
-        text_job_run(next);
+        }
     }
+    text_job_run(next);
 }
 
 /* Completes the caller's task, with @error (transfer full) or success. */
@@ -5809,6 +5827,7 @@ text_job_finish(
     g_autoptr(LcMatrixChannel) self = g_object_ref(job->self);
     g_autofree gchar *room = g_strdup(
         lc_outbound_message_get_target_room(job->msg));
+    gboolean unreachable = job->unreachable;
 
     self->text_jobs = g_list_remove(self->text_jobs, job);
     if (error != NULL)
@@ -5818,7 +5837,7 @@ text_job_finish(
     text_job_free(job);
 
     if (!self->failing_text)
-        run_waiting_texts(self, room);
+        run_next_text(self, room, unreachable);
 }
 
 /*
@@ -6102,6 +6121,7 @@ on_send_response(
     g_autofree gchar *reason = NULL;
     SoupMessage *message;
     gint64 retry_after = 0;
+    gint64 tried_ms;
     guint status;
     gboolean passes;
 
@@ -6116,6 +6136,8 @@ on_send_response(
 
         remember_own_message(job->self, event_id, job->part);
         job->parts_sent++;
+        job->unreachable = FALSE;
+        job->waited_ms = 0;
         if (!job->more_parts) {
             text_job_finish(job, NULL);
             return;
@@ -6152,7 +6174,13 @@ on_send_response(
         }
     }
 
-    if (passes && !job->dropped && job->tries < TEXT_MAX_RETRIES) {
+    /* What the waits before this try add up to, with the time spent behind
+     * others.  A rate limit is not an outage: the server names the wait. */
+    job->unreachable = passes;
+    tried_ms = job->waited_ms + ((gint64)text_retry_ms << job->tries) -
+               text_retry_ms;
+    if (passes && !job->dropped && job->tries < TEXT_MAX_RETRIES &&
+        (status == 429 || tried_ms < TEXT_BUDGET_MS)) {
         guint delay = text_retry_ms << job->tries;
 
         /* What the server asks for, within reason. */
@@ -6219,8 +6247,14 @@ text_job_run(TextJob *job)
     }
 
     if (!job->started) {
-        if (text_must_wait(self, room, TRUE)) {
+        guint count;
+
+        if (first_text(self, room, FALSE, &count) != job) {
+            TextJob *oldest = first_text(self, room, TRUE, &count);
+
             job->waiting = TRUE;
+            if (count >= TEXT_WAITING_MAX)
+                text_job_drop(oldest, "too many wait for the same room");
             return;
         }
         text_job_start(job);
@@ -6274,6 +6308,7 @@ matrix_send_text_async(
     job->self = self;
     job->msg = lc_outbound_message_copy(msg);
     job->task = task;
+    job->ready_us = g_get_monotonic_time();
     self->text_jobs = g_list_append(self->text_jobs, job);
     text_job_run(job);
 }
