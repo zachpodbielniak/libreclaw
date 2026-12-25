@@ -10,6 +10,7 @@
 #include "libreclaw.h"
 #include "lc-dashboard-pages.h"
 #include "util/lc-spawn.h"
+#include "util/lc-http.h"
 #include "util/lc-secret.h"
 
 #include <libsoup/soup.h>
@@ -261,27 +262,6 @@ parse_request_body(SoupServerMessage *msg)
 #define DASH_BODY_TOO_LARGE_KEY  "lc-dash-body-too-large"
 #define DASH_BODY_SEEN_KEY       "lc-dash-body-seen"
 
-/* The host part of a Host header value, lowercased; NULL if malformed. */
-static gchar *
-host_name_of(const gchar *host)
-{
-    const gchar *end;
-
-    if (host == NULL || *host == '\0')
-        return NULL;
-    if (host[0] == '[') {
-        end = strchr(host, ']');
-        if (end == NULL || (end[1] != '\0' && end[1] != ':'))
-            return NULL;
-        return g_ascii_strdown(host + 1, end - host - 1);
-    }
-    end = strchr(host, ':');
-    /* More than one colon without brackets is not a Host value. */
-    if (end != NULL && strchr(end + 1, ':') != NULL)
-        return NULL;
-    return g_ascii_strdown(host, end != NULL ? end - host : -1);
-}
-
 static gboolean
 host_allowed(
     LcDashboard       *self,
@@ -289,12 +269,12 @@ host_allowed(
 ){
     const gchar *host = soup_message_headers_get_one(
         soup_server_message_get_request_headers(msg), "Host");
-    g_autofree gchar *name = host_name_of(host);
+    g_autofree gchar *name = lc_http_host_name(host);
     guint i;
 
     if (name == NULL)
         return FALSE;
-    if (g_hostname_is_ip_address(name) || g_strcmp0(name, "localhost") == 0)
+    if (lc_http_host_is_literal(host))
         return TRUE;
     for (i = 0; self->allowed_hosts != NULL && self->allowed_hosts[i] != NULL;
          i++)
@@ -2393,10 +2373,12 @@ lc_dashboard_start(LcDashboard *self,
         g_autoptr(GSocketAddress) addr = NULL;
         g_autoptr(GInetAddress) inet_addr = NULL;
 
-        inet_addr = g_inet_address_new_from_string(bind_address);
+        g_autoptr(GError) local = NULL;
+
+        inet_addr = lc_http_bind_address_new(bind_address, &local);
         if (inet_addr == NULL) {
-            g_set_error(error, LC_ERROR, LC_ERROR_CONFIG_INVALID,
-                        "Invalid bind address: %s", bind_address);
+            g_set_error_literal(error, LC_ERROR, LC_ERROR_CONFIG_INVALID,
+                                local->message);
             g_clear_object(&self->server);
             return FALSE;
         }

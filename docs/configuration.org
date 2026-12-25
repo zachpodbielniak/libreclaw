@@ -2008,7 +2008,7 @@ Embedded web dashboard for monitoring sessions, messages, and audit logs. Provid
 |----------------+---------+----------+---------------+------------------------------------------------------------------------------------------------------------|
 | =enabled=      | boolean | yes      | =false=       | Enable or disable the dashboard.                                                                           |
 | =port=         | integer | no       | =8484=        | HTTP port to listen on.                                                                                    |
-| =bind_address= | string  | no       | ="127.0.0.1"= | Network address to bind to. Use ="0.0.0.0"= for external access (not recommended without a reverse proxy). |
+| =bind_address= | string  | no       | ="127.0.0.1"= | Network address to bind to: an IP address, or =localhost= for =127.0.0.1=. Use ="0.0.0.0"= for external access (not recommended without a reverse proxy). |
 | =allowed_hosts= | list of strings | no | --- | (Since 0.45.0) Host names a request's =Host= may carry besides IP addresses and =localhost=, e.g. the name a reverse proxy forwards. Any other =Host= is refused with =403=. |
 
 *** Request guard (Since 0.45.0, VENTURE #762)
