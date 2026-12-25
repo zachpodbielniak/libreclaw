@@ -372,6 +372,19 @@ dashboard_early(
     (void)path;
     (void)query;
 
+    /*
+     * No page may be put in a frame, by anybody: a click on one that is
+     * drawn unseen over another site's button is this page's own, token
+     * and all, so the write gate would take it.  Set before the first
+     * refusal, so that every answer carries it.
+     */
+    soup_message_headers_replace(
+        soup_server_message_get_response_headers(msg),
+        "X-Frame-Options", "DENY");
+    soup_message_headers_replace(
+        soup_server_message_get_response_headers(msg),
+        "Content-Security-Policy", "frame-ancestors 'none'");
+
     if (!host_allowed(self, msg)) {
         send_json_error(msg, 403, "Host not allowed; add it to "
                                   "dashboard.allowed_hosts");

@@ -2014,6 +2014,7 @@ Embedded web dashboard for monitoring sessions, messages, and audit logs. Provid
 *** Request guard (Since 0.45.0, VENTURE #762)
 The dashboard has no login, and a loopback port is reachable by every web page the operator's browser opens: a cross-site =text/plain= POST needs no preflight, and DNS rebinding makes a hostile page same-origin with =127.0.0.1=.  So every request is checked before its body is read, and every write before it does anything:
 
+- *Frames.* Every answer carries =X-Frame-Options: DENY= and =Content-Security-Policy: frame-ancestors 'none'= (since 0.48.0), so no site can show a page in a frame and take a click on it.
 - *Host.* An IP address, =localhost=, or a name in =allowed_hosts=; anything else is =403=.  A rebinding attack needs a DNS name of the attacker's, so it stops here.
 - *Method and size.* Only =GET=, =HEAD= and =POST= are read (=405=); a body over 1 MiB is refused unread (=413=).
 - *Writes* (=/api/chat/send=, =/api/chat/switch=, =/api/commands/run=, =/inbox/state=, =/inbox/answer=, =/inbox/delete=) must be a =POST= (=405=), same-origin when the browser says so (=Origin= equal to =http(s)://= plus =Host=, =Sec-Fetch-Site= =same-origin= or =none=; =403= otherwise), and carry the dashboard's CSRF token (=403= without it): the =csrf_token= field the pages render into their forms, or an =X-CSRF-Token= header.  A script reads the token from =GET /api/csrf= (=Cache-Control: no-store=, no CORS header, so only a same-origin page can read it).  The token is minted from the kernel at each start.

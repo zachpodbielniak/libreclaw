@@ -1527,6 +1527,33 @@ guard_thread(gpointer user_data)
                      403, "token with Sec-Fetch-Site: cross-site");
     }
 
+    /* No answer may be framed: a page, an API route, or a refusal. */
+    {
+        static const struct {
+            const gchar *path;
+            const gchar *host;
+        } frames[] = {
+            { "/inbox", NULL }, { "/api/csrf", NULL },
+            { "/no-such-page", NULL }, { "/inbox", "evil.example" }
+        };
+
+        for (i = 0; i < G_N_ELEMENTS(frames); i++) {
+            g_autofree gchar *req = g_strdup_printf(
+                "GET %s HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n",
+                frames[i].path,
+                frames[i].host != NULL ? frames[i].host : host);
+
+            raw_http_request(ctx->port, req, buf, sizeof(buf));
+            if ((strstr(buf, "X-Frame-Options: DENY\r\n") == NULL ||
+                 strstr(buf, "Content-Security-Policy: "
+                             "frame-ancestors 'none'\r\n") == NULL) &&
+                ctx->failure == NULL)
+                ctx->failure = g_strdup_printf(
+                    "%s can be framed (Host %s)", frames[i].path,
+                    frames[i].host != NULL ? frames[i].host : host);
+        }
+    }
+
     /* A write is a POST. */
     {
         g_autofree gchar *req = g_strdup_printf(
