@@ -1309,6 +1309,8 @@ test_one_app_on_a_config(void)
 	g_assert_true(lc_app_start_embedded(next, &error));
 	g_assert_no_error(error);
 	lc_app_stop_embedded(next);
+	/* It saves once more when it goes, into the fixture's directory. */
+	g_clear_object(&next);
 	app_fx_remove(&fx);
 }
 
