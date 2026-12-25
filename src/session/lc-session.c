@@ -1977,6 +1977,21 @@ lc_session_swap_cli_client(
         sid = ai_cli_client_get_session_id(self->ai_client);
 
         /*
+         * A fork no turn has made yet: the id is the source's, and the
+         * flag that makes a copy of it goes with this client.  Kept as
+         * this session's own it was resumed without the flag, and the two
+         * conversations became one.  So it is a seed again, for the next
+         * turn on its login -- which may be the new client's.
+         */
+        if (self->fork_in_flight) {
+            if (self->fork_login == NULL && sid != NULL && *sid != '\0' &&
+                self->client_login != NULL)
+                lc_session_set_fork_seed(self, self->client_login, sid);
+            self->fork_in_flight = FALSE;
+            sid = NULL;
+        }
+
+        /*
          * Only within one login.  A session id is the issuing CLI's and
          * login's alone, so a move to another one parks it under the old
          * login and picks up whatever the new one had -- which is nothing
