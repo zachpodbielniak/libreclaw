@@ -219,6 +219,7 @@ fx_init(Fx *fx, const gchar *rest)
 
 	claude = g_strdup_printf(
 		"#!/bin/sh\n"
+		"echo \"$* \" | tr '\\n' ' ' >> '%s/args'; echo >> '%s/args'\n"
 		"model=\n"
 		"effort=none\n"
 		"while [ $# -gt 0 ]; do\n"
@@ -244,7 +245,7 @@ fx_init(Fx *fx, const gchar *rest)
 		"\"result\":\"%%s\",\"session_id\":\"sid\","
 		"\"usage\":{\"input_tokens\":100,\"output_tokens\":50}}\\n' "
 		"\"$text\"\n",
-		fx->dir, fx->dir, fx->dir, fx->dir, fx->dir);
+		fx->dir, fx->dir, fx->dir, fx->dir, fx->dir, fx->dir, fx->dir);
 	write_script(fx->dir, "claude", "CLAUDE_CODE_PATH", claude);
 	write_config(fx, rest);
 
@@ -522,6 +523,91 @@ test_restart_asks_for_a_lost_message(void)
 	g_assert_true(lc_message_tracker_load(tracker, NULL));
 	g_assert_cmpuint(lc_message_tracker_get_count(tracker), ==, 0);
 	lc_database_close(db);
+	fx_clear(&fx);
+}
+
+/* Asks @body and says whether @cli was given @id to go on in. */
+static void
+assert_goes_on(Fx *fx, const gchar *body, const gchar *cli, const gchar *id)
+{
+	g_autofree gchar *path = g_build_filename(fx->dir, cli, NULL);
+	g_autofree gchar *want = g_strdup_printf("--resume=%s ", id);
+	g_autofree gchar *text = NULL;
+
+	(void)g_unlink(path);
+	g_assert_nonnull(strstr(ask(fx, "room", body), "answer from"));
+	g_assert_true(g_file_get_contents(path, &text, NULL, NULL));
+	if (id != NULL)
+		g_assert_nonnull(strstr(text, want));
+	else
+		g_assert_null(strstr(text, "--resume"));
+	/* The first try was the right one. */
+	g_assert_cmpuint(count_lines(fx->dir, cli), ==, 1);
+}
+
+static void
+restart(Fx *fx, const gchar *rest)
+{
+	fx_drop_app(fx);
+	write_config(fx, rest);
+	/* Channels connect when the store has been read. */
+	fx->sink->asked = FALSE;
+	fx_start(fx);
+	PUMP_UNTIL(fx->sink->asked);
+}
+
+/*
+ * Each CLI goes on in its own conversation over restarts: when the first
+ * message after one asks for another CLI, once or for good, and when the
+ * configuration names another.  The stored id went to whichever CLI came
+ * first, which failed on it, and the agent's own conversation was lost.
+ */
+static void
+test_conversations_stay_with_their_cli(void)
+{
+	static const gchar claude[] =
+		"ai:\n  default: main\n  providers:\n"
+		"    - {name: main, provider: claude-code, model: opus}\n"
+		"    - {name: other, provider: grok-build, model: grok-4.7}\n";
+	static const gchar grok[] =
+		"ai:\n  default: other\n  providers:\n"
+		"    - {name: main, provider: claude-code, model: opus}\n"
+		"    - {name: other, provider: grok-build, model: grok-4.7}\n";
+	Fx fx = { 0 };
+	g_autofree gchar *script = NULL;
+
+	fx_init(&fx, claude);
+	script = g_strdup_printf(
+		"#!/bin/sh\n"
+		"echo \"$* \" | tr '\\n' ' ' >> '%s/grok-args'\n"
+		"echo >> '%s/grok-args'\n"
+		"case \"$*\" in *=sid*) echo 'words of its own' >&2; exit 1 ;; esac\n"
+		"echo '{\"type\":\"result\",\"result\":\"answer from grok\","
+		"\"text\":\"answer from grok\",\"stopReason\":\"EndTurn\","
+		"\"sessionId\":\"gid\"}'\n", fx.dir, fx.dir);
+	write_script(fx.dir, "grok", "GROK_PATH", script);
+
+	assert_goes_on(&fx, "one", "args", NULL);
+	restart(&fx, claude);
+	assert_goes_on(&fx, "$OVERRIDE(model=other) two", "grok-args", NULL);
+	assert_goes_on(&fx, "three", "args", "sid");
+
+	restart(&fx, claude);
+	assert_goes_on(&fx, "$OVERRIDE(model=other) four", "grok-args", "gid");
+	restart(&fx, claude);
+	assert_goes_on(&fx, "five", "args", "sid");
+
+	/* !swap_model needs a session that is live. */
+	(void)ask(&fx, "room", "!swap_model other");
+	assert_goes_on(&fx, "six", "grok-args", "gid");
+	(void)ask(&fx, "room", "!swap_model main");
+	assert_goes_on(&fx, "seven", "args", "sid");
+
+	restart(&fx, grok);
+	assert_goes_on(&fx, "eight", "grok-args", "gid");
+	restart(&fx, claude);
+	assert_goes_on(&fx, "nine", "args", "sid");
+	g_unsetenv("GROK_PATH");
 	fx_clear(&fx);
 }
 
@@ -1589,6 +1675,8 @@ main(int argc, char *argv[])
 	                test_turns_are_saved_as_they_end);
 	g_test_add_func("/app-turns/session/restart-asks-for-a-lost-message",
 	                test_restart_asks_for_a_lost_message);
+	g_test_add_func("/app-turns/conversations-stay-with-their-cli",
+	                test_conversations_stay_with_their_cli);
 	g_test_add_func("/app-turns/session/connected-after-the-app",
 	                test_connected_after_the_app);
 	g_test_add_func("/app-turns/cron/does-not-overlap",

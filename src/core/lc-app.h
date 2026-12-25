@@ -91,8 +91,10 @@ lc_app_start_embedded(LcApp *self, GError **error);
  * Blocks until the running turns have ended, up to 5 seconds, and with
  * it the host's loop: a host that has other work uses
  * lc_app_stop_embedded_async().  Called while such a stop is pending, it
- * finishes that one, and the pending callbacks run from the loop.  Once
- * the app is stopped it does nothing.
+ * finishes that one, and the pending callbacks run: before it returns when
+ * it is called from a callback of the loop their stop was asked on, else
+ * from that loop.  Once the app is stopped it does nothing.  An answer
+ * that is still being sent goes on being sent if the host keeps iterating.
  *
  * Since: 0.18.0
  */
@@ -107,8 +109,9 @@ lc_app_stop_embedded(LcApp *self);
  *
  * lc_app_stop_embedded() without the wait.  Before it returns, a turn
  * that had its answer has sent it, no other turn starts, the running ones
- * are cancelled (their CLIs and hooks are killed) and the sessions are
- * saved.  @callback runs when the turns are gone and the channels have
+ * are cancelled (their CLIs and hooks are killed, and so are the hooks of
+ * messages that had not reached a turn, which are dropped) and the
+ * sessions are saved.  @callback runs when the turns are gone and the channels have
  * closed, or after 5 seconds, on the thread-default main context of this
  * call.  Call it on the thread that runs the app's main context, and keep
  * iterating that context until @callback has run; the stop holds a
@@ -122,9 +125,12 @@ lc_app_stop_embedded(LcApp *self);
  * - lc_app_start_embedded() on @self is refused with
  *   %G_IO_ERROR_PENDING, and once it is stopped with %G_IO_ERROR_CLOSED:
  *   an app is started once;
- * - another #LcApp on the same configuration must not be started: this
- *   one still has the database and the session files, and may still have
- *   a CLI at work in the workspace.  Start it from @callback, or later.
+ * - lc_app_start_embedded() on another #LcApp with the same configuration
+ *   file is refused with %G_IO_ERROR_PENDING: this one still has the
+ *   database and the session files, and may still have a CLI at work in
+ *   the workspace.  Start it from @callback, or later.
+ *
+ * Messages on their way to a channel are waited for, within the limit.
  *
  * Since: 0.48.0
  */

@@ -43,6 +43,9 @@ static const gchar *claude_script;
 /* More of the configuration, when a test has any. */
 static const gchar *extra_config = "";
 
+/* The sink's sends take this long to reach their server. */
+static guint send_takes_ms;
+
 static gint write_begun;          /* atomic: slow_write() has been entered */
 
 static void
@@ -170,6 +173,23 @@ sink_disconnect_finish(
 	return g_task_propagate_boolean(G_TASK(result), error);
 }
 
+/* The server has it, or had the connection taken away before. */
+static gboolean
+sink_send_arrives(gpointer data)
+{
+	GTask *task = data;
+	TestSinkChannel *self = TEST_SINK_CHANNEL(g_task_get_source_object(task));
+
+	if (self->closed) {
+		g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_CLOSED,
+		                        "closed");
+		return G_SOURCE_REMOVE;
+	}
+	g_ptr_array_add(self->sent, g_strdup(g_task_get_task_data(task)));
+	g_task_return_boolean(task, TRUE);
+	return G_SOURCE_REMOVE;
+}
+
 static void
 sink_send_message_async(
 	LcChannel          *channel,
@@ -189,6 +209,14 @@ sink_send_message_async(
 	}
 	if (hits_at_send < 0)
 		hits_at_send = g_atomic_int_get(&hook_hits);
+	if (send_takes_ms > 0) {
+		g_task_set_task_data(task,
+			g_strdup(lc_outbound_message_get_body(msg)), g_free);
+		g_timeout_add_full(G_PRIORITY_DEFAULT, send_takes_ms,
+		                   sink_send_arrives, g_object_ref(task),
+		                   g_object_unref);
+		return;
+	}
 	g_ptr_array_add(self->sent,
 	                g_strdup(lc_outbound_message_get_body(msg)));
 	g_task_return_boolean(task, TRUE);
@@ -724,6 +752,7 @@ app_fx_remove(AppFx *fx)
 	g_free(fx->dir);
 	claude_script = NULL;
 	extra_config = "";
+	send_takes_ms = 0;
 }
 
 static void
@@ -811,14 +840,16 @@ quit_run_step(gpointer data)
 	return G_SOURCE_CONTINUE;
 }
 
-/* The same for a libreclaw of its own that gets SIGTERM. */
+/* The same for a libreclaw of its own that gets SIGTERM, and with a server
+ * that takes @data ms to have the answer: it is waited for. */
 static void
-test_sigterm_answers_held_turn(void)
+test_sigterm_answers_held_turn(gconstpointer data)
 {
 	AppFx fx = { NULL, NULL, NULL };
 	QuitRun run = { &fx, 0 };
 
 	claude_script = ANSWERING_CLI;
+	send_takes_ms = GPOINTER_TO_UINT(data);
 	app_fx_make(&fx, FALSE);
 	stall_usage(TRUE);
 
@@ -875,6 +906,82 @@ test_stop_ends_a_hook(gconstpointer data)
 	run_for(200);
 	g_assert_false(g_file_test(runs, G_FILE_TEST_EXISTS));
 	app_fx_remove(&fx);
+}
+
+/* A server that never answers costs the exit its bound, no more. */
+static void
+test_sigterm_send_hangs(void)
+{
+	AppFx fx = { NULL, NULL, NULL };
+	QuitRun run = { &fx, 0 };
+	gint64 t0;
+
+	claude_script = ANSWERING_CLI;
+	send_takes_ms = 60 * 1000;
+	app_fx_make(&fx, FALSE);
+	stall_usage(TRUE);
+
+	g_timeout_add(10, quit_run_step, &run);
+	t0 = g_get_monotonic_time();
+	g_assert_cmpint(lc_app_run(fx.app), ==, 0);
+	g_assert_cmpint(g_get_monotonic_time() - t0, <, 20 * G_USEC_PER_SEC);
+	g_assert_cmpuint(fx.sink->sent->len, ==, 0);
+	g_assert_true(fx.sink->closed);
+	stall_usage(FALSE);
+	app_fx_remove(&fx);
+}
+
+/*
+ * A hook of a message that is not a turn yet ends with the stop as well,
+ * with what it started in a session of its own, and the message goes no
+ * further.  It ran on for its two minutes.
+ */
+static void
+stop_ends_receive_hook(const gchar *point)
+{
+	AppFx fx = { NULL, NULL, NULL };
+	g_autofree gchar *config = NULL;
+	g_autofree gchar *at_hook = NULL;
+	g_autofree gchar *child = NULL;
+	g_autofree gchar *cli = NULL;
+	guint i;
+
+	config = g_strdup_printf(
+		"hooks:\n  enabled: true\n  %s:\n"
+		"    - 'cd \"$(dirname \"$CLAUDE_CODE_PATH\")\"; "
+		"setsid sh -c \"echo \\$\\$ > c; mv c child; sleep 120\" & "
+		"echo $$ > h; mv h hook; wait'\n", point);
+	extra_config = config;
+	claude_script = STAYING_CLI;
+	app_fx_init(&fx);
+	at_hook = g_build_filename(fx.dir, "hook", NULL);
+	child = g_build_filename(fx.dir, "child", NULL);
+	cli = g_build_filename(fx.dir, "cli", NULL);
+
+	say(&fx, "one");
+	run_until(file_is_there, at_hook);
+	run_until(file_is_there, child);
+	lc_app_stop_embedded(fx.app);
+	for (i = 0; i < 300 && !(pid_in_file_is_gone(at_hook) &&
+	                         pid_in_file_is_gone(child)); i++)
+		run_for(10);
+	g_assert_true(pid_in_file_is_gone(at_hook));
+	g_assert_true(pid_in_file_is_gone(child));
+	run_for(200);
+	g_assert_false(g_file_test(cli, G_FILE_TEST_EXISTS));
+	app_fx_remove(&fx);
+}
+
+static void
+test_stop_ends_pre_receive(void)
+{
+	stop_ends_receive_hook("pre_receive");
+}
+
+static void
+test_stop_ends_post_receive(void)
+{
+	stop_ends_receive_hook("post_receive");
 }
 
 /* ---- lc_app_stop_embedded_async() ---- */
@@ -1016,6 +1123,68 @@ test_stop_async_deadline(void)
 
 	gate_set(TRUE);
 	run_for(200);
+	app_fx_remove(&fx);
+}
+
+/* An answer on its way arrives before the channel is closed, and the loop
+ * goes on meanwhile. */
+static void
+test_stop_async_waits_for_send(void)
+{
+	AppFx fx = { NULL, NULL, NULL };
+	Stopped one = { 0, FALSE, NULL };
+
+	claude_script = ANSWERING_CLI;
+	send_takes_ms = 700;
+	app_fx_init(&fx);
+	stall_usage(TRUE);
+	say(&fx, "one");
+	run_until(flag_is_up, &write_begun);
+	lc_app_stop_embedded_async(fx.app, on_stopped, &one);
+	run_until(is_stopped, &one);
+	g_assert_no_error(one.error);
+	g_assert_cmpuint(fx.sink->sent->len, ==, 1);
+	g_assert_true(fx.sink->closed);
+	stall_usage(FALSE);
+	app_fx_remove(&fx);
+}
+
+/*
+ * While an app is being stopped, another on its configuration is refused,
+ * by whatever path the file is named, and is started once it is gone.
+ */
+static void
+test_one_app_on_a_config(void)
+{
+	AppFx fx = { NULL, NULL, NULL };
+	Stopped one = { 0, FALSE, NULL };
+	g_autofree gchar *cli = NULL;
+	g_autofree gchar *config = NULL;
+	g_autofree gchar *other = NULL;
+	g_autoptr(LcApp) next = NULL;
+	g_autoptr(GError) error = NULL;
+
+	claude_script = STAYING_CLI;
+	app_fx_init(&fx);
+	cli = g_build_filename(fx.dir, "cli", NULL);
+	config = g_build_filename(fx.dir, "config.yaml", NULL);
+	other = g_build_filename(fx.dir, "link.yaml", NULL);
+	g_assert_cmpint(symlink(config, other), ==, 0);
+	gate_set(FALSE);
+	say(&fx, "one");
+	run_until(file_is_there, cli);
+
+	lc_app_stop_embedded_async(fx.app, on_stopped, &one);
+	next = lc_app_new_embedded(other, NULL, NULL);
+	g_assert_false(lc_app_start_embedded(next, &error));
+	g_assert_error(error, G_IO_ERROR, G_IO_ERROR_PENDING);
+	g_clear_error(&error);
+
+	gate_set(TRUE);
+	run_until(is_stopped, &one);
+	g_assert_true(lc_app_start_embedded(next, &error));
+	g_assert_no_error(error);
+	lc_app_stop_embedded(next);
 	app_fx_remove(&fx);
 }
 
@@ -1179,8 +1348,21 @@ main(int argc, char *argv[])
 	g_test_add_data_func("/app/embedded/stop-answers-a-reset-session",
 	                     GINT_TO_POINTER(TRUE),
 	                     test_stop_answers_held_turn);
-	g_test_add_func("/app/sigterm-answers-a-held-turn",
-	                test_sigterm_answers_held_turn);
+	g_test_add_data_func("/app/sigterm-answers-a-held-turn",
+	                     GUINT_TO_POINTER(0),
+	                     test_sigterm_answers_held_turn);
+	g_test_add_data_func("/app/sigterm-waits-for-the-send",
+	                     GUINT_TO_POINTER(700),
+	                     test_sigterm_answers_held_turn);
+	g_test_add_func("/app/sigterm-send-that-hangs", test_sigterm_send_hangs);
+	g_test_add_func("/app/embedded/stop-async-waits-for-the-send",
+	                test_stop_async_waits_for_send);
+	g_test_add_func("/app/embedded/stop-ends-receive-hooks/pre",
+	                test_stop_ends_pre_receive);
+	g_test_add_func("/app/embedded/stop-ends-receive-hooks/post",
+	                test_stop_ends_post_receive);
+	g_test_add_func("/app/embedded/one-app-on-a-configuration",
+	                test_one_app_on_a_config);
 	g_test_add_data_func("/app/embedded/stop-ends-a-session-start-hook",
 	                     "session_start", test_stop_ends_a_hook);
 	g_test_add_data_func("/app/embedded/stop-ends-a-pre-prompt-hook",

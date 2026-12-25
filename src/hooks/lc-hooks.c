@@ -12,6 +12,9 @@
 
 #include <string.h>
 #include <signal.h>
+#include <stdio.h>
+#include <sys/prctl.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 
 /* Number of hook points in the LcHookPoint enum */
@@ -493,6 +496,9 @@ hook_child_setup(gpointer user_data)
 {
 	(void)user_data;
 	(void)setpgid(0, 0);
+	/* A process that exits takes the hook it waits for along.  The worker
+	 * that forks it is the one that waits, so it does not end first. */
+	(void)prctl(PR_SET_PDEATHSIG, SIGKILL);
 }
 
 static void
@@ -509,7 +515,77 @@ on_hook_communicated(
 	hs->done = TRUE;
 }
 
-/* Ends the hook and everything in its group, and the wait for it. */
+/* The parent of @pid, or 0 when there is no telling. */
+static pid_t
+hook_parent_of(pid_t pid)
+{
+	g_autofree gchar *path = g_strdup_printf("/proc/%d/stat", (gint)pid);
+	g_autofree gchar *text = NULL;
+	const gchar *p;
+	gchar state;
+	gint parent = 0;
+
+	if (!g_file_get_contents(path, &text, NULL, NULL))
+		return 0;
+	/* The name before it may hold anything, a ')' too. */
+	p = strrchr(text, ')');
+	if (p == NULL || sscanf(p + 1, " %c %d", &state, &parent) != 2)
+		return 0;
+	return (pid_t)parent;
+}
+
+/*
+ * Handles on everything below @root, whichever session or process group it
+ * put itself in.  A handle and not a number: what is killed later is then
+ * the process that was looked at.  A process whose parent has ended is not
+ * below anything any more, and is not found.
+ */
+static GArray *
+hook_descendants(pid_t root)
+{
+	g_autoptr(GHashTable) below = g_hash_table_new(NULL, NULL);
+	GArray *handles = g_array_new(FALSE, FALSE, sizeof(gint));
+	gboolean found = TRUE;
+
+	g_hash_table_add(below, GINT_TO_POINTER((gint)root));
+	/* Until a look round finds nobody new: they start children too. */
+	while (found) {
+		g_autoptr(GDir) proc = g_dir_open("/proc", 0, NULL);
+		const gchar *name;
+
+		found = FALSE;
+		while (proc != NULL && (name = g_dir_read_name(proc)) != NULL) {
+			pid_t pid = (pid_t)g_ascii_strtoll(name, NULL, 10);
+			pid_t parent;
+			gint fd;
+
+			if (pid <= 1 ||
+			    g_hash_table_contains(below, GINT_TO_POINTER((gint)pid)))
+				continue;
+			parent = hook_parent_of(pid);
+			if (parent <= 1 ||
+			    !g_hash_table_contains(below,
+			                           GINT_TO_POINTER((gint)parent)))
+				continue;
+			fd = (gint)syscall(SYS_pidfd_open, pid, 0);
+			if (fd < 0)
+				continue;
+			/* Still that one, now that the handle holds it */
+			if (hook_parent_of(pid) != parent) {
+				close(fd);
+				continue;
+			}
+			(void)syscall(SYS_pidfd_send_signal, fd, SIGSTOP, NULL, 0);
+			g_hash_table_add(below, GINT_TO_POINTER((gint)pid));
+			g_array_append_val(handles, fd);
+			found = TRUE;
+		}
+	}
+	return handles;
+}
+
+/* Ends the hook, everything in its group and everything below it, and the
+ * wait for it. */
 static void
 hook_kill(HookSpawn *hs)
 {
@@ -520,8 +596,23 @@ hook_kill(HookSpawn *hs)
 		gint64 pid;
 
 		pid = g_ascii_strtoll(ident, NULL, 10);
-		if (pid > 1)
+		if (pid > 1) {
+			g_autoptr(GArray) below = NULL;
+			guint i;
+
+			/* Held still first: a parent that ends in between hands its
+			 * children to init, and they are nobody's then. */
+			(void)kill(-(pid_t)pid, SIGSTOP);
+			below = hook_descendants((pid_t)pid);
 			(void)kill(-(pid_t)pid, SIGKILL);
+			for (i = 0; i < below->len; i++) {
+				gint fd = g_array_index(below, gint, i);
+
+				(void)syscall(SYS_pidfd_send_signal, fd, SIGKILL,
+				              NULL, 0);
+				close(fd);
+			}
+		}
 	}
 	g_subprocess_force_exit(hs->proc);
 	/* Killing the shell does not end the read while anything else

@@ -30,6 +30,16 @@ G_BEGIN_DECLS
 G_GNUC_INTERNAL void lc_channel_send_message_unreported(LcChannel         *self,
                                                         LcOutboundMessage *msg);
 
+/*
+ * lc_channel_get_sends_in_flight:
+ * @self: an object implementing #LcChannel
+ *
+ * How many reported sends the channel has not answered yet.  A stop waits
+ * for them before it disconnects: a process that exits first loses an
+ * answer that was already on its way (VENTURE #1030).
+ */
+G_GNUC_INTERNAL guint lc_channel_get_sends_in_flight(LcChannel *self);
+
 #endif /* __GI_SCANNER__ */
 
 G_END_DECLS
