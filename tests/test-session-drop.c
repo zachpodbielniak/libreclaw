@@ -777,7 +777,7 @@ test_drop_starts_fresh(Fixture *fx, gconstpointer data)
     g_assert_null(strstr(first, "--resume"));
 
     /* Control: the same session resumes its own conversation */
-    resume_of = g_strdup_printf("--resume %s",
+    resume_of = g_strdup_printf("--resume=%s",
                                 lc_session_get_ai_session_id(session));
     second = run_turn(fx, session, "session:chief:01a");
     g_assert_nonnull(strstr(second, resume_of));

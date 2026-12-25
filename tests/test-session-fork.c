@@ -319,11 +319,11 @@ record_of(Fixture *fx, const gchar *key, const gchar *message_id,
     return sid;
 }
 
-/* "--resume <sid>" as the stand-in logs it */
+/* "--resume=<sid>" as the stand-in logs it */
 static gchar *
 resume_of(const gchar *sid)
 {
-    return g_strdup_printf("--resume %s ", sid);
+    return g_strdup_printf("--resume=%s ", sid);
 }
 
 /* Does @argv resume exactly @sid (followed by a space or the end)? */

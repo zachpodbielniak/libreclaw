@@ -419,6 +419,10 @@ bind_text_or_null(sqlite3_stmt *stmt, gint idx, const gchar *value)
 /* Interface implementation: lifecycle                                */
 /* ================================================================= */
 
+static gboolean sqlite_add_text_column(sqlite3      *db,
+                                       const gchar  *table,
+                                       const gchar  *column,
+                                       GError      **error);
 static gboolean sqlite_table_has_column(sqlite3     *db,
                                         const gchar *table,
                                         const gchar *column);
@@ -541,6 +545,15 @@ sqlite_open(LcDatabase *base, const gchar *path, GError **error)
         }
     }
 
+    /* Whose the ids are: NULL in a row stored before 0.48.0. */
+    if (!sqlite_add_text_column(self->db, "sessions", "ai_logins", error) ||
+        !sqlite_add_text_column(self->db, "archived_sessions", "ai_logins",
+                                error)) {
+        sqlite3_close(self->db);
+        self->db = NULL;
+        return FALSE;
+    }
+
     if (!sqlite_table_has_column(self->db, "token_usage",
                                  "provider_total_micros") &&
         !sqlite_restate_token_usage_totals(self->db, error)) {
@@ -615,6 +628,30 @@ sqlite_read_cli_sessions(sqlite3 *db)
     }
 
     return cli_sessions;
+}
+
+/* A nullable text column a file made by an older version has not got. */
+static gboolean
+sqlite_add_text_column(
+    sqlite3     *db,
+    const gchar *table,
+    const gchar *column,
+    GError     **error
+){
+    g_autofree gchar *sql = NULL;
+    gchar *errmsg = NULL;
+
+    if (sqlite_table_has_column(db, table, column))
+        return TRUE;
+
+    sql = g_strdup_printf("ALTER TABLE %s ADD COLUMN %s TEXT", table, column);
+    if (sqlite3_exec(db, sql, NULL, NULL, &errmsg) == SQLITE_OK)
+        return TRUE;
+
+    g_set_error(error, LC_ERROR, LC_ERROR_CONFIG_IO,
+                "Failed to add %s.%s: %s", table, column, errmsg);
+    sqlite3_free(errmsg);
+    return FALSE;
 }
 
 static gboolean
@@ -795,6 +832,9 @@ sqlite_save_session(
         "VALUES (?, ?, ?, ?, ?, ?, ?, 1) "
         "ON CONFLICT(session_key) DO UPDATE SET "
         "  ai_session_id  = excluded.ai_session_id, "
+        "  ai_logins      = CASE "
+        "      WHEN sessions.ai_session_id IS excluded.ai_session_id "
+        "      THEN sessions.ai_logins ELSE NULL END, "
         "  sender         = excluded.sender, "
         "  channel        = excluded.channel, "
         "  room           = excluded.room, "
@@ -834,7 +874,7 @@ sqlite_load_sessions(LcDatabase *base, GError **error)
 
     rc = sqlite3_prepare_v2(self->db,
         "SELECT session_key, ai_session_id, sender, channel, room, "
-        "       prompt_preview, created_at, last_activity "
+        "       prompt_preview, created_at, last_activity, ai_logins "
         "FROM sessions WHERE active = 1",
         -1, &stmt, NULL);
     if (rc != SQLITE_OK) {
@@ -859,6 +899,7 @@ sqlite_load_sessions(LcDatabase *base, GError **error)
         /* NULL is 0 from sqlite3_column_int64: no clock stored. */
         if (sqlite3_column_type(stmt, 7) != SQLITE_NULL)
             row->last_activity = sqlite3_column_int64(stmt, 7);
+        row->ai_logins = g_strdup((const gchar *)sqlite3_column_text(stmt, 8));
         g_ptr_array_add(rows, row);
     }
 
@@ -1000,8 +1041,8 @@ sqlite_load_archived_sessions(LcDatabase *base, GError **error)
     g_return_val_if_fail(self->db != NULL, NULL);
 
     rc = sqlite3_prepare_v2(self->db,
-        "SELECT key, ai_session_id, prompt_preview, created_at, closed_at "
-        "FROM archived_sessions ORDER BY closed_at DESC",
+        "SELECT key, ai_session_id, prompt_preview, created_at, closed_at, "
+        "       ai_logins FROM archived_sessions ORDER BY closed_at DESC",
         -1, &stmt, NULL);
     if (rc != SQLITE_OK) {
         set_sqlite_error(error, self->db,
@@ -1013,12 +1054,15 @@ sqlite_load_archived_sessions(LcDatabase *base, GError **error)
         (GDestroyNotify)lc_db_archived_session_free);
 
     while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
-        g_ptr_array_add(rows, lc_db_archived_session_new(
+        LcDbArchivedSession *row = lc_db_archived_session_new(
             (const gchar *)sqlite3_column_text(stmt, 0),
             (const gchar *)sqlite3_column_text(stmt, 1),
             (const gchar *)sqlite3_column_text(stmt, 2),
             sqlite3_column_int64(stmt, 3),
-            sqlite3_column_int64(stmt, 4)));
+            sqlite3_column_int64(stmt, 4));
+
+        row->ai_logins = g_strdup((const gchar *)sqlite3_column_text(stmt, 5));
+        g_ptr_array_add(rows, row);
     }
 
     sqlite3_finalize(stmt);
@@ -2274,6 +2318,9 @@ sqlite_save_session_generation(
         "VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?) "
         "ON CONFLICT(session_key) DO UPDATE SET "
         "  ai_session_id  = excluded.ai_session_id, "
+        "  ai_logins      = CASE "
+        "      WHEN sessions.ai_session_id IS excluded.ai_session_id "
+        "      THEN sessions.ai_logins ELSE NULL END, "
         "  sender         = excluded.sender, "
         "  channel        = excluded.channel, "
         "  room           = excluded.room, "
@@ -2473,6 +2520,42 @@ sqlite_drop_session_generation(
 }
 
 static gboolean
+sqlite_set_session_logins(
+    LcDatabase  *base,
+    const gchar *session_key,
+    const gchar *ai_session_id,
+    const gchar *ai_logins,
+    GError     **error
+){
+    LcSqliteDatabase *self = LC_SQLITE_DATABASE(base);
+    sqlite3_stmt     *stmt = NULL;
+    gint              rc;
+    gboolean          ok = FALSE;
+
+    sqlite_lock(self);
+    if (self->db == NULL) {
+        sqlite_unlock(self);
+        g_return_val_if_reached(FALSE);
+    }
+    rc = sqlite3_prepare_v2(self->db,
+        "UPDATE sessions SET ai_logins = ? "
+        "WHERE session_key = ? AND ai_session_id = ?",
+        -1, &stmt, NULL);
+    if (rc == SQLITE_OK) {
+        sqlite3_bind_text(stmt, 1, ai_logins, -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(stmt, 2, session_key, -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(stmt, 3, ai_session_id, -1, SQLITE_TRANSIENT);
+        rc = sqlite3_step(stmt);
+        ok = rc == SQLITE_DONE;
+    }
+    if (!ok)
+        set_sqlite_error(error, self->db, "set_session_logins");
+    sqlite3_finalize(stmt);
+    sqlite_unlock(self);
+    return ok;
+}
+
+static gboolean
 sqlite_persist_generation_floor(
     LcDatabase *base,
     gint64     *generation,
@@ -2514,8 +2597,8 @@ sqlite_insert_archived_row(LcSqliteDatabase *self, LcDbArchivedSession *row,
 
     rc = sqlite3_prepare_v2(self->db,
         "INSERT INTO archived_sessions "
-        "(key, ai_session_id, prompt_preview, created_at, closed_at) "
-        "VALUES (?, ?, ?, ?, ?)",
+        "(key, ai_session_id, prompt_preview, created_at, closed_at, "
+        " ai_logins) VALUES (?, ?, ?, ?, ?, ?)",
         -1, &stmt, NULL);
     if (rc != SQLITE_OK)
         return set_sqlite_error(error, self->db,
@@ -2528,6 +2611,7 @@ sqlite_insert_archived_row(LcSqliteDatabase *self, LcDbArchivedSession *row,
                       SQLITE_TRANSIENT);
     sqlite3_bind_int64(stmt, 4, row->created_at);
     sqlite3_bind_int64(stmt, 5, row->closed_at);
+    sqlite3_bind_text(stmt, 6, row->ai_logins, -1, SQLITE_TRANSIENT);
 
     rc = sqlite3_step(stmt);
     sqlite3_finalize(stmt);
@@ -3522,6 +3606,7 @@ lc_sqlite_database_iface_init(LcDatabaseInterface *iface)
     iface->save_session_generation = sqlite_save_session_generation_locked;
     iface->deactivate_session_generation =
         sqlite_deactivate_session_generation_locked;
+    iface->set_session_logins = sqlite_set_session_logins;
     iface->persist_generation_floor = sqlite_persist_generation_floor_locked;
     iface->replace_archived_generation =
         sqlite_replace_archived_generation_locked;

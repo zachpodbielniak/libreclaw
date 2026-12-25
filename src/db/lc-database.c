@@ -254,6 +254,27 @@ lc_database_save_session_generation(
     return TRUE;
 }
 
+gboolean
+lc_database_set_session_logins(
+    LcDatabase  *self,
+    const gchar *session_key,
+    const gchar *ai_session_id,
+    const gchar *ai_logins,
+    GError     **error
+){
+    LcDatabaseInterface *iface;
+
+    g_return_val_if_fail(LC_IS_DATABASE(self), FALSE);
+    g_return_val_if_fail(session_key != NULL, FALSE);
+    g_return_val_if_fail(ai_session_id != NULL, FALSE);
+
+    iface = LC_DATABASE_GET_IFACE(self);
+    if (iface->set_session_logins == NULL)
+        return TRUE;
+    return iface->set_session_logins(self, session_key, ai_session_id,
+                                     ai_logins, error);
+}
+
 /*
  * lc_database_deactivate_session_generation:
  * @self: the database
@@ -764,6 +785,7 @@ lc_db_session_free(LcDbSession *row)
     g_free(row->channel);
     g_free(row->room);
     g_free(row->prompt_preview);
+    g_free(row->ai_logins);
     g_slice_free(LcDbSession, row);
 }
 
@@ -796,6 +818,7 @@ lc_db_archived_session_free(LcDbArchivedSession *row)
     g_free(row->key);
     g_free(row->ai_session_id);
     g_free(row->prompt_preview);
+    g_free(row->ai_logins);
     g_slice_free(LcDbArchivedSession, row);
 }
 
@@ -1485,6 +1508,7 @@ lc_db_session_copy(const LcDbSession *row)
 	copy->channel = g_strdup(row->channel);
 	copy->room = g_strdup(row->room);
 	copy->prompt_preview = g_strdup(row->prompt_preview);
+	copy->ai_logins = g_strdup(row->ai_logins);
 	return copy;
 }
 
@@ -1502,6 +1526,7 @@ lc_db_archived_session_copy(const LcDbArchivedSession *row)
 	copy->key = g_strdup(row->key);
 	copy->ai_session_id = g_strdup(row->ai_session_id);
 	copy->prompt_preview = g_strdup(row->prompt_preview);
+	copy->ai_logins = g_strdup(row->ai_logins);
 	return copy;
 }
 

@@ -43,6 +43,7 @@ typedef struct {
     gchar  *prompt_preview;
     gint64  created_at;
     gint64  closed_at;
+    gchar   *ai_logins;       /* nullable, LcDbSession.ai_logins */
 } LcArchivedSession;
 
 static LcArchivedSession *
@@ -51,7 +52,8 @@ lc_archived_session_new(
     const gchar *ai_session_id,
     const gchar *prompt_preview,
     gint64       created_at,
-    gint64       closed_at
+    gint64       closed_at,
+    const gchar *ai_logins
 ){
     LcArchivedSession *a;
 
@@ -61,6 +63,7 @@ lc_archived_session_new(
     a->prompt_preview = g_strdup(prompt_preview);
     a->created_at     = created_at;
     a->closed_at      = closed_at;
+    a->ai_logins      = g_strdup(ai_logins);
 
     return a;
 }
@@ -74,6 +77,7 @@ lc_archived_session_free(LcArchivedSession *a)
     g_free(a->key);
     g_free(a->ai_session_id);
     g_free(a->prompt_preview);
+    g_free(a->ai_logins);
     g_slice_free(LcArchivedSession, a);
 }
 
@@ -686,6 +690,7 @@ session_park(
                                 lc_session_get_prompt_preview(session),
                                 lc_session_get_created_at(session));
         row->last_activity = activity;
+        row->ai_logins = lc_session_dup_logins(session);
         g_hash_table_replace(self->parked, g_strdup(session_key),
             lc_parked_new(row, activity, ++self->park_clock));
     }
@@ -696,7 +701,8 @@ static void
 session_apply_row(LcSession *session, const LcDbSession *row)
 {
     if (row->ai_session_id != NULL && row->ai_session_id[0] != '\0')
-        lc_session_restore_ai_session_id(session, row->ai_session_id);
+        lc_session_restore_ai_session_id(session, row->ai_session_id,
+                                         row->ai_logins);
     if (row->sender != NULL && row->sender[0] != '\0')
         lc_session_set_sender(session, row->sender);
     if (row->channel != NULL && row->channel[0] != '\0')
@@ -2326,6 +2332,7 @@ session_rows(LcSessionManager *self)
                 lc_session_get_prompt_preview(session),
                 lc_session_get_created_at(session));
             row->last_activity = lc_session_get_last_activity(session);
+            row->ai_logins = lc_session_dup_logins(session);
             g_ptr_array_add(rows, row);
         }
     }
@@ -2614,7 +2621,9 @@ save_one_session_row(LcDatabase *database, LcDbSession *row,
             row->session_key, row->ai_session_id,
             row->sender, row->channel, row->room,
             row->prompt_preview, row->created_at,
-            row->last_activity, generation, error);
+            row->last_activity, generation, error) &&
+        lc_database_set_session_logins(database, row->session_key,
+            row->ai_session_id, row->ai_logins, error);
 }
 
 static GPtrArray *
@@ -2627,14 +2636,16 @@ archive_rows_copy(LcSessionManager *self)
         (GDestroyNotify)lc_db_archived_session_free);
 
     for (ai = 0; ai < self->session_archive->len; ai++) {
-        LcArchivedSession *a;
+        LcArchivedSession   *a;
+        LcDbArchivedSession *row;
 
         a = (LcArchivedSession *)g_ptr_array_index(
             self->session_archive, ai);
-        g_ptr_array_add(rows,
-            lc_db_archived_session_new(
-                a->key, a->ai_session_id, a->prompt_preview,
-                a->created_at, a->closed_at));
+        row = lc_db_archived_session_new(a->key, a->ai_session_id,
+                                         a->prompt_preview, a->created_at,
+                                         a->closed_at);
+        row->ai_logins = g_strdup(a->ai_logins);
+        g_ptr_array_add(rows, row);
     }
 
     return rows;
@@ -2779,6 +2790,8 @@ store_parse_yaml(const gchar *filepath,
                 if (yaml_mapping_has_member(entry, "last_activity"))
                     row->last_activity = yaml_mapping_get_int_member(
                         entry, "last_activity");
+                row->ai_logins = g_strdup(
+                    yaml_mapping_get_string_member(entry, "ai_logins"));
             }
 
             if (row != NULL)
@@ -2804,6 +2817,7 @@ store_parse_yaml(const gchar *filepath,
                 YamlMapping *ae;
                 const gchar *akey;
                 const gchar *asid;
+                LcDbArchivedSession *arow;
 
                 elem = yaml_sequence_get_element(archive_seq, ac);
                 if (elem == NULL ||
@@ -2816,16 +2830,16 @@ store_parse_yaml(const gchar *filepath,
                 if (akey == NULL || asid == NULL)
                     continue;
 
-                g_ptr_array_add(archived,
-                    lc_db_archived_session_new(
-                        akey, asid,
-                        yaml_mapping_get_string_member(ae, "prompt_preview"),
-                        yaml_mapping_has_member(ae, "created_at")
-                            ? yaml_mapping_get_int_member(ae, "created_at")
-                            : 0,
-                        yaml_mapping_has_member(ae, "closed_at")
-                            ? yaml_mapping_get_int_member(ae, "closed_at")
-                            : 0));
+                arow = lc_db_archived_session_new(
+                    akey, asid,
+                    yaml_mapping_get_string_member(ae, "prompt_preview"),
+                    yaml_mapping_has_member(ae, "created_at")
+                        ? yaml_mapping_get_int_member(ae, "created_at") : 0,
+                    yaml_mapping_has_member(ae, "closed_at")
+                        ? yaml_mapping_get_int_member(ae, "closed_at") : 0);
+                arow->ai_logins = g_strdup(
+                    yaml_mapping_get_string_member(ae, "ai_logins"));
+                g_ptr_array_add(archived, arow);
             }
         }
     }
@@ -2998,7 +3012,7 @@ session_apply_load_result(LcSessionManager *self, LoadResult *result)
             g_ptr_array_add(self->session_archive,
                 lc_archived_session_new(
                     a->key, a->ai_session_id, a->prompt_preview,
-                    a->created_at, a->closed_at));
+                    a->created_at, a->closed_at, a->ai_logins));
         }
     }
 
@@ -3308,6 +3322,9 @@ write_sessions_yaml(const gchar *dir,
         if (row->last_activity > 0)
             yaml_mapping_set_int_member(entry, "last_activity",
                                         row->last_activity);
+        if (row->ai_logins != NULL)
+            yaml_mapping_set_string_member(entry, "ai_logins",
+                                           row->ai_logins);
 
         yaml_mapping_set_mapping_member(sessions_map, row->session_key,
                                          entry);
@@ -3342,6 +3359,9 @@ write_sessions_yaml(const gchar *dir,
             if (a->closed_at > 0)
                 yaml_mapping_set_int_member(ae, "closed_at",
                                              a->closed_at);
+            if (a->ai_logins != NULL)
+                yaml_mapping_set_string_member(ae, "ai_logins",
+                                               a->ai_logins);
 
             ae_node = yaml_node_new_mapping(ae);
             yaml_sequence_add_element(archive_seq, ae_node);
@@ -4513,6 +4533,7 @@ lc_session_manager_archive_session(
 ){
     LcSession   *session;
     const gchar *sid;
+    g_autofree gchar *logins = NULL;
 
     g_return_if_fail(LC_IS_SESSION_MANAGER(self));
     g_return_if_fail(session_key != NULL);
@@ -4532,7 +4553,8 @@ lc_session_manager_archive_session(
         g_ptr_array_add(self->session_archive,
             lc_archived_session_new(
                 session_key, row->ai_session_id, row->prompt_preview,
-                row->created_at, g_get_real_time() / G_USEC_PER_SEC));
+                row->created_at, g_get_real_time() / G_USEC_PER_SEC,
+                row->ai_logins));
         g_info("Session '%s': archived parked AI session '%s'",
                session_key, row->ai_session_id);
         g_hash_table_remove(self->parked, session_key);
@@ -4541,16 +4563,18 @@ lc_session_manager_archive_session(
         return;
     }
 
-    sid = lc_session_get_ai_session_id(session);
+    /* The agent's own conversation, whichever CLI took the last turn. */
+    sid = lc_session_get_persistent_session_id(session);
     if (sid == NULL || sid[0] == '\0')
         return;
 
+    logins = lc_session_dup_logins(session);
     g_ptr_array_add(self->session_archive,
         lc_archived_session_new(
             session_key, sid,
             lc_session_get_prompt_preview(session),
             lc_session_get_created_at(session),
-            g_get_real_time() / G_USEC_PER_SEC));
+            g_get_real_time() / G_USEC_PER_SEC, logins));
 
     /*
      * Log before the clear.  set_ai_session_id() frees the string
@@ -4600,19 +4624,22 @@ lc_session_manager_restore_archived(
             {
                 const gchar *current_sid;
 
-                current_sid = lc_session_get_ai_session_id(session);
+                current_sid = lc_session_get_persistent_session_id(session);
                 if (current_sid != NULL && current_sid[0] != '\0') {
+                    g_autofree gchar *logins = lc_session_dup_logins(session);
+
                     g_ptr_array_add(self->session_archive,
                         lc_archived_session_new(
                             session_key, current_sid,
                             lc_session_get_prompt_preview(session),
                             lc_session_get_created_at(session),
-                            g_get_real_time() / G_USEC_PER_SEC));
+                            g_get_real_time() / G_USEC_PER_SEC, logins));
                 }
             }
 
             /* Restore archived into active */
-            lc_session_set_ai_session_id(session, a->ai_session_id);
+            lc_session_restore_ai_session_id(session, a->ai_session_id,
+                                             a->ai_logins);
             lc_session_set_prompt_preview(session, a->prompt_preview);
             lc_session_set_created_at(session, a->created_at);
 

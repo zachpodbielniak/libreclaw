@@ -51,15 +51,49 @@ gboolean lc_session_test_is_mcp_pending(LcSession *self);
 /*
  * lc_session_restore_ai_session_id:
  * @self: an #LcSession
- * @session_id: a CLI session id that was stored without its login
+ * @session_id: a CLI session id out of the store
+ * @logins: (nullable): what lc_session_dup_logins() gave for it, or %NULL
+ *   for one stored before logins were
  *
- * lc_session_set_ai_session_id() for a session that has not been told its
- * backend yet: a swap of the client before the first turn takes the id
- * along, whichever CLI or login it moves to.  A CLI that does not know the
- * id starts afresh, as for any id that has lapsed.
+ * The conversation is @session_id's again.  An id means something only to
+ * the CLI and login that issued it, and a session does not know its backend
+ * before a turn: so it waits, and the first turn on its own login resumes
+ * it.  Without @logins it is taken for the configured backend's.
  */
 void lc_session_restore_ai_session_id(LcSession   *self,
-                                      const gchar *session_id);
+                                      const gchar *session_id,
+                                      const gchar *logins);
+
+/*
+ * lc_session_dup_logins:
+ * @self: an #LcSession
+ *
+ * Returns: (transfer full) (nullable): which CLI and login has which id of
+ *   this conversation, "ID CLI [DIRECTORY]" a line, for the store
+ */
+gchar *lc_session_dup_logins(LcSession *self);
+
+/*
+ * lc_session_resume_ai_session_id:
+ * @self: an #LcSession, between turns
+ * @session_id: (nullable): the id an interrupted turn ran on
+ *
+ * The next turn goes on in that conversation, unless the session knows it
+ * for another CLI's.
+ */
+void lc_session_resume_ai_session_id(LcSession   *self,
+                                     const gchar *session_id);
+
+/*
+ * lc_session_settle_restored:
+ * @self: an #LcSession that is on its configured backend
+ *
+ * Says that a restored id the store gave no login is of the backend the
+ * session is on now.  Called with the baseline applied and before what one
+ * message asks for (a model of the room's, $OVERRIDE, smart routing), which
+ * may be another CLI; a turn that has no such step does it itself.
+ */
+void lc_session_settle_restored(LcSession *self);
 
 /*
  * LcSessionTurnGate:
