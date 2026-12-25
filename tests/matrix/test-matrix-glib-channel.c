@@ -2459,6 +2459,306 @@ test_refused_send_does_not_mute(void)
     fx_free(fx);
 }
 
+/* ── Long replies, and sends that fail for a while (VENTURE #1034) ──── */
+
+/* What h_send_scripted() does with the next PUTs. */
+static struct {
+    guint        skip;       /* let through first */
+    guint        failures;   /* then this many get status and answer */
+    guint        status;
+    const gchar *answer;
+    gsize        limit;      /* a body over it: 413; 0: none */
+    guint        puts;       /* all of them */
+} script;
+
+static void
+h_send_scripted(
+    MockHomeserver    *mock,
+    SoupServerMessage *msg,
+    const MockRequest *request,
+    gpointer           user_data
+){
+    script.puts++;
+    if (script.limit > 0 && strlen(request->body) > script.limit) {
+        reply_json(msg, 413, "{\"errcode\":\"M_TOO_LARGE\"}");
+        return;
+    }
+    if (script.skip > 0) {
+        script.skip--;
+    } else if (script.failures > 0) {
+        script.failures--;
+        reply_json(msg, script.status, script.answer);
+        return;
+    }
+    h_room_send(mock, msg, request, user_data);
+}
+
+static Fx *
+script_fx(void)
+{
+    Fx *fx = plain_fx(FALSE);
+
+    allow_warnings();
+    memset(&script, 0, sizeof script);
+    script.status = 502;
+    script.answer = "{\"errcode\":\"M_UNKNOWN\"}";
+    swap_handler(fx, "/_matrix/client/v3/rooms/" ROOM "/send/*",
+                 h_send_scripted);
+    matrix_send_queue_set_backoff_ms(matrix_client_get_send_queue(
+        lc_matrix_glib_channel_get_client(fx->bot)), 1);
+    lc_matrix_glib_channel_test_set_send_retry(20);
+    return fx;
+}
+
+static void
+script_fx_free(Fx *fx)
+{
+    lc_matrix_glib_channel_test_set_send_retry(0);
+    fx_free(fx);
+}
+
+/* @words words, some in a code block, in paragraphs; Carol first. */
+static gchar *
+long_text(guint words)
+{
+    GString *text = g_string_new("@carol\n\n");
+    guint i;
+
+    for (i = 0; i < words; i++) {
+        if (i % 4000 == 1000)
+            g_string_append(text, "\n\n```c\n");
+        g_string_append_printf(text, "w%u%s", i,
+                               i % 100 == 99 ? "\n\n" : i % 10 == 9 ? "\n"
+                                                                   : " ");
+        if (i % 4000 == 3500)
+            g_string_append(text, "\n```\n\n");
+    }
+    return g_string_free(text, FALSE);
+}
+
+/* The words of @body go on from @next, and its fences are balanced. */
+static void
+assert_words_go_on(
+    const gchar *body,
+    guint       *next
+){
+    const gchar *at;
+    guint fences = 0;
+
+    for (at = body; (at = strstr(at, "```")) != NULL; at += 3)
+        fences++;
+    g_assert_cmpuint(fences % 2, ==, 0);
+    for (at = body; (at = strchr(at, 'w')) != NULL; at++) {
+        g_assert_cmpuint(g_ascii_strtoull(at + 1, NULL, 10), ==, *next);
+        (*next)++;
+    }
+}
+
+/* What the bot sent to ROOM, in order. */
+static GPtrArray *
+sent_contents(Fx *fx)
+{
+    GPtrArray *out = g_ptr_array_new();
+    JsonArray *events = e2ee_array(room_of(fx, ROOM), "events");
+    guint i;
+
+    for (i = 0; i < json_array_get_length(events); i++) {
+        JsonObject *event = json_array_get_object_element(events, i);
+
+        if (g_strcmp0(json_object_get_string_member(event, "sender"),
+                      BOT) == 0 &&
+            g_strcmp0(json_object_get_string_member(event, "type"),
+                      "m.room.message") == 0)
+            g_ptr_array_add(out, content_of(event));
+    }
+    return out;
+}
+
+static void
+start_send(
+    Fx          *fx,
+    const gchar *text,
+    const gchar *html,
+    SendResult  *result
+){
+    LcOutboundMessage *out = lc_outbound_message_new("matrix", ROOM, NULL,
+                                                     text, html, "$asked");
+
+    memset(result, 0, sizeof *result);
+    lc_channel_send_message_async(LC_CHANNEL(fx->bot), out, NULL, on_sent,
+                                  result);
+    lc_outbound_message_free(out);
+}
+
+/* A long reply arrives whole and in order; the next comes after it. */
+static void
+test_send_long(void)
+{
+    Fx *fx = script_fx();
+    g_autoptr(GPtrArray) sent = NULL;
+    g_autofree gchar *text = long_text(28000);
+    SendResult first;
+    SendResult second;
+    guint next = 0;
+    guint i;
+
+    start_send(fx, text, "<p>rendered</p>", &first);
+    start_send(fx, "the next reply", NULL, &second);
+    PUMP_UNTIL(first.done && second.done);
+    g_assert_no_error(first.error);
+    g_assert_true(second.ok);
+    sent = sent_contents(fx);
+    g_assert_cmpuint(sent->len, >, 4);
+    for (i = 0; i + 1 < sent->len; i++) {
+        JsonObject *content = g_ptr_array_index(sent, i);
+        const gchar *html = json_object_get_string_member(content,
+                                                          "formatted_body");
+
+        assert_words_go_on(json_object_get_string_member(content, "body"),
+                           &next);
+        g_assert_nonnull(html);
+        g_assert_null(strstr(html, "rendered"));
+        /* one notification, one quote */
+        g_assert_cmpuint(json_array_get_length(json_object_get_array_member(
+            json_object_get_object_member(content, "m.mentions"),
+            "user_ids")), ==, i == 0 ? 1 : 0);
+        g_assert_true(json_object_has_member(content, "m.relates_to") ==
+                      (i == 0));
+    }
+    g_assert_cmpuint(next, ==, 28000);
+    g_assert_cmpstr(json_object_get_string_member(
+                        g_ptr_array_index(sent, sent->len - 1), "body"), ==,
+                    "the next reply");
+    script_fx_free(fx);
+}
+
+/* A server with a lower limit: the same words in shorter events. */
+static void
+test_send_cut_shorter(void)
+{
+    Fx *fx = script_fx();
+    g_autoptr(GPtrArray) sent = NULL;
+    g_autofree gchar *text = long_text(5000);
+    SendResult result;
+    guint next = 0;
+    guint i;
+
+    script.limit = 20000;
+    start_send(fx, text, NULL, &result);
+    PUMP_UNTIL(result.done);
+    g_assert_no_error(result.error);
+    sent = sent_contents(fx);
+    for (i = 0; i < sent->len; i++)
+        assert_words_go_on(json_object_get_string_member(
+            g_ptr_array_index(sent, i), "body"), &next);
+    g_assert_cmpuint(next, ==, 5000);
+    script_fx_free(fx);
+}
+
+static void
+on_failed_signal(
+    LcChannel         *channel,
+    LcOutboundMessage *msg,
+    GError            *error,
+    gpointer           user_data
+){
+    (void)channel;
+    (void)msg;
+    g_assert_nonnull(strstr(error->message, "after 1 part "));
+    (*(guint *)user_data)++;
+}
+
+/* A part refused for good: the rest is not sent, the caller and
+ * ::message-failed are told, and the room is free. */
+static void
+test_send_part_refused(void)
+{
+    Fx *fx = script_fx();
+    g_autoptr(GPtrArray) sent = NULL;
+    g_autofree gchar *text = long_text(28000);
+    SendResult result;
+    guint failed = 0;
+
+    g_signal_connect(fx->bot, "message-failed", G_CALLBACK(on_failed_signal),
+                     &failed);
+    script.skip = 1;
+    script.failures = 1;
+    script.status = 403;
+    script.answer = "{\"errcode\":\"M_FORBIDDEN\"}";
+    start_send(fx, text, NULL, &result);
+    PUMP_UNTIL(result.done);
+    g_assert_error(result.error, LC_ERROR, LC_ERROR_CHANNEL_SEND);
+    g_assert_null(strstr(result.error->message, "w1"));
+    g_clear_error(&result.error);
+    g_assert_cmpuint(failed, ==, 1);
+    pump_for(100);
+    g_assert_cmpuint(script.puts, ==, 2);
+
+    start_send(fx, "next", NULL, &result);
+    PUMP_UNTIL(result.done);
+    g_assert_true(result.ok);
+    sent = sent_contents(fx);
+    g_assert_cmpuint(sent->len, ==, 2);
+    script_fx_free(fx);
+}
+
+/* matrix-glib gives up after five tries; the channel has it try again,
+ * a bounded number of times. */
+static void
+test_send_outlasts_the_queue(void)
+{
+    Fx *fx = script_fx();
+    SendResult result;
+
+    script.failures = 12;
+    start_send(fx, "hello", NULL, &result);
+    PUMP_UNTIL(result.done);
+    g_assert_no_error(result.error);
+    g_assert_cmpuint(script.puts, ==, 13);
+
+    script.failures = 1000;
+    script.puts = 0;
+    start_send(fx, "hello", NULL, &result);
+    PUMP_UNTIL(result.done);
+    g_assert_error(result.error, LC_ERROR, LC_ERROR_CHANNEL_SEND);
+    g_clear_error(&result.error);
+    g_assert_cmpuint(script.puts, ==, 20);
+
+    script.failures = 0;
+    start_send(fx, "after it", NULL, &result);
+    PUMP_UNTIL(result.done);
+    g_assert_true(result.ok);
+    script_fx_free(fx);
+}
+
+/* Disconnected while one reply waits for its retry and one behind it. */
+static void
+test_send_disconnect_while_retrying(void)
+{
+    Fx *fx = script_fx();
+    g_autofree gchar *text = long_text(28000);
+    SendResult first;
+    SendResult second;
+
+    lc_matrix_glib_channel_test_set_send_retry(60000);
+    script.skip = 1;
+    script.failures = 1000;
+    start_send(fx, text, NULL, &first);
+    start_send(fx, "behind", NULL, &second);
+    PUMP_UNTIL(script.puts == 6);
+    pump_for(50);
+    g_assert_false(first.done);
+    g_assert_false(second.done);
+    lc_channel_disconnect_async(LC_CHANNEL(fx->bot), NULL, NULL, NULL);
+    PUMP_UNTIL(first.done && second.done);
+    g_assert_error(first.error, LC_ERROR, LC_ERROR_CHANNEL_SEND);
+    g_assert_error(second.error, LC_ERROR, LC_ERROR_CHANNEL_SEND);
+    g_clear_error(&first.error);
+    g_clear_error(&second.error);
+    g_assert_cmpuint(script.puts, ==, 6);
+    script_fx_free(fx);
+}
+
 /* The next sync with more than one event of ROOM keeps the newest, says
  * `limited`, and leaves the rest here for /messages. */
 static JsonArray *gap_missed = NULL;
@@ -2941,6 +3241,79 @@ test_e2ee_send(void)
     last = last_event(e->alice);
     body = body_of_decrypted(last);
     g_assert_cmpstr(body, ==, "only you can read this");
+    enc_fx_free(e);
+}
+
+/*
+ * A reply that would fit in the clear and does not once encrypted
+ * (VENTURE #1034): Alice reads all of it, in order, and every part of an
+ * answer in a thread stays in the thread.
+ */
+static void
+test_e2ee_send_long(void)
+{
+    EncFx *e = enc_fx_new();
+    g_autoptr(GError) error = NULL;
+    g_autoptr(GString) text = g_string_new(NULL);
+    g_autofree gchar *content = NULL;
+    LcOutboundMessage *out;
+    MatrixTimeline *timeline;
+    JsonArray *events;
+    const gchar *root;
+    guint next = 0;
+    guint parts = 0;
+    guint i;
+
+    alice_send(e, "{\"msgtype\":\"m.text\",\"body\":\"@bot a root\"}");
+    PUMP_UNTIL(e->fx->msgs->len == 1);
+    root = lc_inbound_message_get_message_id(msg_at(e->fx, 0));
+    content = thread_content("@bot in the thread", root, root, TRUE);
+    alice_send(e, content);
+    PUMP_UNTIL(e->fx->msgs->len == 2);
+
+    for (i = 0; text->len < 55 * 1024; i++)
+        g_string_append_printf(text, "w%u ", i);
+    out = lc_outbound_message_new(
+        "matrix", E2EE_ROOM, NULL, text->str, NULL,
+        lc_inbound_message_get_thread_id(msg_at(e->fx, 1)));
+    g_assert_true(bot_send(e->fx, out, &error));
+    g_assert_no_error(error);
+    lc_outbound_message_free(out);
+
+    events = e2ee_array(room_of(e->fx, E2EE_ROOM), "events");
+    for (i = 0; i < json_array_get_length(events); i++) {
+        JsonObject *event = json_array_get_object_element(events, i);
+        g_autofree gchar *wire = NULL;
+
+        if (g_strcmp0(json_object_get_string_member(event, "sender"),
+                      BOT) != 0 ||
+            g_strcmp0(json_object_get_string_member(event, "type"),
+                      "m.room.encrypted") != 0)
+            continue;
+        parts++;
+        wire = matrix_json_object_to_string(event);
+        g_assert_cmpuint(strlen(wire), <=, MATRIX_EVENT_MAX_SIZE);
+        g_assert_cmpstr(json_object_get_string_member(
+            json_object_get_object_member(content_of(event), "m.relates_to"),
+            "event_id"), ==, root);
+    }
+    g_assert_cmpuint(parts, ==, 2);
+
+    e2ee_sync(e->alice);
+    e2ee_settle_one(e->alice);
+    timeline = matrix_room_get_timeline(
+        matrix_client_get_room(e->alice->client, E2EE_ROOM));
+    for (i = 0; i < g_list_model_get_n_items(G_LIST_MODEL(timeline)); i++) {
+        g_autoptr(MatrixEvent) event = g_list_model_get_item(
+            G_LIST_MODEL(timeline), i);
+
+        if (g_strcmp0(matrix_event_get_sender(event), BOT) == 0 &&
+            MATRIX_IS_ENCRYPTED_EVENT(event))
+            assert_words_go_on(body_of_decrypted(event), &next);
+    }
+    g_assert_cmpuint(next, ==,
+                     g_ascii_strtoull(strrchr(text->str, 'w') + 1, NULL,
+                                      10) + 1);
     enc_fx_free(e);
 }
 
@@ -8732,6 +9105,23 @@ test_tool_send(void)
         "is_falling_back"));
     g_clear_pointer(&answer, json_object_unref);
 
+    /* A body the tool takes, whose HTML makes the event too large
+     * (VENTURE #1034): the words go, without the HTML. */
+    {
+        g_autofree gchar *amps = g_strnfill(30000, '&');
+        g_autofree gchar *large = g_strdup_printf(
+            "{\"action\":\"send\",\"room\":\"" ROOM "\","
+            "\"body\":\"%s\"}", amps);
+
+        answer = assert_ok(tool(link, large));
+        content = content_of(last_from(fx, ROOM, BOT));
+        g_assert_cmpstr(json_object_get_string_member(content, "body"), ==,
+                        amps);
+        g_assert_false(json_object_has_member(content, "formatted_body"));
+        g_assert_false(json_object_has_member(content, "format"));
+        g_clear_pointer(&answer, json_object_unref);
+    }
+
     /* Refusals. */
     assert_refused(tool(link, "{\"action\":\"send\",\"room\":"
                               "\"!nowhere:example.org\",\"body\":\"x\"}"),
@@ -10747,6 +11137,14 @@ main(int argc, char *argv[])
                     test_renewed_token_file);
     g_test_add_func("/mg-channel/send/a-refused-one-does-not-mute",
                     test_refused_send_does_not_mute);
+    g_test_add_func("/mg-channel/send/long", test_send_long);
+    g_test_add_func("/mg-channel/send/cut-shorter", test_send_cut_shorter);
+    g_test_add_func("/mg-channel/send/part-refused", test_send_part_refused);
+    g_test_add_func("/mg-channel/send/outlasts-the-queue",
+                    test_send_outlasts_the_queue);
+    g_test_add_func("/mg-channel/send/disconnect-while-retrying",
+                    test_send_disconnect_while_retrying);
+    g_test_add_func("/mg-channel/e2ee/send-long", test_e2ee_send_long);
     g_test_add_data_func("/mg-channel/gap/read-back", GUINT_TO_POINTER(0),
                          test_gap_is_read_back);
     g_test_add_data_func("/mg-channel/gap/page-fails-once",

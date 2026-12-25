@@ -65,6 +65,15 @@ void lc_matrix_channel_test_set_token_write_delay(guint delay_ms);
 void lc_matrix_channel_test_set_credential_read_delay(guint delay_ms);
 
 /*
+ * lc_matrix_channel_test_set_text_retry:
+ * @ms: the first wait before a text event that may still go through is
+ *   sent again, doubled each time; 0 for the default (1 s)
+ *
+ * Process wide; main thread only.
+ */
+void lc_matrix_channel_test_set_text_retry(guint ms);
+
+/*
  * lc_matrix_channel_test_sync_response_hits:
  *
  * How many times the /sync send callback has been entered, across

@@ -1816,6 +1816,13 @@ typedef struct {
     guint         download_redirects;/* redirects before the media answers */
     guint         hop_hits;          /* GET /hop, the redirect chain */
     gboolean      hop_saw_auth;      /* any hop carried Authorization */
+
+    /* VENTURE #1034: room event PUTs that are refused. */
+    guint         put_skip;          /* this many are answered 200 first */
+    guint         put_failures;      /* then this many get put_status */
+    guint         put_status;
+    const gchar  *put_answer;        /* and this body */
+    gsize         put_limit;         /* over it: 413 M_TOO_LARGE; 0: none */
 } MockMatrixServer;
 
 /* What GET /rooms/{room}/event/{event} answers for one event id. */
@@ -2237,6 +2244,28 @@ mock_server_room_event_cb(
                         g_strndup(req != NULL && req->data != NULL ? req->data : "",
                                   req != NULL ? (gsize)req->length : 0));
     }
+
+    if (mock->put_limit > 0 &&
+        (gsize)soup_server_message_get_request_body(msg)->length >
+            mock->put_limit) {
+        static const gchar *const large = "{\"errcode\":\"M_TOO_LARGE\"}";
+
+        soup_server_message_set_status(msg, 413, NULL);
+        soup_server_message_set_response(msg, "application/json",
+                                         SOUP_MEMORY_STATIC, large,
+                                         strlen(large));
+        return;
+    }
+    if (mock->put_failures > 0 && mock->put_skip == 0) {
+        mock->put_failures--;
+        soup_server_message_set_status(msg, mock->put_status, NULL);
+        soup_server_message_set_response(msg, "application/json",
+                                         SOUP_MEMORY_STATIC, mock->put_answer,
+                                         strlen(mock->put_answer));
+        return;
+    }
+    if (mock->put_skip > 0)
+        mock->put_skip--;
 
     if (mock->media_should_stall && mock->held_media == NULL) {
         mock->held_media = msg;
@@ -4778,6 +4807,323 @@ test_send_queue_sheds_oldest_when_full(void)
 }
 
 /* ========================================================================= */
+/* /matrix-channel/send/long, refused, retried (VENTURE #1034)               */
+/*                                                                           */
+/* One event was sent whatever its size, and any answer of the server        */
+/* counted as sent, its refusal too: a long reply was lost, and both the     */
+/* log and on_message_delivered said it had arrived.                         */
+/* ========================================================================= */
+
+/* @words words, some of them in a code block, in paragraphs. */
+static gchar *
+long_text(guint words)
+{
+    GString *text = g_string_new("@carol\n\n");
+    guint i;
+
+    for (i = 0; i < words; i++) {
+        if (i % 4000 == 1000)
+            g_string_append(text, "\n\n```c\n");
+        g_string_append_printf(text, "w%u%s", i,
+                               i % 100 == 99 ? "\n\n" : i % 10 == 9 ? "\n"
+                                                                   : " ");
+        if (i % 4000 == 3500)
+            g_string_append(text, "\n```\n\n");
+    }
+    return g_string_free(text, FALSE);
+}
+
+/* The content of the @i-th room event PUT the mock saw. */
+static JsonObject *
+put_content(MockMatrixServer *mock, guint i)
+{
+    g_autoptr(JsonParser) parser = json_parser_new();
+
+    g_assert_cmpuint(i, <, mock->room_bodies->len);
+    g_assert_true(json_parser_load_from_data(
+        parser, g_ptr_array_index(mock->room_bodies, i), -1, NULL));
+    return json_object_ref(json_node_get_object(
+        json_parser_get_root(parser)));
+}
+
+/* The words of the PUTs from @from on, in order and none missing; every
+ * part's code fences are balanced. */
+static void
+assert_words(MockMatrixServer *mock, guint from, guint words)
+{
+    guint next = 0;
+    guint i;
+
+    for (i = from; i < mock->room_bodies->len; i++) {
+        g_autoptr(JsonObject) content = put_content(mock, i);
+        const gchar *body = json_object_get_string_member(content, "body");
+        const gchar *at;
+        guint fences = 0;
+
+        for (at = body; (at = strstr(at, "```")) != NULL; at += 3)
+            fences++;
+        g_assert_cmpuint(fences % 2, ==, 0);
+        for (at = body; (at = strchr(at, 'w')) != NULL; at++)
+            g_assert_cmpuint(g_ascii_strtoull(at + 1, NULL, 10), ==, next++);
+    }
+    g_assert_cmpuint(next, ==, words);
+}
+
+typedef struct {
+    guint sent;
+    guint failed;
+} SendSignals;
+
+static void
+count_sent(LcChannel *ch, LcOutboundMessage *msg, gpointer data)
+{
+    UNUSED(ch);
+    UNUSED(msg);
+    ((SendSignals *)data)->sent++;
+}
+
+static void
+count_failed(LcChannel *ch, LcOutboundMessage *msg, GError *error,
+             gpointer data)
+{
+    UNUSED(ch);
+    UNUSED(msg);
+    g_assert_nonnull(error);
+    ((SendSignals *)data)->failed++;
+}
+
+typedef struct {
+    MockMatrixServer *mock;
+    LcMatrixChannel  *ch;
+    SendSignals       signals;
+} LongFixture;
+
+static void
+long_setup(LongFixture *fx)
+{
+    memset(fx, 0, sizeof *fx);
+    fx->mock = mock_matrix_server_start();
+    fx->ch = connect_channel_to_mock(fx->mock);
+    lc_matrix_channel_test_set_text_retry(5);
+    g_signal_connect(fx->ch, "message-sent", G_CALLBACK(count_sent),
+                     &fx->signals);
+    g_signal_connect(fx->ch, "message-failed", G_CALLBACK(count_failed),
+                     &fx->signals);
+}
+
+static void
+long_teardown(LongFixture *fx)
+{
+    lc_matrix_channel_test_set_text_retry(0);
+    lc_channel_disconnect_async(LC_CHANNEL(fx->ch), NULL, NULL, NULL);
+    drain_main_loop(200);
+    g_object_unref(fx->ch);
+    mock_matrix_server_free(fx->mock);
+}
+
+static void
+long_send(LongFixture *fx, const gchar *text, const gchar *html,
+          SendResult *result)
+{
+    LcOutboundMessage *msg;
+
+    memset(result, 0, sizeof *result);
+    msg = lc_outbound_message_new("matrix", "!room:example.com", NULL, text,
+                                  html, "$asked");
+    lc_outbound_message_add_mention(msg, "@carol:example.com");
+    lc_channel_send_message_async(LC_CHANNEL(fx->ch), msg, NULL,
+                                  on_send_finished_cb, result);
+    lc_outbound_message_free(msg);
+}
+
+/* A long reply arrives whole, in several events in order; the next one
+ * comes after its last part. */
+static void
+test_send_long_text_in_parts(void)
+{
+    LongFixture fx;
+    SendResult result;
+    SendResult second;
+    g_autofree gchar *text = long_text(28000);
+    guint i;
+
+    long_setup(&fx);
+    long_send(&fx, text, "<p>rendered</p>", &result);
+    long_send(&fx, "the next reply", NULL, &second);
+    WAIT_UNTIL(result.finished && second.finished, 20000);
+    g_assert_no_error(result.error);
+    g_assert_true(result.ok);
+    g_assert_true(second.ok);
+    g_assert_cmpuint(fx.signals.sent, ==, 2);
+
+    g_assert_cmpuint(fx.mock->room_bodies->len, >, 4);
+    for (i = 0; i < fx.mock->room_bodies->len; i++) {
+        g_autoptr(JsonObject) content = put_content(fx.mock, i);
+        gboolean last = i + 1 == fx.mock->room_bodies->len;
+        JsonArray *ids = json_object_get_array_member(
+            json_object_get_object_member(content, "m.mentions"),
+            "user_ids");
+
+        g_assert_cmpuint(strlen(g_ptr_array_index(fx.mock->room_bodies, i)),
+                         <, 62 * 1024);
+        if (last) {
+            g_assert_cmpstr(json_object_get_string_member(content, "body"),
+                            ==, "the next reply");
+            continue;
+        }
+        /* its own words as HTML, not the whole reply's */
+        g_assert_true(json_object_has_member(content, "formatted_body"));
+        g_assert_null(strstr(json_object_get_string_member(
+                                 content, "formatted_body"), "rendered"));
+        /* one notification and one quote */
+        g_assert_cmpuint(json_array_get_length(ids), ==, i == 0 ? 1 : 0);
+        g_assert_true(json_object_has_member(content, "m.relates_to") ==
+                      (i == 0));
+    }
+    g_ptr_array_set_size(fx.mock->room_bodies,
+                         (gint)fx.mock->room_bodies->len - 1);
+    assert_words(fx.mock, 0, 28000);
+    long_teardown(&fx);
+}
+
+/* A server with a lower limit of its own: shorter parts, all of it. */
+static void
+test_send_too_large_is_cut_shorter(void)
+{
+    LongFixture fx;
+    SendResult result;
+    g_autofree gchar *text = long_text(5000);
+
+    long_setup(&fx);
+    fx.mock->put_limit = 20000;
+    long_send(&fx, text, NULL, &result);
+    WAIT_UNTIL(result.finished, 20000);
+    g_assert_no_error(result.error);
+    while (fx.mock->room_bodies->len > 0 &&
+           strlen(g_ptr_array_index(fx.mock->room_bodies, 0)) > 20000)
+        g_ptr_array_remove_index(fx.mock->room_bodies, 0);
+    assert_words(fx.mock, 0, 5000);
+    long_teardown(&fx);
+}
+
+/* A refusal is a failure, at once, and the parts behind it stay here. */
+static void
+test_send_refused_part_ends_the_reply(void)
+{
+    LongFixture fx;
+    SendResult result;
+    g_autofree gchar *text = long_text(28000);
+
+    long_setup(&fx);
+    fx.mock->put_skip = 1;
+    fx.mock->put_failures = 1;
+    fx.mock->put_status = 403;
+    fx.mock->put_answer = "{\"errcode\":\"M_FORBIDDEN\",\"error\":\"w1 no\"}";
+    g_test_expect_message("LibreClaw", G_LOG_LEVEL_WARNING,
+                          "*reply to !room:example.com failed to send: after "
+                          "1 part of the text were sent: *HTTP 403 "
+                          "M_FORBIDDEN");
+    long_send(&fx, text, NULL, &result);
+    WAIT_UNTIL(result.finished, 20000);
+    g_test_assert_expected_messages();
+    g_assert_false(result.ok);
+    g_assert_error(result.error, LC_ERROR, LC_ERROR_CHANNEL_SEND);
+    g_clear_error(&result.error);
+    g_assert_cmpuint(fx.signals.failed, ==, 1);
+    g_assert_cmpuint(fx.signals.sent, ==, 0);
+    drain_main_loop(100);
+    g_assert_cmpuint(fx.mock->room_bodies->len, ==, 2);
+
+    /* and the room is free for the next */
+    long_send(&fx, "next", NULL, &result);
+    WAIT_UNTIL(result.finished, 8000);
+    g_assert_true(result.ok);
+    long_teardown(&fx);
+}
+
+/* A failure that passes: the same transaction again, then sent.  One that
+ * does not pass ends after a bounded number of tries. */
+static void
+test_send_transient_failure_is_retried(void)
+{
+    LongFixture fx;
+    SendResult result;
+    guint i;
+
+    long_setup(&fx);
+    fx.mock->put_failures = 4;
+    fx.mock->put_status = 502;
+    fx.mock->put_answer = "bad gateway";
+    long_send(&fx, "hello", NULL, &result);
+    WAIT_UNTIL(result.finished, 8000);
+    g_assert_no_error(result.error);
+    g_assert_true(result.ok);
+    g_assert_cmpuint(fx.mock->room_paths->len, ==, 5);
+    for (i = 1; i < 5; i++)
+        g_assert_cmpstr(g_ptr_array_index(fx.mock->room_paths, i), ==,
+                        g_ptr_array_index(fx.mock->room_paths, 0));
+
+    fx.mock->put_failures = 1000;
+    fx.mock->put_status = 429;
+    fx.mock->put_answer = "{\"errcode\":\"M_LIMIT_EXCEEDED\","
+                          "\"retry_after_ms\":10}";
+    for (i = 1; i <= 4; i++) {
+        g_autofree gchar *want = g_strdup_printf(
+            "*not sent yet*HTTP 429 M_LIMIT_EXCEEDED); retry %u of 4", i);
+
+        g_test_expect_message("LibreClaw", G_LOG_LEVEL_INFO, want);
+    }
+    g_test_expect_message("LibreClaw", G_LOG_LEVEL_WARNING,
+                          "*failed to send*HTTP 429 M_LIMIT_EXCEEDED");
+    long_send(&fx, "hello", NULL, &result);
+    WAIT_UNTIL(result.finished, 8000);
+    g_test_assert_expected_messages();
+    g_assert_false(result.ok);
+    g_clear_error(&result.error);
+    g_assert_cmpuint(fx.mock->room_paths->len, ==, 10);
+    g_assert_cmpuint(fx.signals.failed, ==, 1);
+    long_teardown(&fx);
+}
+
+/* Disconnected while one reply waits to be retried and another waits
+ * behind it: both callers are told, and nothing is sent later. */
+static void
+test_send_disconnect_ends_waiting_texts(void)
+{
+    LongFixture fx;
+    SendResult first;
+    SendResult second;
+    g_autofree gchar *text = long_text(28000);
+
+    long_setup(&fx);
+    lc_matrix_channel_test_set_text_retry(60000);
+    fx.mock->put_skip = 1;
+    fx.mock->put_failures = 1;
+    fx.mock->put_status = 503;
+    fx.mock->put_answer = "";
+    long_send(&fx, text, NULL, &first);
+    long_send(&fx, "behind it", NULL, &second);
+    WAIT_UNTIL(fx.mock->put_failures == 0, 8000);
+    drain_main_loop(100);
+    g_assert_false(first.finished);
+    g_assert_false(second.finished);
+
+    g_test_expect_message("LibreClaw", G_LOG_LEVEL_WARNING,
+                          "*dropping queued reply*disconnected*");
+    g_test_expect_message("LibreClaw", G_LOG_LEVEL_WARNING,
+                          "*dropping queued reply*disconnected*");
+    lc_channel_disconnect_async(LC_CHANNEL(fx.ch), NULL, NULL, NULL);
+    WAIT_UNTIL(first.finished && second.finished, 8000);
+    g_test_assert_expected_messages();
+    g_assert_error(first.error, LC_ERROR, LC_ERROR_CHANNEL_SEND);
+    g_assert_error(second.error, LC_ERROR, LC_ERROR_CHANNEL_SEND);
+    g_clear_error(&first.error);
+    g_clear_error(&second.error);
+    g_assert_cmpuint(fx.mock->room_bodies->len, ==, 2);
+    long_teardown(&fx);
+}
+
+/* ========================================================================= */
 /* /matrix-channel/reactions (Since 0.32.0)                                  */
 /* ========================================================================= */
 
@@ -6357,6 +6703,16 @@ main(int argc, char *argv[])
                     test_an_unanswered_bot_is_not_counted);
     g_test_add_func("/matrix-channel/inbound/no-bot-users-no-limit",
                     test_no_bot_users_no_limit);
+    g_test_add_func("/matrix-channel/send/long-text-in-parts",
+                    test_send_long_text_in_parts);
+    g_test_add_func("/matrix-channel/send/too-large-is-cut-shorter",
+                    test_send_too_large_is_cut_shorter);
+    g_test_add_func("/matrix-channel/send/refused-part-ends-the-reply",
+                    test_send_refused_part_ends_the_reply);
+    g_test_add_func("/matrix-channel/send/transient-failure-is-retried",
+                    test_send_transient_failure_is_retried);
+    g_test_add_func("/matrix-channel/send/disconnect-ends-waiting-texts",
+                    test_send_disconnect_ends_waiting_texts);
     g_test_add_func("/matrix-channel/send/queue-sheds-oldest-when-full",
                     test_send_queue_sheds_oldest_when_full);
 

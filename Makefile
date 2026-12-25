@@ -245,6 +245,7 @@ LIB_SOURCES = \
 	$(SRCDIR)/util/lc-spawn.c \
 	$(SRCDIR)/util/lc-http.c \
 	$(SRCDIR)/util/lc-text-transform.c \
+	$(SRCDIR)/util/lc-text-split.c \
 	$(SRCDIR)/util/lc-emoji.c \
 	$(SRCDIR)/util/lc-emoji-table.c \
 	$(SRCDIR)/util/lc-audio-compress.c
