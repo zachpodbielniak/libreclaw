@@ -47,6 +47,7 @@ struct _TestSinkChannel
 	GObject    parent_instance;
 	GPtrArray *sent;
 	gboolean   typing;    /* what the last indicator said */
+	gboolean   asked;     /* told to connect */
 	gboolean   slow;      /* a connect waits in @connecting */
 	GTask     *connecting;
 };
@@ -115,6 +116,7 @@ sink_connect_async(
 	g_autoptr(GTask) task = g_task_new(channel, cancellable, callback,
 	                                   user_data);
 
+	TEST_SINK_CHANNEL(channel)->asked = TRUE;
 	if (TEST_SINK_CHANNEL(channel)->slow)
 		TEST_SINK_CHANNEL(channel)->connecting = g_steal_pointer(&task);
 	else
@@ -542,6 +544,138 @@ test_connected_after_the_app(void)
 	PUMP_UNTIL(g_task_get_completed(connecting));
 	while (g_main_context_iteration(NULL, FALSE))
 		;
+	fx_clear(&fx);
+}
+
+/*
+ * A `codex` of its own: `exec` ends each turn on the thread's running
+ * total, 1000 tokens more in and 100 more out every time; app-server names
+ * 30 and 7 and then fails the turn.  Turns are counted in a file, so the
+ * total outlives the app like a real thread's.
+ */
+static void
+write_codex(const gchar *dir)
+{
+	g_autofree gchar *body = g_strdup_printf(
+		"#!/bin/sh\n"
+		"case \" $* \" in *\" app-server \"*)\n"
+		"  read -r l; echo '{\"id\":1,\"result\":{}}'\n"
+		"  read -r l; read -r l\n"
+		"  echo '{\"id\":2,\"result\":{\"thread\":{\"id\":\"thr\",\"items\":[]}}}'\n"
+		"  read -r l\n"
+		"  echo '{\"id\":3,\"result\":{\"turn\":{\"id\":\"t\",\"items\":[],"
+		"\"status\":\"inProgress\"}}}'\n"
+		"  echo '{\"method\":\"thread/tokenUsage/updated\",\"params\":{"
+		"\"threadId\":\"thr\",\"turnId\":\"t\",\"tokenUsage\":{\"last\":{"
+		"\"inputTokens\":30,\"outputTokens\":7}}}}'\n"
+		"  echo '{\"method\":\"turn/completed\",\"params\":{\"threadId\":\"thr\","
+		"\"turn\":{\"id\":\"t\",\"items\":[],\"status\":\"failed\","
+		"\"error\":{\"message\":\"it broke\"}}}}'\n"
+		"  exit 0 ;;\n"
+		"esac\n"
+		"cat > /dev/null\n"
+		"echo \"$*\" > '%s/argv'\n"
+		"echo x >> '%s/codex-turns'\n"
+		"n=$(wc -l < '%s/codex-turns')\n"
+		"echo '{\"type\":\"thread.started\",\"thread_id\":\"thr\"}'\n"
+		"echo '{\"type\":\"turn.started\"}'\n"
+		"echo '{\"type\":\"item.completed\",\"item\":{\"id\":\"i\","
+		"\"type\":\"agent_message\",\"text\":\"done\"}}'\n"
+		"echo '{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":'"
+		"$((n * 1000))',\"output_tokens\":'$((n * 100))'}}'\n",
+		dir, dir, dir);
+
+	write_script(dir, "codex", "CODEX_PATH", body);
+}
+
+#define CODEX_AI \
+	"ai:\n" \
+	"  provider: codex-cli\n" \
+	"  model: gpt-6-astra\n"
+
+/*
+ * A codex thread that goes on after a restart: its first turn there is
+ * booked as what it used, not as nothing and not as the thread's total.
+ * The first run is a process of its own, or its memory would answer.
+ */
+static void
+test_codex_usage_after_a_restart(void)
+{
+	const gchar *dir = g_getenv("LC_TEST_CODEX_DIR");
+	Fx fx = { 0 };
+	g_autoptr(GPtrArray) rows = NULL;
+	guint i;
+
+	if (g_test_subprocess()) {
+		fx.dir = g_strdup(dir);
+		fx.config_path = g_build_filename(dir, "config.yaml", NULL);
+		fx.sink = g_object_new(TEST_TYPE_SINK_CHANNEL, NULL);
+		fx_start(&fx);
+		g_assert_cmpstr(ask(&fx, "room", "hello"), ==, "done");
+		fx_drop_app(&fx);
+		g_clear_object(&fx.sink);
+		g_free(fx.config_path);
+		g_free(fx.dir);
+		return;
+	}
+
+	fx.dir = g_dir_make_tmp("lc-turns-XXXXXX", NULL);
+	fx.config_path = g_build_filename(fx.dir, "config.yaml", NULL);
+	write_codex(fx.dir);
+	write_config(&fx, CODEX_AI);
+	g_setenv("LC_TEST_CODEX_DIR", fx.dir, TRUE);
+	g_test_trap_subprocess(NULL, 0, G_TEST_SUBPROCESS_DEFAULT);
+	g_test_trap_assert_passed();
+	g_unsetenv("LC_TEST_CODEX_DIR");
+
+	fx.sink = g_object_new(TEST_TYPE_SINK_CHANNEL, NULL);
+	fx_start(&fx);
+	/* As a channel would find it: the store has been read. */
+	PUMP_UNTIL(fx.sink->asked);
+	g_assert_cmpstr(ask(&fx, "room", "and again"), ==, "done");
+	{
+		g_autofree gchar *path = g_build_filename(fx.dir, "argv", NULL);
+		g_autofree gchar *text = NULL;
+
+		/* The conversation went on: the store's id reached codex. */
+		g_assert_true(g_file_get_contents(path, &text, NULL, NULL));
+		g_assert_nonnull(strstr(text, "resume"));
+		g_assert_nonnull(strstr(text, "thr"));
+	}
+
+	rows = usage_rows(&fx);
+	g_assert_cmpuint(rows->len, ==, 2);
+	for (i = 0; i < rows->len; i++) {
+		LcDbTokenUsage *row = g_ptr_array_index(rows, i);
+
+		g_assert_cmpint(row->input_tokens, ==, 1000);
+		g_assert_cmpint(row->output_tokens, ==, 100);
+	}
+	fx_clear(&fx);
+}
+
+/* A turn that failed after it had spent is booked with what it spent. */
+static void
+test_usage_of_a_failed_turn(void)
+{
+	Fx fx = { 0 };
+	g_autoptr(GPtrArray) rows = NULL;
+	LcDbTokenUsage *row;
+
+	fx.dir = g_dir_make_tmp("lc-turns-XXXXXX", NULL);
+	fx.config_path = g_build_filename(fx.dir, "config.yaml", NULL);
+	write_codex(fx.dir);
+	write_config(&fx, CODEX_AI "  codex:\n    transport: app-server\n");
+	fx.sink = g_object_new(TEST_TYPE_SINK_CHANNEL, NULL);
+	fx_start(&fx);
+	g_assert_nonnull(strstr(ask(&fx, "room", "hello"), "it broke"));
+
+	rows = usage_rows(&fx);
+	g_assert_cmpuint(rows->len, ==, 1);
+	row = g_ptr_array_index(rows, 0);
+	g_assert_cmpint(row->input_tokens, ==, 30);
+	g_assert_cmpint(row->output_tokens, ==, 7);
+	g_assert_cmpstr(row->provider, ==, "codex-cli");
 	fx_clear(&fx);
 }
 
@@ -1340,6 +1474,10 @@ main(int argc, char *argv[])
 	/* A refused turn and a reload both log at WARNING. */
 	g_log_set_always_fatal(G_LOG_FATAL_MASK | G_LOG_LEVEL_CRITICAL);
 
+	g_test_add_func("/app-turns/usage/codex-after-a-restart",
+	                test_codex_usage_after_a_restart);
+	g_test_add_func("/app-turns/usage/failed-turn",
+	                test_usage_of_a_failed_turn);
 	g_test_add_func("/app-turns/usage/silent-turn",
 	                test_usage_of_a_silent_turn);
 	g_test_add_func("/app-turns/usage/cron-turn",

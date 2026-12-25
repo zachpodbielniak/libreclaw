@@ -49,6 +49,19 @@ void lc_session_test_set_mcp_hook(LcSessionMcpHook hook, gpointer user_data);
 gboolean lc_session_test_is_mcp_pending(LcSession *self);
 
 /*
+ * lc_session_restore_ai_session_id:
+ * @self: an #LcSession
+ * @session_id: a CLI session id that was stored without its login
+ *
+ * lc_session_set_ai_session_id() for a session that has not been told its
+ * backend yet: a swap of the client before the first turn takes the id
+ * along, whichever CLI or login it moves to.  A CLI that does not know the
+ * id starts afresh, as for any id that has lapsed.
+ */
+void lc_session_restore_ai_session_id(LcSession   *self,
+                                      const gchar *session_id);
+
+/*
  * LcSessionTurnGate:
  * @session: the session about to run a turn
  * @msg: the message of the turn

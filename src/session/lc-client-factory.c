@@ -387,6 +387,21 @@ lc_client_factory_apply_config(AiCliClient *client,
                 : AI_CODEX_CLI_TRANSPORT_EXEC);
 
     /*
+     * codex exec reports a thread's running total, not the turn's, so the
+     * first turn after a restart counts against no budget unless the last
+     * total was kept.  Beside the sessions whose threads they are, and for
+     * as long: with persistence off a restart resumes no thread either.
+     */
+    if (AI_IS_CODEX_CLI_CLIENT(client)) {
+        const gchar *dir = lc_config_get_session_persist_dir(config);
+        g_autofree gchar *path = NULL;
+
+        if (dir != NULL)
+            path = g_build_filename(dir, "codex-usage.json", NULL);
+        g_object_set(client, "usage-file", path, NULL);
+    }
+
+    /*
      * ai.mcp_config (Since 0.48.0, VENTURE #1030): the one file the CLI
      * may take MCP servers from.  Always applied, so taking the key out
      * gives a reused client its own sources back.

@@ -695,7 +695,7 @@ static void
 session_apply_row(LcSession *session, const LcDbSession *row)
 {
     if (row->ai_session_id != NULL && row->ai_session_id[0] != '\0')
-        lc_session_set_ai_session_id(session, row->ai_session_id);
+        lc_session_restore_ai_session_id(session, row->ai_session_id);
     if (row->sender != NULL && row->sender[0] != '\0')
         lc_session_set_sender(session, row->sender);
     if (row->channel != NULL && row->channel[0] != '\0')

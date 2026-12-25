@@ -278,6 +278,9 @@ struct _LcSession
     gint                 failover_index;     /* this turn's entry, -1 = not ours */
     gchar               *cli_type;           /* what ai_client is */
     gchar               *client_login;       /* login key ai_client was set up for */
+    /* The id was read from the store, which names no login: it follows the
+     * client until the first turn.  lc_session_restore_ai_session_id(). */
+    gboolean             session_id_restored;
     GHashTable          *session_ids;        /* login key -> CLI session id */
     gboolean             login_overridden;   /* a fallback's own login applies */
     gchar               *login_override;     /* its directory; NULL = CLI default */
@@ -2074,8 +2077,14 @@ lc_session_swap_cli_client(
          * the first time, and that is the context a cross-CLI failover
          * loses.  Handing it across, as this used to, resumed nothing and
          * read as the conversation being lost for no reason.
+         *
+         * An id out of the store was put on the client every session is
+         * made with, before anybody said which backend it is for.  Parked
+         * under that client's login, it was lost to every agent that is
+         * not on Claude Code, at each restart.
          */
-        if (g_strcmp0(want_login, self->client_login) == 0) {
+        if (self->session_id_restored ||
+            g_strcmp0(want_login, self->client_login) == 0) {
             if (sid != NULL && sid[0] != '\0')
                 saved_session_id = g_strdup(sid);
         } else {
@@ -2743,8 +2752,12 @@ on_stream_done(GObject *source, GAsyncResult *result, gpointer user_data)
     g_main_loop_quit(wait->loop);
 }
 
+/* What a response cost; see the function. */
+static void session_note_usage(LcSession *self, AiCliClient *cli_client,
+                               AiResponse *response, const gchar *used_model);
+
 static AiResponse *
-session_chat_blocking(
+session_run_client(
     LcSession     *self,
     AiCliClient   *client,
     GList         *messages,
@@ -2839,6 +2852,43 @@ session_chat_blocking(
     }
 
     return wait.response;
+}
+
+/*
+ * session_chat_blocking:
+ *
+ * One run of the CLI for the turn, waited for on the worker.  A run that
+ * fails has no response for session_note_usage() to read, and was paid for
+ * all the same: what the CLI said of it is noted here, whatever the turn
+ * does next -- a retry, a fallback, an error.
+ */
+static AiResponse *
+session_chat_blocking(
+    LcSession     *self,
+    AiCliClient   *client,
+    GList         *messages,
+    GCancellable  *cancellable,
+    GError       **error
+){
+    AiResponse *response = session_run_client(self, client, messages,
+                                              cancellable, error);
+    g_autoptr(AiUsage) usage = NULL;
+    g_autoptr(AiResponse) spent = NULL;
+    gint64 cost = -1;
+
+    if (response != NULL)
+        return response;
+
+    usage = ai_cli_client_dup_failed_usage(client, &cost);
+    if (usage != NULL) {
+        spent = ai_response_new("", ai_cli_client_get_model(client));
+        ai_response_set_usage(spent, usage);
+        if (cost >= 0)
+            ai_response_set_cost_micros(spent, cost);
+        session_note_usage(self, client, spent,
+                           ai_cli_client_get_model(client));
+    }
+    return NULL;
 }
 
 /*
@@ -5031,6 +5081,9 @@ drain_next_message(LcSession *self)
     if (qm->prepare != NULL && (!qm->continuation || back))
         qm->prepare(self, qm->data);
 
+    /* The session is on its own backend now, and so is a restored id. */
+    self->session_id_restored = FALSE;
+
     /*
      * Which backend takes this turn, before anything below is set on
      * the client: a move to a fallback builds a new one, and the room
@@ -5900,10 +5953,20 @@ lc_session_set_ai_session_id(
         return;
     }
 
+    self->session_id_restored = FALSE;
     if (self->ai_client == NULL)
         return;
 
     ai_cli_client_set_session_id(self->ai_client, session_id);
+}
+
+void
+lc_session_restore_ai_session_id(LcSession *self, const gchar *session_id)
+{
+    g_return_if_fail(LC_IS_SESSION(self));
+
+    lc_session_set_ai_session_id(self, session_id);
+    self->session_id_restored = !self->turn_running;
 }
 
 /*

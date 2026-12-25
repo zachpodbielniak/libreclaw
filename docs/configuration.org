@@ -501,6 +501,8 @@ So libreclaw sets =--sandbox workspace-write= instead. codex defaults to =read-o
 The two settings conflict deliberately: ai-glib refuses to build an argv naming both a bypass and a restrictive sandbox, and it refuses before spawning anything.
 
 - Models are codex's own ids --- =gpt-6-astra= (the default), =gpt-5.6-sol=, =gpt-5.6-terra=, =gpt-5.6-luna=, =gpt-5.5=, =gpt-5.4-mini=, =gpt-5.3-codex-spark=.
+- =codex exec= reports the running total of its thread, so a turn is booked as the difference from the last one (Since 0.48.0). The totals are kept in =codex-usage.json= in =session.persist_dir=, so the first turn after a restart counts against a budget too. A thread that is not in the file has one turn of unknown usage.
+- A turn that fails or is stopped is booked with what codex had reported by then (Since 0.48.0). Over =app-server= that is every response that had ended. =exec= names no usage for a failed turn; it is counted with the thread's next one.
 - Reasoning effort is passed as =-c model_reasoning_effort=, validated against a known set rather than interpolated --- the value lands in TOML, not in a shell argument.
 
 *** Model Fallback Chain
@@ -574,7 +576,7 @@ A config reload makes a new list with nothing held. A session that was on a fall
 One list is shared by every session of the app, because a usage limit belongs to the account. When one conversation meets it, every other one would too.
 
 **** Context
-A session id belongs to the CLI and login that issued it. A move between two entries on the same CLI and the same login (Claude Code =opus= to =sonnet=) keeps the conversation. Any other move (claude-code to codex-cli, or to another login) starts a new conversation on the fallback. The primary's session id is kept and resumed when the agent comes back. The turns run on the fallback are then not in the primary's history. The =agent.failover= frame says =context_lost: true= when this happens. Session persistence saves the primary's session id while a session is on a fallback on another login (=lc_session_get_persistent_session_id()=). A restart therefore resumes the agent's own conversation on its own backend.
+A session id belongs to the CLI and login that issued it. A move between two entries on the same CLI and the same login (Claude Code =opus= to =sonnet=) keeps the conversation. Any other move (claude-code to codex-cli, or to another login) starts a new conversation on the fallback. The primary's session id is kept and resumed when the agent comes back. The turns run on the fallback are then not in the primary's history. The =agent.failover= frame says =context_lost: true= when this happens. Session persistence saves the primary's session id while a session is on a fallback on another login (=lc_session_get_persistent_session_id()=). A restart therefore resumes the agent's own conversation on its own backend. An id read back after a restart goes to the agent's own backend, whichever CLI that is (Since 0.48.0; before, only Claude Code agents went on with their conversation).
 
 A per-turn model (=chat.message_in='s =model=) applies only on the primary: it names a model of the agent's own backend. A session that a per-room override moved to another provider is not routed by the list.
 
