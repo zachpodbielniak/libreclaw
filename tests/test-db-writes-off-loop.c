@@ -1137,6 +1137,60 @@ test_stop_async(void)
 	app_fx_remove(&fx);
 }
 
+/* So does one that takes most of the four seconds: the stop once gave up on
+ * it after two and a half, to have the rest for closing. */
+static void
+test_stop_async_slow_send(void)
+{
+	AppFx fx = { NULL, NULL, NULL };
+	Stopped one = { 0, FALSE, NULL };
+	gint64 t0;
+
+	claude_script = ANSWERING_CLI;
+	send_takes_ms = 3200;
+	app_fx_init(&fx);
+	stall_usage(TRUE);
+	say(&fx, "one");
+	run_until(flag_is_up, &write_begun);
+	t0 = g_get_monotonic_time();
+	lc_app_stop_embedded_async(fx.app, on_stopped, &one);
+	run_until(is_stopped, &one);
+	g_assert_cmpint(g_get_monotonic_time() - t0, <, 4700 * 1000);
+	g_assert_no_error(one.error);
+	g_assert_cmpuint(fx.sink->sent->len, ==, 1);
+	g_assert_true(fx.sink->closed);
+	stall_usage(FALSE);
+	app_fx_remove(&fx);
+}
+
+/* A blocking stop that joins a waiting one waits for no send. */
+static void
+test_stop_joins_waiting(void)
+{
+	AppFx fx = { NULL, NULL, NULL };
+	Stopped one = { 0, FALSE, NULL };
+	gint64 t0;
+
+	claude_script = ANSWERING_CLI;
+	send_takes_ms = 60 * 1000;
+	app_fx_init(&fx);
+	stall_usage(TRUE);
+	say(&fx, "one");
+	run_until(flag_is_up, &write_begun);
+	lc_app_stop_embedded_async(fx.app, on_stopped, &one);
+	run_for(500);
+	g_assert_false(fx.sink->closed);
+	g_assert_cmpuint(one.calls, ==, 0);
+	t0 = g_get_monotonic_time();
+	lc_app_stop_embedded(fx.app);
+	g_assert_cmpint(g_get_monotonic_time() - t0, <, 1000 * 1000);
+	g_assert_true(fx.sink->closed);
+	run_until(is_stopped, &one);
+	g_assert_true(one.ok);
+	stall_usage(FALSE);
+	app_fx_remove(&fx);
+}
+
 /* What test_sigterm_never_closes() asks, of an embedded one. */
 static void
 test_stop_async_never_closes(void)
@@ -1424,6 +1478,9 @@ main(int argc, char *argv[])
 	g_test_add_data_func("/app/sigterm-waits-for-the-send",
 	                     GUINT_TO_POINTER(700),
 	                     test_sigterm_answers_held_turn);
+	g_test_add_data_func("/app/sigterm-waits-for-a-slow-send",
+	                     GUINT_TO_POINTER(3200),
+	                     test_sigterm_answers_held_turn);
 	g_test_add_func("/app/sigterm-send-that-hangs", test_sigterm_send_hangs);
 	g_test_add_func("/app/sigterm-channel-never-closes",
 	                test_sigterm_never_closes);
@@ -1431,6 +1488,10 @@ main(int argc, char *argv[])
 	                test_stop_async_never_closes);
 	g_test_add_func("/app/embedded/stop-async-waits-for-the-send",
 	                test_stop_async_waits_for_send);
+	g_test_add_func("/app/embedded/stop-async-waits-for-a-slow-send",
+	                test_stop_async_slow_send);
+	g_test_add_func("/app/embedded/stop-joins-one-that-waits",
+	                test_stop_joins_waiting);
 	g_test_add_func("/app/embedded/stop-ends-receive-hooks/pre",
 	                test_stop_ends_pre_receive);
 	g_test_add_func("/app/embedded/stop-ends-receive-hooks/post",

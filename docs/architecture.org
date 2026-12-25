@@ -518,7 +518,7 @@ A stop goes in this order (since 0.48.0):
 1. A turn that has its answer and waits only for its usage row is answered, and no other turn starts. The row is still written.
 2. Sessions are saved; plugins, cron, the dashboard, the API and the bridge stop.
 3. The running turns are cancelled, which kills the CLI or the hook they are in and what it started. Messages queued behind them are answered as cancelled.
-4. When the turns' workers have returned, or after 4 seconds, the channels disconnect. Messages that are still being sent are waited for first, by =lc_app_stop_embedded_async()= and by a libreclaw of its own that is told to quit: until 1.5 seconds before the limit, which is left for the channels to close. =lc_app_stop_embedded()= does not turn the loop and so does not wait for them; they go on being sent while the host iterates.
+4. When the turns' workers have returned, or after 4 seconds, the channels disconnect, each as soon as it is sending nothing. A message that is still being sent is waited for by =lc_app_stop_embedded_async()= and by a libreclaw of its own that is told to quit, while the other channels close: until a quarter of a second before the limit, when its channel is disconnected all the same so that it can save its state. =lc_app_stop_embedded()= does not turn the loop and so does not wait for them; they go on being sent while the host iterates.
 
 A message whose =pre_receive= or =post_receive= hooks are running is dropped at step 3 and the hooks are killed.
 

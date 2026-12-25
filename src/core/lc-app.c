@@ -346,14 +346,12 @@ static guint app_signals[APP_N_SIGNALS];
 #define APP_STOP_MS (4000)
 
 static void app_drain_channels(LcApp *self, guint timeout_ms);
-static guint app_sends_in_flight(LcApp *self);
 static void app_set_stopping_config(LcApp *self, gboolean stopping);
 static gboolean app_config_is_stopping(LcApp *self);
 
-/* The part of that, and of a stop, that is kept for the channels to close
- * in once what they were sending is out, and how often that is looked at. */
-#define APP_STOP_CLOSE_MS      (1500)
-#define APP_STOP_SENDS_POLL_MS (20)
+/* The last of that, and of a stop: a channel whose send has not ended by
+ * then is disconnected all the same, so that it can save its state. */
+#define APP_STOP_CLOSE_MS (250)
 
 /* Set on a message's cancellable by !stop / !kill. */
 #define USER_STOP_KEY "lc-user-stop"
@@ -458,7 +456,6 @@ struct _LcApp {
     gint64            stop_deadline;      /* monotonic */
     guint             stop_timer;
     gboolean          stop_blocking;      /* lc_app_stop_embedded() is at it */
-    gboolean          stop_sends;         /* waiting for sends in flight */
     GCancellable     *receive_stop;       /* ends the hooks of messages that
                                            * have not reached a turn */
 };
@@ -3721,45 +3718,6 @@ on_stop_channels_deadline(gpointer user_data)
     return G_SOURCE_REMOVE;
 }
 
-/* What the channels are still sending, all of them together. */
-static guint
-app_sends_in_flight(LcApp *self)
-{
-    g_autoptr(GList) channels = NULL;
-    GList *l;
-    guint sends = 0;
-
-    if (self->channel_manager == NULL)
-        return 0;
-    channels = lc_channel_manager_list_channels(self->channel_manager);
-    for (l = channels; l != NULL; l = l->next)
-        sends += lc_channel_get_sends_in_flight(LC_CHANNEL(l->data));
-    return sends;
-}
-
-static void app_stop_disconnect(LcApp *self);
-
-/* Disconnecting ends a channel's requests, so an answer that was handed to
- * it is waited for first: until APP_STOP_CLOSE_MS before the end, which
- * the channels need to close. */
-static gboolean
-on_stop_sends(gpointer user_data)
-{
-    LcApp *self = LC_APP(user_data);
-    guint sends = app_sends_in_flight(self);
-
-    if (sends > 0 &&
-        g_get_monotonic_time() < self->stop_deadline -
-            (gint64)APP_STOP_CLOSE_MS * G_TIME_SPAN_MILLISECOND)
-        return G_SOURCE_CONTINUE;
-
-    if (sends > 0)
-        g_message("Shutdown: %u message(s) were still being sent", sends);
-    self->stop_timer = 0;
-    app_stop_disconnect(self);
-    return G_SOURCE_REMOVE;
-}
-
 /*
  * The second half: the turns are gone, or as gone as the bound lets them
  * be.  The channels are told to close; on_stop_channels_closed() or the
@@ -3768,6 +3726,9 @@ on_stop_sends(gpointer user_data)
 static void
 app_stop_end(LcApp *self, gboolean turns_ended)
 {
+    gint64 latest = 0;
+    gint64 end = 0;
+
     if (self->stop_state != APP_STOP_TURNS)
         return;
 
@@ -3793,35 +3754,25 @@ app_stop_end(LcApp *self, gboolean turns_ended)
         return;
     }
 
-    /* Only for a caller on the loop: nothing else turns it here. */
-    if (self->stop_tasks->len > 0 && !self->stop_blocking &&
-        app_sends_in_flight(self) > 0) {
-        self->stop_sends = TRUE;
-        g_main_context_push_thread_default(self->main_context);
-        self->stop_timer = lc_timeout_add(APP_STOP_SENDS_POLL_MS,
-                                          on_stop_sends, self);
-        g_main_context_pop_thread_default(self->main_context);
-        return;
-    }
-
-    app_stop_disconnect(self);
-}
-
-static void
-app_stop_disconnect(LcApp *self)
-{
-    self->stop_sends = FALSE;
+    /*
+     * Disconnecting ends a channel's requests, so an answer that was handed
+     * to it is waited for.  Only for a caller on the loop: nothing else
+     * turns it here.
+     */
     g_main_context_push_thread_default(self->main_context);
-    if (self->stop_tasks->len > 0) {
+    if (self->stop_tasks->len > 0 && !self->stop_blocking) {
         gint64 left = (self->stop_deadline - g_get_monotonic_time()) /
                       G_TIME_SPAN_MILLISECOND;
 
         self->stop_timer = lc_timeout_add((guint)MAX(left, 0),
                                           on_stop_channels_deadline, self);
+        latest = self->stop_deadline -
+                 (gint64)APP_STOP_CLOSE_MS * G_TIME_SPAN_MILLISECOND;
+        end = self->stop_deadline;
     }
-    lc_channel_manager_disconnect_all_async(self->channel_manager, NULL,
-                                            on_stop_channels_closed,
-                                            app_weak_ref_new(self));
+    lc_channel_manager_close_all_async(self->channel_manager, latest, end,
+                                       on_stop_channels_closed,
+                                       app_weak_ref_new(self));
     g_main_context_pop_thread_default(self->main_context);
 }
 
@@ -3936,11 +3887,8 @@ lc_app_stop_embedded(LcApp *self)
     self->stop_blocking = TRUE;
     if (self->stop_state == APP_STOP_NONE)
         app_stop_begin(self);
-    if (self->stop_sends) {
-        lc_source_remove(self->stop_timer);
-        self->stop_timer = 0;
-        app_stop_disconnect(self);
-    }
+    if (self->stop_state == APP_STOP_CHANNELS && self->channel_manager != NULL)
+        lc_channel_manager_close_now(self->channel_manager);
     if (self->stop_state == APP_STOP_TURNS) {
         if (self->session_manager != NULL) {
             g_autoptr(GPtrArray) sessions =
@@ -6484,10 +6432,10 @@ on_drain_deadline(gpointer user_data)
 /*
  * app_drain_channels:
  *
- * Disconnects every channel and runs the app's context -- the main loop
- * has returned, so this is the only thing turning it -- until they all
- * have, or @timeout_ms passes.  A channel's disconnect may finish later
- * than its call: the matrix-glib channel's completes once matrix-glib's
+ * Disconnects every channel, once what it is sending is out, and runs the
+ * app's context -- the main loop has returned, so this is the only thing
+ * turning it -- until they all have, or @timeout_ms passes.  A channel's
+ * disconnect may finish later than its call: the matrix-glib channel's completes once matrix-glib's
  * store thread has written the agent's last crypto state (Olm and
  * Megolm ratchets, verification verdicts), which a process exiting
  * straight after the loop would lose.  Nothing here blocks on I/O; the
@@ -6501,9 +6449,8 @@ app_drain_channels(
     GMainContext *context;
     ChannelDrain *drain;
     GSource *deadline;
-    GSource *sends;
+    gint64 end;
     gboolean expired = FALSE;
-    gboolean sends_expired = FALSE;
 
     if (self->channel_manager == NULL || self->main_loop == NULL)
         return;
@@ -6517,20 +6464,13 @@ app_drain_channels(
     g_source_attach(deadline, context);
 
     /* What was answered on the way down is still being sent. */
-    sends = g_timeout_source_new(timeout_ms - MIN(timeout_ms,
-                                                  APP_STOP_CLOSE_MS));
-    g_source_set_callback(sends, on_drain_deadline, &sends_expired, NULL);
-    g_source_attach(sends, context);
-    while (app_sends_in_flight(self) > 0 && !sends_expired)
-        g_main_context_iteration(context, TRUE);
-    if (app_sends_in_flight(self) > 0)
-        g_message("Shutdown: %u message(s) were still being sent",
-                  app_sends_in_flight(self));
-    g_source_destroy(sends);
-    g_source_unref(sends);
-
-    lc_channel_manager_disconnect_all_async(self->channel_manager, NULL,
-                                            on_channels_drained, drain);
+    end = g_get_monotonic_time() + (gint64)timeout_ms * G_TIME_SPAN_MILLISECOND;
+    g_main_context_push_thread_default(context);
+    lc_channel_manager_close_all_async(
+        self->channel_manager,
+        end - (gint64)APP_STOP_CLOSE_MS * G_TIME_SPAN_MILLISECOND, end,
+        on_channels_drained, drain);
+    g_main_context_pop_thread_default(context);
 
     while (!drain->done && !expired)
         g_main_context_iteration(context, TRUE);
