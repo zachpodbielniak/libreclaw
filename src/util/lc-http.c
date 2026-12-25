@@ -341,3 +341,50 @@ lc_http_send_and_read(
 
     return (GBytes *)g_steal_pointer(&body);
 }
+
+gchar *
+lc_http_host_name(const gchar *host)
+{
+    const gchar *end;
+
+    if (host == NULL || *host == '\0')
+        return NULL;
+    if (host[0] == '[') {
+        end = strchr(host, ']');
+        if (end == NULL || (end[1] != '\0' && end[1] != ':'))
+            return NULL;
+        return g_ascii_strdown(host + 1, end - host - 1);
+    }
+    end = strchr(host, ':');
+    /* More than one colon without brackets is not a Host value. */
+    if (end != NULL && strchr(end + 1, ':') != NULL)
+        return NULL;
+    return g_ascii_strdown(host, end != NULL ? end - host : -1);
+}
+
+gboolean
+lc_http_host_is_literal(const gchar *host)
+{
+    g_autofree gchar *name = lc_http_host_name(host);
+
+    return name != NULL && (g_hostname_is_ip_address(name) ||
+                            g_strcmp0(name, "localhost") == 0);
+}
+
+GInetAddress *
+lc_http_bind_address_new(const gchar *bind_address, GError **error)
+{
+    GInetAddress *address;
+
+    if (bind_address == NULL ||
+        g_ascii_strcasecmp(bind_address, "localhost") == 0)
+        return g_inet_address_new_loopback(G_SOCKET_FAMILY_IPV4);
+
+    address = g_inet_address_new_from_string(bind_address);
+    if (address == NULL)
+        g_set_error(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT,
+                    "bind_address '%s' is neither an IP address nor "
+                    "\"localhost\" (\"0.0.0.0\" is every interface)",
+                    bind_address);
+    return address;
+}

@@ -8,8 +8,10 @@
  */
 
 #include "libreclaw.h"
+#include "util/lc-guarded-file.h"
 #include "util/lc-source.h"
 #include "session/lc-session-manager-private.h"
+#include "session/lc-session-private.h"
 #include <yaml-glib.h>
 #include <glib/gstdio.h>
 #include <stdlib.h>
@@ -41,6 +43,7 @@ typedef struct {
     gchar  *prompt_preview;
     gint64  created_at;
     gint64  closed_at;
+    gchar   *ai_logins;       /* nullable, LcDbSession.ai_logins */
 } LcArchivedSession;
 
 static LcArchivedSession *
@@ -49,7 +52,8 @@ lc_archived_session_new(
     const gchar *ai_session_id,
     const gchar *prompt_preview,
     gint64       created_at,
-    gint64       closed_at
+    gint64       closed_at,
+    const gchar *ai_logins
 ){
     LcArchivedSession *a;
 
@@ -59,6 +63,7 @@ lc_archived_session_new(
     a->prompt_preview = g_strdup(prompt_preview);
     a->created_at     = created_at;
     a->closed_at      = closed_at;
+    a->ai_logins      = g_strdup(ai_logins);
 
     return a;
 }
@@ -72,6 +77,7 @@ lc_archived_session_free(LcArchivedSession *a)
     g_free(a->key);
     g_free(a->ai_session_id);
     g_free(a->prompt_preview);
+    g_free(a->ai_logins);
     g_slice_free(LcArchivedSession, a);
 }
 
@@ -95,6 +101,7 @@ struct _LcSessionManager
                                       * the LcSession default */
     LcDatabase     *database;         /* optional SQLite backend */
     guint           reap_timer_id;
+    gboolean        stopped;          /* lc_session_manager_stop_turns() */
 
     /*
      * The session limit (Since 0.30.13).  A full table used to refuse the
@@ -683,6 +690,7 @@ session_park(
                                 lc_session_get_prompt_preview(session),
                                 lc_session_get_created_at(session));
         row->last_activity = activity;
+        row->ai_logins = lc_session_dup_logins(session);
         g_hash_table_replace(self->parked, g_strdup(session_key),
             lc_parked_new(row, activity, ++self->park_clock));
     }
@@ -693,7 +701,8 @@ static void
 session_apply_row(LcSession *session, const LcDbSession *row)
 {
     if (row->ai_session_id != NULL && row->ai_session_id[0] != '\0')
-        lc_session_set_ai_session_id(session, row->ai_session_id);
+        lc_session_restore_ai_session_id(session, row->ai_session_id,
+                                         row->ai_logins);
     if (row->sender != NULL && row->sender[0] != '\0')
         lc_session_set_sender(session, row->sender);
     if (row->channel != NULL && row->channel[0] != '\0')
@@ -914,6 +923,9 @@ session_create(LcSessionManager *self, const gchar *session_key)
     if (self->watchdog_timeout_s >= 0)
         lc_session_set_watchdog_timeout(session,
                                         (guint)self->watchdog_timeout_s);
+
+    if (self->stopped)
+        lc_session_stop_turns(session);
 
     /* The conversation this key was parked with, if it was */
     row = parked_row(self->parked, session_key);
@@ -1842,7 +1854,7 @@ lc_session_manager_fork(
         return FALSE;
     }
 
-    if (!found || cli_session_id == NULL || cli_session_id[0] == '\0') {
+    if (!found || !ai_cli_session_id_is_valid(cli_session_id)) {
         if (reason != NULL)
             *reason = LC_SESSION_FORK_NO_RECORD;
         return FALSE;
@@ -2320,6 +2332,7 @@ session_rows(LcSessionManager *self)
                 lc_session_get_prompt_preview(session),
                 lc_session_get_created_at(session));
             row->last_activity = lc_session_get_last_activity(session);
+            row->ai_logins = lc_session_dup_logins(session);
             g_ptr_array_add(rows, row);
         }
     }
@@ -2608,7 +2621,9 @@ save_one_session_row(LcDatabase *database, LcDbSession *row,
             row->session_key, row->ai_session_id,
             row->sender, row->channel, row->room,
             row->prompt_preview, row->created_at,
-            row->last_activity, generation, error);
+            row->last_activity, generation, error) &&
+        lc_database_set_session_logins(database, row->session_key,
+            row->ai_session_id, row->ai_logins, error);
 }
 
 static GPtrArray *
@@ -2621,14 +2636,16 @@ archive_rows_copy(LcSessionManager *self)
         (GDestroyNotify)lc_db_archived_session_free);
 
     for (ai = 0; ai < self->session_archive->len; ai++) {
-        LcArchivedSession *a;
+        LcArchivedSession   *a;
+        LcDbArchivedSession *row;
 
         a = (LcArchivedSession *)g_ptr_array_index(
             self->session_archive, ai);
-        g_ptr_array_add(rows,
-            lc_db_archived_session_new(
-                a->key, a->ai_session_id, a->prompt_preview,
-                a->created_at, a->closed_at));
+        row = lc_db_archived_session_new(a->key, a->ai_session_id,
+                                         a->prompt_preview, a->created_at,
+                                         a->closed_at);
+        row->ai_logins = g_strdup(a->ai_logins);
+        g_ptr_array_add(rows, row);
     }
 
     return rows;
@@ -2721,7 +2738,7 @@ store_parse_yaml(const gchar *filepath,
     guint        count;
 
     parser = yaml_parser_new();
-    if (!yaml_parser_load_from_file(parser, filepath, &local_error)) {
+    if (!lc_guarded_yaml_load(parser, filepath, &local_error)) {
         g_object_unref(parser);
         g_propagate_error(error, local_error);
         return FALSE;
@@ -2773,6 +2790,8 @@ store_parse_yaml(const gchar *filepath,
                 if (yaml_mapping_has_member(entry, "last_activity"))
                     row->last_activity = yaml_mapping_get_int_member(
                         entry, "last_activity");
+                row->ai_logins = g_strdup(
+                    yaml_mapping_get_string_member(entry, "ai_logins"));
             }
 
             if (row != NULL)
@@ -2798,6 +2817,7 @@ store_parse_yaml(const gchar *filepath,
                 YamlMapping *ae;
                 const gchar *akey;
                 const gchar *asid;
+                LcDbArchivedSession *arow;
 
                 elem = yaml_sequence_get_element(archive_seq, ac);
                 if (elem == NULL ||
@@ -2810,16 +2830,16 @@ store_parse_yaml(const gchar *filepath,
                 if (akey == NULL || asid == NULL)
                     continue;
 
-                g_ptr_array_add(archived,
-                    lc_db_archived_session_new(
-                        akey, asid,
-                        yaml_mapping_get_string_member(ae, "prompt_preview"),
-                        yaml_mapping_has_member(ae, "created_at")
-                            ? yaml_mapping_get_int_member(ae, "created_at")
-                            : 0,
-                        yaml_mapping_has_member(ae, "closed_at")
-                            ? yaml_mapping_get_int_member(ae, "closed_at")
-                            : 0));
+                arow = lc_db_archived_session_new(
+                    akey, asid,
+                    yaml_mapping_get_string_member(ae, "prompt_preview"),
+                    yaml_mapping_has_member(ae, "created_at")
+                        ? yaml_mapping_get_int_member(ae, "created_at") : 0,
+                    yaml_mapping_has_member(ae, "closed_at")
+                        ? yaml_mapping_get_int_member(ae, "closed_at") : 0);
+                arow->ai_logins = g_strdup(
+                    yaml_mapping_get_string_member(ae, "ai_logins"));
+                g_ptr_array_add(archived, arow);
             }
         }
     }
@@ -2889,7 +2909,7 @@ store_fill_load(LoadResult  *result,
 
         if (allow_yaml_migrate && rows->len == 0 &&
             yaml_path != NULL &&
-            g_file_test(yaml_path, G_FILE_TEST_EXISTS))
+            lc_guarded_exists(yaml_path))
         {
             gboolean parsed;
 
@@ -2927,7 +2947,7 @@ store_fill_load(LoadResult  *result,
 
     if (yaml_path == NULL)
         return TRUE;
-    if (!g_file_test(yaml_path, G_FILE_TEST_EXISTS))
+    if (!lc_guarded_exists(yaml_path))
         return TRUE;
 
     result->origin = g_strdup(yaml_path);
@@ -2986,10 +3006,13 @@ session_apply_load_result(LcSessionManager *self, LoadResult *result)
             LcDbArchivedSession *a;
 
             a = (LcDbArchivedSession *)g_ptr_array_index(result->archived, i);
+            /* An id that was refused leaves nothing to go back to. */
+            if (a->ai_session_id == NULL)
+                continue;
             g_ptr_array_add(self->session_archive,
                 lc_archived_session_new(
                     a->key, a->ai_session_id, a->prompt_preview,
-                    a->created_at, a->closed_at));
+                    a->created_at, a->closed_at, a->ai_logins));
         }
     }
 
@@ -3259,7 +3282,7 @@ write_sessions_yaml(const gchar *dir,
     g_autofree gchar *filepath = NULL;
     gboolean          ret;
 
-    if (g_mkdir_with_parents(dir, 0755) != 0) {
+    if (lc_guarded_mkdir(dir, 0755) != 0) {
         g_set_error(error, LC_ERROR, LC_ERROR_CONFIG_IO,
                     "Failed to create persist directory: %s", dir);
         return FALSE;
@@ -3299,6 +3322,9 @@ write_sessions_yaml(const gchar *dir,
         if (row->last_activity > 0)
             yaml_mapping_set_int_member(entry, "last_activity",
                                         row->last_activity);
+        if (row->ai_logins != NULL)
+            yaml_mapping_set_string_member(entry, "ai_logins",
+                                           row->ai_logins);
 
         yaml_mapping_set_mapping_member(sessions_map, row->session_key,
                                          entry);
@@ -3333,6 +3359,9 @@ write_sessions_yaml(const gchar *dir,
             if (a->closed_at > 0)
                 yaml_mapping_set_int_member(ae, "closed_at",
                                              a->closed_at);
+            if (a->ai_logins != NULL)
+                yaml_mapping_set_string_member(ae, "ai_logins",
+                                               a->ai_logins);
 
             ae_node = yaml_node_new_mapping(ae);
             yaml_sequence_add_element(archive_seq, ae_node);
@@ -3354,7 +3383,7 @@ write_sessions_yaml(const gchar *dir,
     yaml_generator_set_document(gen, doc);
 
     filepath = g_build_filename(dir, SESSION_PERSIST_FILENAME, NULL);
-    ret = yaml_generator_to_file(gen, filepath, error);
+    ret = lc_guarded_yaml_save(gen, filepath, error);
 
     g_object_unref(gen);
     g_object_unref(doc);
@@ -3614,7 +3643,7 @@ store_do_rename(StoreJob *job)
     if (g_task_return_error_if_cancelled(job->task))
         return;
 
-    if (g_rename(job->rename_from, job->rename_to) == 0)
+    if (lc_guarded_rename(job->rename_from, job->rename_to) == 0)
         ok = TRUE;
     else
         g_set_error(&error, LC_ERROR, LC_ERROR_CONFIG_IO,
@@ -4504,6 +4533,7 @@ lc_session_manager_archive_session(
 ){
     LcSession   *session;
     const gchar *sid;
+    g_autofree gchar *logins = NULL;
 
     g_return_if_fail(LC_IS_SESSION_MANAGER(self));
     g_return_if_fail(session_key != NULL);
@@ -4523,7 +4553,8 @@ lc_session_manager_archive_session(
         g_ptr_array_add(self->session_archive,
             lc_archived_session_new(
                 session_key, row->ai_session_id, row->prompt_preview,
-                row->created_at, g_get_real_time() / G_USEC_PER_SEC));
+                row->created_at, g_get_real_time() / G_USEC_PER_SEC,
+                row->ai_logins));
         g_info("Session '%s': archived parked AI session '%s'",
                session_key, row->ai_session_id);
         g_hash_table_remove(self->parked, session_key);
@@ -4532,16 +4563,18 @@ lc_session_manager_archive_session(
         return;
     }
 
-    sid = lc_session_get_ai_session_id(session);
+    /* The agent's own conversation, whichever CLI took the last turn. */
+    sid = lc_session_get_persistent_session_id(session);
     if (sid == NULL || sid[0] == '\0')
         return;
 
+    logins = lc_session_dup_logins(session);
     g_ptr_array_add(self->session_archive,
         lc_archived_session_new(
             session_key, sid,
             lc_session_get_prompt_preview(session),
             lc_session_get_created_at(session),
-            g_get_real_time() / G_USEC_PER_SEC));
+            g_get_real_time() / G_USEC_PER_SEC, logins));
 
     /*
      * Log before the clear.  set_ai_session_id() frees the string
@@ -4591,19 +4624,22 @@ lc_session_manager_restore_archived(
             {
                 const gchar *current_sid;
 
-                current_sid = lc_session_get_ai_session_id(session);
+                current_sid = lc_session_get_persistent_session_id(session);
                 if (current_sid != NULL && current_sid[0] != '\0') {
+                    g_autofree gchar *logins = lc_session_dup_logins(session);
+
                     g_ptr_array_add(self->session_archive,
                         lc_archived_session_new(
                             session_key, current_sid,
                             lc_session_get_prompt_preview(session),
                             lc_session_get_created_at(session),
-                            g_get_real_time() / G_USEC_PER_SEC));
+                            g_get_real_time() / G_USEC_PER_SEC, logins));
                 }
             }
 
             /* Restore archived into active */
-            lc_session_set_ai_session_id(session, a->ai_session_id);
+            lc_session_restore_ai_session_id(session, a->ai_session_id,
+                                             a->ai_logins);
             lc_session_set_prompt_preview(session, a->prompt_preview);
             lc_session_set_created_at(session, a->created_at);
 
@@ -4857,4 +4893,65 @@ lc_session_manager_hold_to_json(LcSessionManager *self)
 
     return lc_failover_held_to_json(self->held_reason, self->held_reset,
                                     self->held_message);
+}
+
+GPtrArray *
+lc_session_manager_dup_sessions(LcSessionManager *self)
+{
+    GPtrArray *sessions = g_ptr_array_new_with_free_func(g_object_unref);
+    GHashTableIter iter;
+    gpointer value;
+
+    g_return_val_if_fail(LC_IS_SESSION_MANAGER(self), sessions);
+
+    g_hash_table_iter_init(&iter, self->sessions);
+    while (g_hash_table_iter_next(&iter, NULL, &value))
+        g_ptr_array_add(sessions, g_object_ref(value));
+    return sessions;
+}
+
+void
+lc_session_manager_close(LcSessionManager *self)
+{
+    g_autoptr(GPtrArray) sessions = NULL;
+    guint i;
+
+    g_return_if_fail(LC_IS_SESSION_MANAGER(self));
+
+    /* A copy: an answer given here may add or remove a session. */
+    self->stopped = TRUE;
+    sessions = lc_session_manager_dup_sessions(self);
+    for (i = 0; i < sessions->len; i++)
+        lc_session_close(g_ptr_array_index(sessions, i));
+}
+
+gboolean
+lc_session_manager_wait_turns(GPtrArray *sessions, gint64 end_time)
+{
+    gboolean ended = TRUE;
+    guint i;
+
+    for (i = 0; i < sessions->len; i++)
+        ended = lc_session_wait_worker(g_ptr_array_index(sessions, i),
+                                       end_time) && ended;
+    return ended;
+}
+
+gboolean
+lc_session_manager_stop_turns(LcSessionManager *self, guint timeout_ms)
+{
+    g_autoptr(GPtrArray) sessions = NULL;
+    guint i;
+
+    g_return_val_if_fail(LC_IS_SESSION_MANAGER(self), FALSE);
+
+    /* All of them first, so they end side by side and not in a row. */
+    self->stopped = TRUE;
+    sessions = lc_session_manager_dup_sessions(self);
+    for (i = 0; i < sessions->len; i++)
+        lc_session_stop_turns(g_ptr_array_index(sessions, i));
+
+    return lc_session_manager_wait_turns(sessions,
+        g_get_monotonic_time() +
+        (gint64)timeout_ms * G_TIME_SPAN_MILLISECOND);
 }

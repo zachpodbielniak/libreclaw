@@ -8,10 +8,12 @@
  */
 
 #include "libreclaw.h"
+#include "util/lc-guarded-file.h"
 #include "api/lc-api-key-private.h"
 #include "api/lc-api-server-private.h"
 #include "util/lc-source.h"
 #include "util/lc-secret.h"
+#include "util/lc-http.h"
 
 #include <libsoup/soup.h>
 #include <json-glib/json-glib.h>
@@ -98,7 +100,7 @@ struct _LcApiServer {
     gulong            sse_msg_handler_id;
 
     /* Bind address (owned) — used to gate unauthenticated SSE */
-    gchar            *bind_address;
+    gboolean          bound_loopback;   /* the address listened on is one */
 };
 
 G_DEFINE_FINAL_TYPE(LcApiServer, lc_api_server, G_TYPE_OBJECT)
@@ -4416,7 +4418,7 @@ handle_api_v1_dispatch(SoupServer        *server,
 
     /*
      * GET /api/v1/events (SSE stream).
-     * When bound to localhost/127.0.0.1, allow unauthenticated access
+     * When bound to a loopback address, allow unauthenticated access
      * (EventSource cannot send custom headers).  On non-localhost binds,
      * require a valid API token via ?token= query parameter.
      */
@@ -4426,10 +4428,6 @@ handle_api_v1_dispatch(SoupServer        *server,
             soup_server_message_get_request_headers(msg), "Origin");
         const gchar *allow_origin = NULL;
         const LcApiKey *sse_ak;
-        gboolean is_localhost = (self->bind_address != NULL &&
-            (g_str_equal(self->bind_address, "127.0.0.1") ||
-             g_str_equal(self->bind_address, "::1") ||
-             g_str_equal(self->bind_address, "localhost")));
 
         /*
          * A key opens the stream from anywhere, any page included: the
@@ -4483,11 +4481,22 @@ handle_api_v1_dispatch(SoupServer        *server,
                 return;
             }
             allow_origin = "*";
-        } else if (!is_localhost) {
+        } else if (!self->bound_loopback) {
             send_json_error(msg, 401,
                 "SSE requires ?token= on non-localhost binds");
             set_response_request_id(msg, request_id);
             audit_api_request(self, NULL, sub, method, 401, request_id);
+            return;
+        } else if (!lc_http_host_is_literal(soup_message_headers_get_one(
+                       soup_server_message_get_request_headers(msg),
+                       "Host"))) {
+            /* A page elsewhere whose name now resolves here: same-origin
+             * to its browser, so a GET of its carries no Origin. */
+            send_json_error(msg, 403,
+                "SSE without a key is for a Host that is localhost or an IP "
+                "address; pass ?token=");
+            set_response_request_id(msg, request_id);
+            audit_api_request(self, NULL, sub, method, 403, request_id);
             return;
         } else if (origin != NULL) {
             if (!origin_is_local(origin)) {
@@ -5062,7 +5071,7 @@ lc_api_server_load_credentials(LcApiServer *self,
     }
 
     parser = yaml_parser_new();
-    if (!yaml_parser_load_from_file(parser, path, error))
+    if (!lc_guarded_yaml_load(parser, path, error))
         return FALSE;
 
     document = yaml_parser_dup_document(parser, 0);
@@ -5398,7 +5407,6 @@ lc_api_server_dispose(GObject *object)
     g_clear_pointer(&self->sse_clients, g_ptr_array_unref);
     g_clear_pointer(&self->scheduled_sends, g_hash_table_unref);
     g_clear_pointer(&self->endpoint_counts, g_hash_table_unref);
-    g_clear_pointer(&self->bind_address, g_free);
     g_clear_pointer(&self->bridge_registry, lc_bridge_tool_registry_unref);
     g_clear_object(&self->router);
 
@@ -5464,15 +5472,19 @@ lc_api_server_start(LcApiServer *self,
 {
     GInetAddress   *addr;
     GSocketAddress *sockaddr;
+    g_autofree gchar *text = NULL;
     gboolean        ok;
 
     g_return_val_if_fail(LC_IS_API_SERVER(self), FALSE);
     g_return_val_if_fail(!self->running, FALSE);
 
-    self->server = soup_server_new(NULL, NULL);
+    addr = lc_http_bind_address_new(bind_address, error);
+    if (addr == NULL)
+        return FALSE;
+    text = g_inet_address_to_string(addr);
+    self->bound_loopback = g_inet_address_get_is_loopback(addr);
 
-    g_free(self->bind_address);
-    self->bind_address = g_strdup(bind_address ? bind_address : "127.0.0.1");
+    self->server = soup_server_new(NULL, NULL);
 
     /* Register handlers */
     soup_server_add_handler(self->server, "/health",
@@ -5485,11 +5497,6 @@ lc_api_server_start(LcApiServer *self,
                                   handle_api_v1_early, self, NULL);
 
     /* Listen */
-    addr = g_inet_address_new_from_string(
-        bind_address ? bind_address : "127.0.0.1");
-    if (addr == NULL)
-        addr = g_inet_address_new_any(G_SOCKET_FAMILY_IPV4);
-
     sockaddr = g_inet_socket_address_new(addr, (guint16)port);
     g_object_unref(addr);
 
@@ -5509,8 +5516,7 @@ lc_api_server_start(LcApiServer *self,
     }
 
     self->running = TRUE;
-    g_info("API server listening on %s:%u",
-           bind_address ? bind_address : "127.0.0.1", port);
+    g_info("API server listening on %s:%u", text, port);
 
     return TRUE;
 }
@@ -5598,4 +5604,11 @@ lc_api_server_test_set_max_sse_clients(
 ){
     g_return_if_fail(LC_IS_API_SERVER(self));
     self->max_sse_clients = max_clients;
+}
+
+gpointer
+lc_api_server_test_get_server(LcApiServer *self)
+{
+    g_return_val_if_fail(LC_IS_API_SERVER(self), NULL);
+    return self->server;
 }

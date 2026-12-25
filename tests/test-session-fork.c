@@ -319,11 +319,11 @@ record_of(Fixture *fx, const gchar *key, const gchar *message_id,
     return sid;
 }
 
-/* "--resume <sid>" as the stand-in logs it */
+/* "--resume=<sid>" as the stand-in logs it */
 static gchar *
 resume_of(const gchar *sid)
 {
-    return g_strdup_printf("--resume %s ", sid);
+    return g_strdup_printf("--resume=%s ", sid);
 }
 
 /* Does @argv resume exactly @sid (followed by a space or the end)? */
@@ -601,6 +601,105 @@ test_fork_retried_after_failure(gconstpointer data)
     g_assert_true(resumes(argv, sid1));
     g_assert_true(forks(argv));
     g_assert_true(g_str_has_prefix(lc_session_get_ai_session_id(f1), "f-"));
+
+    fixture_close(&fx);
+}
+
+/*
+ * The fork's first turn is refused on a usage limit and a fallback on
+ * another login answers it.  The source's id does not become the fork's:
+ * the seed is still there, and back on the primary the next turn forks.
+ * It used to resume the source without the flag, so the two conversations
+ * were one.  Nor does a model change between the two turns lose the flag.
+ */
+static void
+test_fork_after_failover(gconstpointer data)
+{
+    Fixture fx;
+    g_autoptr(LcFailoverEntry) primary = NULL;
+    g_autoptr(LcFailoverEntry) fallback = NULL;
+    g_autoptr(LcFailover) failover = NULL;
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *alt = NULL;
+    g_autofree gchar *sid1 = NULL;
+    g_autofree gchar *argv = NULL;
+    const gchar *reason = NULL;
+    LcSession *a;
+    LcSession *f1;
+
+    if (!fixture_open(&fx, data))
+        return;
+
+    a = lc_session_manager_get_or_create(fx.mgr, KEY_A);
+    g_free(run_ok(&fx, a, "m-1"));
+    sid1 = g_strdup(lc_session_get_ai_session_id(a));
+
+    alt = g_build_filename(fx.dir, "alt", NULL);
+    g_assert_cmpint(g_mkdir(alt, 0700), ==, 0);
+    primary = lc_failover_entry_new("claude-code", "sonnet", NULL, FALSE);
+    fallback = lc_failover_entry_new("claude-code", "sonnet", alt, TRUE);
+    failover = lc_failover_new(primary);
+    g_assert_true(lc_failover_add_fallback(failover, fallback, &error));
+    g_assert_no_error(error);
+    lc_session_manager_set_failover(fx.mgr, failover);
+
+    g_assert_true(lc_session_manager_fork(fx.mgr, KEY_A, "m-1", KEY_F1,
+                                          NULL, NULL, &reason, &error));
+    f1 = lc_session_manager_get(fx.mgr, KEY_F1);
+
+    set_flag(&fx, "limited", TRUE);
+    g_free(run_ok(&fx, f1, "f1-m-1"));
+    set_flag(&fx, "limited", FALSE);
+    g_assert_cmpint(lc_session_get_failover_index(f1), ==, 1);
+    g_assert_true(lc_session_has_fork_seed(f1));
+    g_assert_null(lc_session_get_persistent_session_id(f1));
+
+    /* The hold ends: the primary takes the next turn. */
+    lc_failover_note_success(failover, 0);
+    argv = run_ok(&fx, f1, "f1-m-2");
+    g_assert_cmpint(lc_session_get_failover_index(f1), ==, 0);
+    g_assert_true(resumes(argv, sid1));
+    g_assert_true(forks(argv));
+    g_assert_true(g_str_has_prefix(lc_session_get_ai_session_id(f1), "f-"));
+
+    fixture_close(&fx);
+}
+
+/*
+ * The same for a client replaced within one login, by a change of model
+ * after a fork turn that failed.
+ */
+static void
+test_fork_after_model_change(gconstpointer data)
+{
+    Fixture fx;
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *sid1 = NULL;
+    g_autofree gchar *argv = NULL;
+    const gchar *reason = NULL;
+    gboolean answered = TRUE;
+    LcSession *a;
+    LcSession *f1;
+
+    if (!fixture_open(&fx, data))
+        return;
+
+    a = lc_session_manager_get_or_create(fx.mgr, KEY_A);
+    g_free(run_ok(&fx, a, "m-1"));
+    sid1 = g_strdup(lc_session_get_ai_session_id(a));
+    g_assert_true(lc_session_manager_fork(fx.mgr, KEY_A, "m-1", KEY_F1,
+                                          NULL, NULL, &reason, &error));
+    f1 = lc_session_manager_get(fx.mgr, KEY_F1);
+
+    set_flag(&fx, "fail", TRUE);
+    g_free(run_turn(&fx, f1, "f1-m-1", &answered));
+    set_flag(&fx, "fail", FALSE);
+    g_assert_false(answered);
+
+    lc_session_swap_cli_client(f1, "opus", "claude-code");
+    argv = run_ok(&fx, f1, "f1-m-2");
+    g_assert_true(resumes(argv, sid1));
+    g_assert_true(forks(argv));
 
     fixture_close(&fx);
 }
@@ -907,6 +1006,16 @@ main(int argc, char *argv[])
         g_test_add_data_func(retried, backends[i],
                              test_fork_retried_after_failure);
         g_test_add_data_func(parked, backends[i], test_fork_survives_parking);
+        {
+            g_autofree gchar *over = g_strdup_printf(
+                "/session-fork/%s/after-failover", backends[i]);
+            g_autofree gchar *model = g_strdup_printf(
+                "/session-fork/%s/after-model-change", backends[i]);
+
+            g_test_add_data_func(over, backends[i], test_fork_after_failover);
+            g_test_add_data_func(model, backends[i],
+                                 test_fork_after_model_change);
+        }
         g_test_add_data_func(unavailable, backends[i], test_fork_unavailable);
         g_test_add_data_func(prune, backends[i], test_prune_and_drop);
     }

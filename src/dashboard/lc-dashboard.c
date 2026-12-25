@@ -10,6 +10,7 @@
 #include "libreclaw.h"
 #include "lc-dashboard-pages.h"
 #include "util/lc-spawn.h"
+#include "util/lc-http.h"
 #include "util/lc-secret.h"
 
 #include <libsoup/soup.h>
@@ -261,27 +262,6 @@ parse_request_body(SoupServerMessage *msg)
 #define DASH_BODY_TOO_LARGE_KEY  "lc-dash-body-too-large"
 #define DASH_BODY_SEEN_KEY       "lc-dash-body-seen"
 
-/* The host part of a Host header value, lowercased; NULL if malformed. */
-static gchar *
-host_name_of(const gchar *host)
-{
-    const gchar *end;
-
-    if (host == NULL || *host == '\0')
-        return NULL;
-    if (host[0] == '[') {
-        end = strchr(host, ']');
-        if (end == NULL || (end[1] != '\0' && end[1] != ':'))
-            return NULL;
-        return g_ascii_strdown(host + 1, end - host - 1);
-    }
-    end = strchr(host, ':');
-    /* More than one colon without brackets is not a Host value. */
-    if (end != NULL && strchr(end + 1, ':') != NULL)
-        return NULL;
-    return g_ascii_strdown(host, end != NULL ? end - host : -1);
-}
-
 static gboolean
 host_allowed(
     LcDashboard       *self,
@@ -289,12 +269,12 @@ host_allowed(
 ){
     const gchar *host = soup_message_headers_get_one(
         soup_server_message_get_request_headers(msg), "Host");
-    g_autofree gchar *name = host_name_of(host);
+    g_autofree gchar *name = lc_http_host_name(host);
     guint i;
 
     if (name == NULL)
         return FALSE;
-    if (g_hostname_is_ip_address(name) || g_strcmp0(name, "localhost") == 0)
+    if (lc_http_host_is_literal(host))
         return TRUE;
     for (i = 0; self->allowed_hosts != NULL && self->allowed_hosts[i] != NULL;
          i++)
@@ -371,6 +351,19 @@ dashboard_early(
     (void)server;
     (void)path;
     (void)query;
+
+    /*
+     * No page may be put in a frame, by anybody: a click on one that is
+     * drawn unseen over another site's button is this page's own, token
+     * and all, so the write gate would take it.  Set before the first
+     * refusal, so that every answer carries it.
+     */
+    soup_message_headers_replace(
+        soup_server_message_get_response_headers(msg),
+        "X-Frame-Options", "DENY");
+    soup_message_headers_replace(
+        soup_server_message_get_response_headers(msg),
+        "Content-Security-Policy", "frame-ancestors 'none'");
 
     if (!host_allowed(self, msg)) {
         send_json_error(msg, 403, "Host not allowed; add it to "
@@ -501,15 +494,7 @@ add_claude_dir(
         (type != NULL && !g_str_has_prefix(type, "claude")))
         return;
 
-    if (config_dir[0] == '~' &&
-        (config_dir[1] == '/' || config_dir[1] == '\0')) {
-        g_autofree gchar *path = g_build_filename(g_get_home_dir(),
-                                                  config_dir + 1, NULL);
-
-        g_strv_builder_add(dirs, path);
-    } else {
-        g_strv_builder_add(dirs, config_dir);
-    }
+    g_strv_builder_add(dirs, config_dir);
 }
 
 /*
@@ -574,8 +559,8 @@ load_conversation_history(const gchar         *workspace,
     gchar *result;
     guint i;
 
-    if (workspace == NULL || ai_session_id == NULL ||
-        ai_session_id[0] == '\0')
+    /* The id names a file here, so only one that is an id is looked up. */
+    if (workspace == NULL || !ai_cli_session_id_is_valid(ai_session_id))
     {
         return g_strdup("[]");
     }
@@ -2380,10 +2365,12 @@ lc_dashboard_start(LcDashboard *self,
         g_autoptr(GSocketAddress) addr = NULL;
         g_autoptr(GInetAddress) inet_addr = NULL;
 
-        inet_addr = g_inet_address_new_from_string(bind_address);
+        g_autoptr(GError) local = NULL;
+
+        inet_addr = lc_http_bind_address_new(bind_address, &local);
         if (inet_addr == NULL) {
-            g_set_error(error, LC_ERROR, LC_ERROR_CONFIG_INVALID,
-                        "Invalid bind address: %s", bind_address);
+            g_set_error_literal(error, LC_ERROR, LC_ERROR_CONFIG_INVALID,
+                                local->message);
             g_clear_object(&self->server);
             return FALSE;
         }

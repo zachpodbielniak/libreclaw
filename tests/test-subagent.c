@@ -886,6 +886,53 @@ test_max_concurrent_jobs(Fixture       *f,
     g_assert_error(err, LC_SUBAGENT_ERROR, LC_SUBAGENT_ERROR_LIMIT);
 }
 
+/*
+ * A finished prompt job leaves <id>.usage.json beside its state, and that
+ * is not a job: with a limit of 2, one after another may run for ever, and
+ * the list names each once.
+ */
+static void
+test_finished_prompt_jobs_free_the_limit(Fixture       *f,
+                                         gconstpointer  user_data)
+{
+    g_autoptr(LcSubagent) agent = NULL;
+    g_autoptr(GError) err = NULL;
+    g_autoptr(GPtrArray) ids = NULL;
+    g_autofree gchar *worker = g_build_filename(f->state_dir, "worker", NULL);
+    guint i;
+
+    (void)user_data;
+
+    /* Writes the usage file it was told to, as the real worker does. */
+    g_assert_true(g_file_set_contents(worker,
+        "#!/bin/sh\n"
+        "while [ $# -gt 0 ]; do\n"
+        "  case $1 in --usage-file) echo '{}' > \"$2\"; shift;; esac\n"
+        "  shift\n"
+        "done\n", -1, NULL));
+    g_assert_cmpint(g_chmod(worker, 0700), ==, 0);
+    g_setenv("LIBRECLAW_SUBAGENT_WORKER", worker, TRUE);
+
+    agent = lc_subagent_new(TRUE, f->state_dir, 2);
+    for (i = 0; i < 4; i++) {
+        g_autofree gchar *id = lc_subagent_dispatch_prompt(
+            agent, "hi", "m", NULL, NULL, NULL, NULL, NULL, FALSE, &err);
+        g_autofree gchar *usage = NULL;
+
+        g_assert_no_error(err);
+        wait_terminal(agent, id, 5000);
+        usage = g_strdup_printf("%s/jobs/%s.usage.json", f->state_dir, id);
+        g_assert_true(g_file_test(usage, G_FILE_TEST_EXISTS));
+    }
+
+    ids = lc_subagent_list(agent, &err);
+    g_assert_no_error(err);
+    g_assert_cmpuint(ids->len, ==, 4);
+    for (i = 0; i < ids->len; i++)
+        g_assert_null(strchr(g_ptr_array_index(ids, i), '.'));
+    g_unsetenv("LIBRECLAW_SUBAGENT_WORKER");
+}
+
 static void
 test_dispatch_rejects_empty_command(Fixture       *f,
                                     gconstpointer  user_data)
@@ -1011,6 +1058,58 @@ test_status_to_string(void)
 }
 
 /* state_dir with a single quote must not break the worker wrapper. */
+/*
+ * The worker writes its exit code on its own, after the job: a link put
+ * under either name of that file is replaced, and what it leads to is not
+ * touched.  The job itself has neither descriptor.
+ */
+static void
+test_done_file_is_not_followed(Fixture       *f,
+                               gconstpointer  user_data)
+{
+    static const gchar * const suffixes[] = { "done", "done.tmp" };
+    g_autofree gchar *target = g_strdup_printf("%s/target", f->state_dir);
+    guint i;
+
+    (void)user_data;
+    for (i = 0; i < G_N_ELEMENTS(suffixes); i++) {
+        g_autoptr(LcSubagent) agent = lc_subagent_new(TRUE, f->state_dir, 0);
+        g_autoptr(GError) err = NULL;
+        g_autofree gchar *go = g_strdup_printf("%s/go%u", f->state_dir, i);
+        g_autofree gchar *command = g_strdup_printf(
+            "ls /proc/self/fd/3 /proc/self/fd/4 2>/dev/null | wc -l; "
+            "while [ ! -e '%s' ]; do sleep 0.05; done; exit 7", go);
+        g_autofree gchar *job_id = NULL;
+        g_autofree gchar *planted = NULL;
+        g_autofree gchar *text = NULL;
+        g_autofree gchar *out = NULL;
+        gint exit_code = -1;
+        LcSubagentStatus status;
+
+        g_assert_true(g_file_set_contents(target, "kept", -1, NULL));
+        job_id = lc_subagent_dispatch(agent, command, &err);
+        g_assert_no_error(err);
+        planted = g_strdup_printf("%s/jobs/%s.%s", f->state_dir, job_id,
+                                  suffixes[i]);
+        g_unlink(planted);
+        g_assert_cmpint(symlink(target, planted), ==, 0);
+        g_assert_true(g_file_set_contents(go, "", 0, NULL));
+
+        status = wait_terminal(agent, job_id, 5000);
+        g_assert_true(g_file_get_contents(target, &text, NULL, NULL));
+        g_assert_cmpstr(text, ==, "kept");
+        if (i == 0) {
+            g_assert_cmpint(status, ==, LC_SUBAGENT_STATUS_DONE);
+            g_assert_true(lc_subagent_exit_code(agent, job_id, &exit_code,
+                                                &err));
+            g_assert_cmpint(exit_code, ==, 7);
+            out = lc_subagent_result(agent, job_id, &err);
+            g_assert_no_error(err);
+            g_assert_true(g_str_has_prefix(out, "0"));
+        }
+    }
+}
+
 static void
 test_quote_in_state_dir(Fixture       *f,
                         gconstpointer  user_data)
@@ -2859,6 +2958,8 @@ main(int argc, char *argv[])
                fixture_setup, test_reap_respects_ttl, fixture_teardown);
     g_test_add("/subagent/max-concurrent-jobs", Fixture, NULL,
                fixture_setup, test_max_concurrent_jobs, fixture_teardown);
+    g_test_add("/subagent/finished-prompt-jobs-free-the-limit", Fixture, NULL,
+               fixture_setup, test_finished_prompt_jobs_free_the_limit, fixture_teardown);
     g_test_add("/subagent/dispatch-rejects-empty-command", Fixture, NULL,
                fixture_setup, test_dispatch_rejects_empty_command,
                fixture_teardown);
@@ -2868,6 +2969,9 @@ main(int argc, char *argv[])
     g_test_add("/subagent/dead-when-pid-vanishes", Fixture, NULL,
                fixture_setup, test_dead_when_pid_vanishes, fixture_teardown);
     g_test_add_func("/subagent/status-to-string", test_status_to_string);
+    g_test_add("/subagent/done-file-is-not-followed", Fixture, NULL,
+               fixture_setup, test_done_file_is_not_followed,
+               fixture_teardown);
     g_test_add("/subagent/quote-in-state-dir", Fixture, NULL,
                fixture_setup, test_quote_in_state_dir, fixture_teardown);
     g_test_add("/subagent/result-while-running", Fixture, NULL,

@@ -66,6 +66,20 @@ void lc_spawn_communicate_utf8_async(GSubprocessLauncher *launcher,
                                      gpointer             user_data);
 
 /*
+ * lc_spawn_source_launcher_new:
+ * @source_root: libreclaw's own checkout
+ *
+ * For !check-upgrade and !upgrade: git and make in @source_root, stdout and
+ * stderr in one pipe.  A host may have set GIT_DIR and the like for the
+ * agent's CLIs, which inherit them; here they would name another repository
+ * than the one this is about, so they are left out.
+ *
+ * Returns: (transfer full): the launcher
+ */
+G_GNUC_INTERNAL
+GSubprocessLauncher *lc_spawn_source_launcher_new(const gchar *source_root);
+
+/*
  * lc_spawn_test_set_stall_ms:
  * @ms: how long every spawn waits before it starts the child, 0 for not
  *

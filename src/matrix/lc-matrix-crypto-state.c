@@ -25,6 +25,7 @@
  */
 
 #include "matrix/lc-matrix-crypto-state.h"
+#include "util/lc-guarded-file.h"
 #include "matrix/lc-matrix-crypto-util.h"
 #include "matrix/lc-matrix-secret-store-file.h"
 #include "lc-error.h"
@@ -317,11 +318,11 @@ open_matrix_dir(
     gint agent_fd;
     gint matrix_fd;
 
-    if (g_mkdir_with_parents(state_dir, 0700) != 0) {
+    if (lc_guarded_mkdir(state_dir, 0700) != 0) {
         lc_matrix_set_errno_error(error, errno, "Cannot create the state directory");
         return -1;
     }
-    root_fd = open(state_dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    root_fd = lc_guarded_dir_fd(state_dir);
     if (root_fd < 0) {
         lc_matrix_set_errno_error(error, errno, "Cannot open the state directory");
         return -1;
@@ -1076,7 +1077,7 @@ lc_matrix_crypto_state_remove(
     local_error = NULL;
 
     /* walk down without following links; anything missing is already gone */
-    root_fd = open(state_dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    root_fd = lc_guarded_dir_fd(state_dir);
     if (root_fd < 0) {
         if (errno == ENOENT)
             return TRUE;

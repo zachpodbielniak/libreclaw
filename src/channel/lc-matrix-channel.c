@@ -8,12 +8,15 @@
  */
 
 #include "libreclaw.h"
+#include "util/lc-guarded-file.h"
 #include "channel/lc-matrix-channel-private.h"
 #include "channel/lc-mention-pill-private.h"
 #include "util/lc-source.h"
 #include "util/lc-http.h"
 #include "util/lc-text-transform.h"
 
+#include <fcntl.h>
+#include <gio/gunixoutputstream.h>
 #include <libsoup/soup.h>
 #include <json-glib/json-glib.h>
 #include <yaml-glib.h>
@@ -447,9 +450,9 @@ add_auth_headers(
 /* Writing it with g_file_set_contents() there would be synchronous file     */
 /* I/O on the main context, so it is written asynchronously instead:         */
 /*                                                                           */
-/*   - g_file_replace_contents_bytes_async() does the write on GIO's worker  */
-/*     threads, to a temporary file renamed over the old one, as             */
-/*     g_file_set_contents() did;                                            */
+/*   - lc_guarded_set_contents() does the write on a worker thread, to a     */
+/*     temporary file renamed over the old one, as g_file_set_contents()     */
+/*     did;                                                                  */
 /*   - at most one write is in flight; a newer token arriving meanwhile only */
 /*     replaces the one remembered as pending, and that one is written when  */
 /*     the current write completes -- so a burst of settles is at most two   */
@@ -464,7 +467,6 @@ add_auth_headers(
 
 struct _MatrixTokenWriter {
     gint      ref_count;   /* main thread only */
-    GFile    *file;
     gchar    *path;
     gboolean  in_flight;
     gchar    *pending;     /* newest token not yet started, or NULL */
@@ -479,7 +481,6 @@ token_writer_new(const gchar *path)
     writer = g_new0(MatrixTokenWriter, 1);
     writer->ref_count = 1;
     writer->path      = g_strdup(path);
-    writer->file      = g_file_new_for_path(path);
     return writer;
 }
 
@@ -496,7 +497,6 @@ token_writer_unref(MatrixTokenWriter *writer)
     if (writer == NULL || --writer->ref_count > 0)
         return;
 
-    g_object_unref(writer->file);
     g_free(writer->path);
     g_free(writer->pending);
     g_free(writer);
@@ -544,7 +544,9 @@ on_token_written(
     MatrixTokenWriter *writer = user_data;
     g_autoptr(GError)  error = NULL;
 
-    if (!g_file_replace_contents_finish(G_FILE(source), res, NULL, &error))
+    (void)source;
+
+    if (!g_task_propagate_boolean(G_TASK(res), &error))
         g_warning("matrix-channel: failed to persist sync token to '%s': %s",
                   writer->path, error->message);
 
@@ -553,6 +555,31 @@ on_token_written(
         token_writer_start(writer, g_steal_pointer(&writer->pending));
 
     token_writer_unref(writer);
+}
+
+/* The write itself, on a worker.  The path is the writer's, which is
+ * never changed and which on_token_written() releases. */
+static void
+token_write_thread(
+    GTask        *task,
+    gpointer      source,
+    gpointer      task_data,
+    GCancellable *cancellable
+){
+    GBytes *bytes = task_data;
+    const gchar *path = g_object_get_data(G_OBJECT(task), "path");
+    GError *error = NULL;
+    gconstpointer data;
+    gsize length = 0;
+
+    (void)source;
+    (void)cancellable;
+
+    data = g_bytes_get_data(bytes, &length);
+    if (lc_guarded_set_contents(path, data, (gssize)length, 0666, &error))
+        g_task_return_boolean(task, TRUE);
+    else
+        g_task_return_error(task, error);
 }
 
 /*
@@ -568,9 +595,12 @@ token_writer_begin(
     GBytes            *bytes
 ){
     /* Takes over a writer reference, released in on_token_written(). */
-    g_file_replace_contents_bytes_async(
-        writer->file, bytes, NULL, FALSE, G_FILE_CREATE_NONE,
-        NULL, on_token_written, writer);
+    g_autoptr(GTask) task = g_task_new(NULL, NULL, on_token_written, writer);
+
+    g_object_set_data(G_OBJECT(task), "path", writer->path);
+    g_task_set_task_data(task, g_bytes_ref(bytes),
+                         (GDestroyNotify)g_bytes_unref);
+    g_task_run_in_thread(task, token_write_thread);
 }
 
 static gboolean
@@ -821,7 +851,7 @@ read_access_token_from_file(
         const gchar *token;
 
         parser = yaml_parser_new();
-        if (!yaml_parser_load_from_file(parser, path, error))
+        if (!lc_guarded_yaml_load(parser, path, error))
             return NULL;
 
         document = yaml_parser_dup_document(parser, 0);
@@ -860,7 +890,8 @@ read_access_token_from_file(
         JsonObject *obj;
         const gchar *token;
 
-        if (!g_file_get_contents(path, &contents, &length, error))
+        if (!lc_guarded_get_contents(path, LC_GUARDED_TEXT_MAX, &contents,
+                                     &length, error))
             return NULL;
 
         parser = json_parser_new();
@@ -2610,8 +2641,8 @@ media_write_body(
     GCancellable  *cancellable,
     GError       **error
 ){
-    g_autoptr(GFile) out_file = NULL;
-    g_autoptr(GFileOutputStream) out_stream = NULL;
+    g_autoptr(GOutputStream) out_stream = NULL;
+    gint fd;
     goffset total_written = 0;
     guint8 buf[8192];
     gssize n;
@@ -2627,12 +2658,15 @@ media_write_body(
         return FALSE;
     }
 
-    out_file = g_file_new_for_path(dest_path);
-    out_stream = g_file_replace(out_file, NULL, FALSE,
-                                G_FILE_CREATE_PRIVATE,
-                                cancellable, error);
-    if (out_stream == NULL)
+    fd = lc_guarded_open(dest_path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (fd < 0) {
+        gint saved = errno;
+
+        g_set_error(error, G_IO_ERROR, (gint)g_io_error_from_errno(saved),
+                    "cannot create '%s': %s", dest_path, g_strerror(saved));
         return FALSE;
+    }
+    out_stream = g_unix_output_stream_new(fd, TRUE);
 
     while ((n = g_input_stream_read(stream, buf, sizeof(buf),
                                     cancellable, error)) > 0) {
@@ -2642,27 +2676,27 @@ media_write_body(
             g_set_error(error, G_IO_ERROR, G_IO_ERROR_NO_SPACE,
                         "attachment exceeded cap %" G_GINT64_FORMAT
                         " bytes during download", max_bytes);
-            g_unlink(dest_path);
+            lc_guarded_unlink(dest_path);
             return FALSE;
         }
 
-        if (!g_output_stream_write_all(G_OUTPUT_STREAM(out_stream),
+        if (!g_output_stream_write_all(out_stream,
                                        buf, (gsize)n,
                                        &written, cancellable, error)) {
-            g_unlink(dest_path);
+            lc_guarded_unlink(dest_path);
             return FALSE;
         }
         total_written += (goffset)written;
     }
 
     if (n < 0) {
-        g_unlink(dest_path);
+        lc_guarded_unlink(dest_path);
         return FALSE;
     }
 
-    if (!g_output_stream_close(G_OUTPUT_STREAM(out_stream),
+    if (!g_output_stream_close(out_stream,
                                cancellable, error)) {
-        g_unlink(dest_path);
+        lc_guarded_unlink(dest_path);
         return FALSE;
     }
 
@@ -2700,7 +2734,7 @@ media_download_worker(
 
     result = g_new0(MediaDlResult, 1);
 
-    if (g_mkdir_with_parents(job->event_dir, 0700) != 0) {
+    if (lc_guarded_mkdir(job->event_dir, 0700) != 0) {
         int saved = errno;
 
         result->kind = MEDIA_DL_MKDIR;
@@ -4744,10 +4778,11 @@ read_sync_token_contents(
     if (path == NULL)
         return NULL;
 
-    if (!g_file_test(path, G_FILE_TEST_EXISTS))
+    if (!lc_guarded_exists(path))
         return NULL;
 
-    if (!g_file_get_contents(path, &contents, NULL, &error)) {
+    if (!lc_guarded_get_contents(path, LC_GUARDED_TEXT_MAX, &contents, NULL,
+                                 &error)) {
         if (warning != NULL)
             *warning = g_strdup(error->message);
         g_clear_error(&error);
@@ -5350,7 +5385,8 @@ matrix_upload_attachment_sync(
         return NULL;
     }
 
-    if (!g_file_get_contents(file_path, &bytes_buf, &bytes_len, error))
+    if (!lc_guarded_get_contents(file_path, LC_GUARDED_STORE_MAX, &bytes_buf,
+                                 &bytes_len, error))
         return NULL;
 
     filename  = lc_attachment_get_filename(att);

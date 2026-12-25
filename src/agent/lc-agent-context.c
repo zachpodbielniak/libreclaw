@@ -8,6 +8,7 @@
  */
 
 #include "libreclaw.h"
+#include "util/lc-guarded-file.h"
 
 /**
  * _LcAgentContext:
@@ -130,7 +131,8 @@ lc_agent_context_load_identity(
         /* build full path: workspace / filename */
         full_path = g_build_filename(self->workspace, files[i], NULL);
 
-        if (!g_file_get_contents(full_path, &contents, &length, &read_err)) {
+        if (!lc_guarded_get_contents(full_path, LC_GUARDED_TEXT_MAX,
+                                     &contents, &length, &read_err)) {
             g_warning("Could not read identity file '%s': %s",
                       full_path, read_err->message);
             g_error_free(read_err);

@@ -29,6 +29,9 @@
  * the next run's mode while this one is still going):
  *
  *   deliver   waits for a steer, echoes it with its uuid, answers
+ *   limit     waits for a steer, echoes it, fails on a usage limit, and
+ *             leaves the next run in "late"
+ *   hang      the same, and then never ends
  *   swallow   waits for a steer, answers without echoing it, exits
  *   closed    closes stdin straight after the prompt, answers a second
  *             later and exits -- a steer then cannot be written
@@ -52,6 +55,13 @@
     "case \"$mode\" in\n"                                                      \
     "  deliver) IFS= read -r steer; printf '%%s\\n' \"$steer\" >> \"$d/stdin.log\";\n" \
     "           echo_user \"$(uuid_of \"$steer\")\"; answer ;;\n"              \
+    "  limit)   IFS= read -r steer; printf '%%s\\n' \"$steer\" >> \"$d/stdin.log\";\n" \
+    "           echo_user \"$(uuid_of \"$steer\")\"; printf late > \"$d/mode\";\n" \
+    "           echo 'API Error: Claude usage limit reached, try again in 2 hours' >&2;\n" \
+    "           exit 1 ;;\n"                                                  \
+    "  hang)    IFS= read -r steer; printf '%%s\\n' \"$steer\" >> \"$d/stdin.log\";\n" \
+    "           echo_user \"$(uuid_of \"$steer\")\"; printf late > \"$d/mode\";\n" \
+    "           exec sleep 60 ;;\n"                                           \
     "  swallow) IFS= read -r steer; printf '%%s\\n' \"$steer\" >> \"$d/stdin.log\";\n" \
     "           answer; exit 0 ;;\n"                                           \
     "  closed)  sleep 1; answer; exit 0 ;;\n"                                  \
@@ -403,6 +413,77 @@ test_steer_delivered(Fixture *fx, gconstpointer data)
 
     turn_result_clear(&first);
     turn_result_clear(&steered);
+}
+
+/*
+ * The turn a message was steered into fails and is run again: by a fallback
+ * backend after a usage limit (@data "failover"), or by the next model of
+ * the chain after a timeout ("chain").  The run that answers has both messages, once each; it
+ * used to have the first alone, and the sender of the other had been told
+ * it was delivered.
+ */
+static void
+test_steer_then_rerun(Fixture *fx, gconstpointer data)
+{
+    TurnResult first = { FALSE, NULL, NULL };
+    TurnResult steered = { FALSE, NULL, NULL };
+    TurnResult next = { FALSE, NULL, NULL };
+    g_autofree gchar *stdin_log = NULL;
+    g_auto(GStrv) lines = NULL;
+    g_autofree gchar *runs = NULL;
+    GLogLevelFlags old_fatal = g_log_set_always_fatal(G_LOG_FATAL_MASK);
+
+    if (g_strcmp0(data, "failover") == 0) {
+        g_autoptr(LcFailoverEntry) primary =
+            lc_failover_entry_new("claude-code", "sonnet", NULL, FALSE);
+        g_autoptr(LcFailoverEntry) opus =
+            lc_failover_entry_new("claude-code", "opus", NULL, FALSE);
+        g_autoptr(LcFailover) failover = lc_failover_new(primary);
+
+        g_assert_true(lc_failover_add_fallback(failover, opus, NULL));
+        lc_session_set_failover(fx->session, failover);
+    } else {
+        const gchar *chain[] = { "sonnet", "opus", NULL };
+
+        lc_session_set_model_chain(fx->session, (gchar **)chain);
+        ai_cli_client_set_process_timeout_ms(
+            lc_session_get_ai_client(fx->session), 4000);
+    }
+
+    set_mode(fx, g_strcmp0(data, "failover") == 0 ? "limit" : "hang");
+    send(fx, "room-a", "m-1", FALSE, "do the thing", &first);
+    pump_until_steerable(fx);
+    send(fx, "room-a", "m-2", TRUE, "use the staging DB", &steered);
+    pump_until(&steered.done);
+    pump_until(&first.done);
+
+    g_assert_error(steered.error, LC_ERROR, LC_ERROR_STEERED);
+    g_assert_cmpstr(report_for(fx, "m-2")->outcome, ==, "delivered");
+    g_assert_no_error(first.error);
+    g_assert_nonnull(first.out);
+
+    /* Three lines in: the prompt, the steer, and the prompt with both. */
+    stdin_log = read_file(fx, "stdin.log");
+    lines = g_strsplit(stdin_log, "\n", -1);
+    g_assert_cmpuint(g_strv_length(lines), ==, 4);
+    g_assert_nonnull(strstr(lines[2], "do the thing"));
+    g_assert_nonnull(strstr(lines[2], "use the staging DB"));
+
+    /* It was that turn's: the next one does not have it. */
+    send(fx, "room-a", "m-3", FALSE, "and now", &next);
+    pump_until(&next.done);
+    g_assert_no_error(next.error);
+    g_clear_pointer(&stdin_log, g_free);
+    stdin_log = read_file(fx, "stdin.log");
+    g_assert_null(strstr(strstr(stdin_log, "and now"), "staging"));
+    runs = read_file(fx, "runs.log");
+    g_assert_cmpuint(count_lines(runs), ==, 3);
+    g_assert_cmpuint(fx->turns, ==, 2);
+
+    g_log_set_always_fatal(old_fatal);
+    turn_result_clear(&first);
+    turn_result_clear(&steered);
+    turn_result_clear(&next);
 }
 
 /*
@@ -804,6 +885,10 @@ main(int argc, char *argv[])
         test_steer_refused_without_asking);
     ADD("/session/steer/once-across-restart", test_steer_once_across_restart);
     ADD("/session/steer/needs-an-id", test_steer_needs_an_id);
+    g_test_add("/session/steer/limit-then-fallback", Fixture, "failover",
+               fixture_setup, test_steer_then_rerun, fixture_teardown);
+    g_test_add("/session/steer/timeout-then-next-model", Fixture, "chain",
+               fixture_setup, test_steer_then_rerun, fixture_teardown);
     g_test_add_func("/steer-journal/torn-entry", test_journal_torn_entry);
 
 #undef ADD

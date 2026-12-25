@@ -127,6 +127,9 @@ struct _LcConfig {
     guint            bridge_max_connections;
     gboolean         bridge_enabled;
     gboolean         bridge_parsed;
+
+    gchar           *ai_claude_settings;   /* "~" expanded */
+    gchar           *ai_mcp_config;        /* "~" expanded */
 };
 
 G_DEFINE_FINAL_TYPE(LcConfig, lc_config, G_TYPE_OBJECT)
@@ -161,6 +164,43 @@ expand_tilde(const gchar *path)
     if (path && path[0] == '~' && (path[1] == '/' || path[1] == '\0'))
         return g_build_filename(g_get_home_dir(), path + 1, NULL);
     return g_strdup(path);
+}
+
+/*
+ * read_config_dir:
+ * @entry: the ai section, or an entry of ai.providers or ai.fallbacks
+ *
+ * The login directory @entry names, as the CLI is to be given it: no shell
+ * reads that variable, so a "~" left in it is a directory of that name in
+ * the CLI's working directory, the agent's workspace (VENTURE #1030).  The
+ * one reader of the key.  Whether the result can be used is the session's
+ * to say, which refuses the turns when it cannot.
+ */
+static gchar *
+read_config_dir(YamlMapping *entry)
+{
+    return expand_tilde(yaml_mapping_get_string_member(entry, "config_dir"));
+}
+
+/*
+ * read_command:
+ * @entry: a mapping with a "command" that is split into words, not run by
+ *   a shell
+ *
+ * The command with the home directory for a "~/" it begins with.  Quoted,
+ * since the words are split afterwards.
+ */
+static gchar *
+read_command(YamlMapping *entry)
+{
+    const gchar *command = yaml_mapping_get_string_member(entry, "command");
+    g_autofree gchar *home = NULL;
+
+    if (command == NULL || !g_str_has_prefix(command, "~/"))
+        return g_strdup(command);
+
+    home = g_shell_quote(g_get_home_dir());
+    return g_strconcat(home, command + 1, NULL);
 }
 
 /**
@@ -230,6 +270,8 @@ config_clear(LcConfig *self)
     g_clear_pointer(&self->skills_allowed_users, g_strfreev);
     self->skills_allowed_parsed = FALSE;
     g_clear_pointer(&self->ai_models, g_strfreev);
+    g_clear_pointer(&self->ai_claude_settings, g_free);
+    g_clear_pointer(&self->ai_mcp_config, g_free);
     g_clear_pointer(&self->ai_providers, g_ptr_array_unref);
     self->ai_providers_parsed = FALSE;
     g_clear_pointer(&self->database_provider, g_free);
@@ -728,7 +770,8 @@ lc_config_get_ai_provider(LcConfig *self)
  * @self: an #LcConfig
  *
  * `ai.claude.settings_path`: extra Claude settings (a file, usually of
- * hooks) for claude-code and claude-tmux sessions.
+ * hooks) for claude-code and claude-tmux sessions.  A leading `~/` is the
+ * home directory.
  *
  * Returns: (nullable) (transfer none): the path, or %NULL
  *
@@ -743,10 +786,15 @@ lc_config_get_ai_claude_settings(LcConfig *self)
     g_return_val_if_fail(LC_IS_CONFIG(self), NULL);
     if (self->root == NULL)
         return NULL;
+    if (self->ai_claude_settings != NULL)
+        return self->ai_claude_settings;
 
     ai = yaml_mapping_get_mapping_member(self->root, "ai");
     claude = ai != NULL ? yaml_mapping_get_mapping_member(ai, "claude") : NULL;
-    return claude != NULL ? yaml_mapping_get_string_member(claude, "settings_path") : NULL;
+    if (claude != NULL)
+        self->ai_claude_settings = expand_tilde(
+            yaml_mapping_get_string_member(claude, "settings_path"));
+    return self->ai_claude_settings;
 }
 
 GPtrArray *
@@ -806,14 +854,7 @@ lc_config_get_ai_fallbacks(LcConfig *self)
         if (lc_provider_type_normalize(provider, "fallback") == NULL)
             continue;
 
-        if (yaml_mapping_get_string_member(entry, "config_dir") != NULL) {
-            const gchar *raw = yaml_mapping_get_string_member(entry,
-                                                              "config_dir");
-
-            dir = (raw[0] == '~' && (raw[1] == '/' || raw[1] == '\0'))
-                ? g_build_filename(g_get_home_dir(), raw + 1, NULL)
-                : g_strdup(raw);
-        }
+        dir = read_config_dir(entry);
 
         if (yaml_mapping_has_member(entry, "pay_per_use"))
             pay_per_use = yaml_mapping_get_boolean_member(entry,
@@ -1142,6 +1183,27 @@ lc_config_get_ai_confine_tools(LcConfig *self)
            g_ascii_strcasecmp(val, "yes") == 0 ||
            g_ascii_strcasecmp(val, "on") == 0 ||
            g_strcmp0(val, "1") == 0;
+}
+
+const gchar *
+lc_config_get_mcp_config(LcConfig *self)
+{
+    YamlMapping *ai;
+    const gchar *path;
+
+    g_return_val_if_fail(LC_IS_CONFIG(self), NULL);
+
+    if (self->root == NULL)
+        return NULL;
+    if (self->ai_mcp_config != NULL)
+        return self->ai_mcp_config;
+
+    ai = yaml_mapping_get_mapping_member(self->root, "ai");
+    path = ai != NULL && yaml_mapping_has_member(ai, "mcp_config")
+        ? yaml_mapping_get_string_member(ai, "mcp_config") : NULL;
+    if (path != NULL && *path != '\0')
+        self->ai_mcp_config = expand_tilde(path);
+    return self->ai_mcp_config;
 }
 
 const gchar *
@@ -1679,6 +1741,8 @@ lc_config_get_ai_providers(LcConfig *self)
         const gchar      *type  = yaml_mapping_get_string_member(ai, "provider");
         const gchar      *model = yaml_mapping_get_string_member(ai, "model");
         const gchar      *url   = yaml_mapping_get_string_member(ai, "base_url");
+        g_autofree gchar *dir     = read_config_dir(ai);
+        g_autofree gchar *command = read_command(ai);
         LcProviderConfig *pc;
 
         if (type == NULL && model == NULL)
@@ -1693,10 +1757,8 @@ lc_config_get_ai_providers(LcConfig *self)
             model,
             NULL,   /* api_key_env: legacy used api_key directly */
             url);
-        lc_provider_config_set_config_dir(
-            pc, yaml_mapping_get_string_member(ai, "config_dir"));
-        lc_provider_config_set_command(
-            pc, yaml_mapping_get_string_member(ai, "command"));
+        lc_provider_config_set_config_dir(pc, dir);
+        lc_provider_config_set_command(pc, command);
         g_ptr_array_add(self->ai_providers, pc);
         return self->ai_providers;
     }
@@ -1716,6 +1778,8 @@ lc_config_get_ai_providers(LcConfig *self)
         const gchar      *model;
         const gchar      *api_key_env;
         const gchar      *base_url;
+        g_autofree gchar *dir = NULL;
+        g_autofree gchar *command = NULL;
         LcProviderConfig *pc;
 
         node = yaml_sequence_get_element(seq, i);
@@ -1738,10 +1802,10 @@ lc_config_get_ai_providers(LcConfig *self)
         base_url    = yaml_mapping_get_string_member(entry, "base_url");
 
         pc = lc_provider_config_new(name, type, model, api_key_env, base_url);
-        lc_provider_config_set_config_dir(
-            pc, yaml_mapping_get_string_member(entry, "config_dir"));
-        lc_provider_config_set_command(
-            pc, yaml_mapping_get_string_member(entry, "command"));
+        dir = read_config_dir(entry);
+        command = read_command(entry);
+        lc_provider_config_set_config_dir(pc, dir);
+        lc_provider_config_set_command(pc, command);
         g_ptr_array_add(self->ai_providers, pc);
     }
 
@@ -5108,13 +5172,13 @@ static LcAttachmentsConfig *
 parse_attachments_config_from_mapping(YamlMapping *att_map)
 {
     const gchar *enabled_raw;
-    const gchar *tmpdir;
+    g_autofree gchar *tmpdir = NULL;
     gint64       max_size_mb;
     gint64       cleanup_secs;
     gboolean     enabled;
 
     enabled_raw  = yaml_mapping_get_string_member(att_map, "enabled");
-    tmpdir       = yaml_mapping_get_string_member(att_map, "tmpdir");
+    tmpdir       = expand_tilde(yaml_mapping_get_string_member(att_map, "tmpdir"));
     max_size_mb  = yaml_mapping_get_int_member(att_map, "max_size_mb");
     cleanup_secs = yaml_mapping_get_int_member(att_map, "cleanup_after_seconds");
 
@@ -5909,7 +5973,6 @@ gchar *
 lc_config_get_mcp_provisioning_command(LcConfig *self)
 {
     YamlMapping *map;
-    const gchar *val;
 
     g_return_val_if_fail(LC_IS_CONFIG(self), NULL);
 
@@ -5917,8 +5980,8 @@ lc_config_get_mcp_provisioning_command(LcConfig *self)
     if (map == NULL)
         return NULL;
 
-    val = yaml_mapping_get_string_member(map, "command");
-    return val != NULL ? g_strdup(val) : NULL;
+    /* A program, not a command line. */
+    return expand_tilde(yaml_mapping_get_string_member(map, "command"));
 }
 
 gchar *

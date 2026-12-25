@@ -10,6 +10,7 @@
  */
 
 #include "util/lc-text-transform.h"
+#include "util/lc-guarded-file.h"
 
 #include <glib/gstdio.h>
 #include <string.h>
@@ -624,7 +625,8 @@ lc_text_load_pronunciation_file(const gchar *path, GError **error)
 
     g_return_val_if_fail(path != NULL, NULL);
 
-    if (!g_file_get_contents(path, &content, &len, error)) {
+    if (!lc_guarded_get_contents(path, LC_GUARDED_TEXT_MAX, &content, &len,
+                                 error)) {
         return NULL;
     }
 

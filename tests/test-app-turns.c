@@ -18,6 +18,7 @@
 
 #include <libreclaw.h>
 #include "core/lc-app-private.h"
+#include "util/lc-guarded-file.h"
 
 #include <gio/gunixsocketaddress.h>
 #include <glib/gstdio.h>
@@ -47,6 +48,7 @@ struct _TestSinkChannel
 	GObject    parent_instance;
 	GPtrArray *sent;
 	gboolean   typing;    /* what the last indicator said */
+	gboolean   asked;     /* told to connect */
 	gboolean   slow;      /* a connect waits in @connecting */
 	GTask     *connecting;
 };
@@ -115,6 +117,7 @@ sink_connect_async(
 	g_autoptr(GTask) task = g_task_new(channel, cancellable, callback,
 	                                   user_data);
 
+	TEST_SINK_CHANNEL(channel)->asked = TRUE;
 	if (TEST_SINK_CHANNEL(channel)->slow)
 		TEST_SINK_CHANNEL(channel)->connecting = g_steal_pointer(&task);
 	else
@@ -160,6 +163,7 @@ typedef struct {
 	gchar           *config_path;
 	LcApp           *app;
 	TestSinkChannel *sink;
+	const gchar *agent;	/* more lines of "agent:", or NULL */
 } Fx;
 
 static void
@@ -181,11 +185,12 @@ write_config(Fx *fx, const gchar *rest)
 		"agent:\n"
 		"  name: turns\n"
 		"  workspace: %s\n"
+		"%s"
 		"session:\n"
 		"  persist_dir: %s/state\n"
 		"  command_allowed_users: [\"someone\"]\n"
 		"%s",
-		fx->dir, fx->dir, rest);
+		fx->dir, fx->agent != NULL ? fx->agent : "", fx->dir, rest);
 
 	g_assert_true(g_file_set_contents(fx->config_path, config, -1, NULL));
 }
@@ -208,21 +213,25 @@ fx_init(Fx *fx, const gchar *rest)
 {
 	g_autofree gchar *claude = NULL;
 
-	fx->dir = g_dir_make_tmp("lc-turns-XXXXXX", NULL);
+	if (fx->dir == NULL)
+		fx->dir = g_dir_make_tmp("lc-turns-XXXXXX", NULL);
 	fx->config_path = g_build_filename(fx->dir, "config.yaml", NULL);
 
 	claude = g_strdup_printf(
 		"#!/bin/sh\n"
+		"echo \"$* \" | tr '\\n' ' ' >> '%s/args'; echo >> '%s/args'\n"
 		"model=\n"
 		"effort=none\n"
 		"while [ $# -gt 0 ]; do\n"
 		"  case \"$1\" in\n"
 		"    --model) model=\"$2\"; shift ;;\n"
 		"    --effort) effort=\"$2\"; shift ;;\n"
+		"    --system-prompt-file) cat \"$2\" >> '%s/system'; shift ;;\n"
 		"  esac\n"
 		"  shift\n"
 		"done\n"
 		"prompt=$(cat)\n"
+		"echo \"$prompt\" >> '%s/prompts'\n"
 		"echo \"$model $effort\" >> '%s/turns'\n"
 		"while [ -e '%s/hold' ]; do sleep 0.05; done\n"
 		"if [ -e '%s/limited' ]; then\n"
@@ -236,7 +245,7 @@ fx_init(Fx *fx, const gchar *rest)
 		"\"result\":\"%%s\",\"session_id\":\"sid\","
 		"\"usage\":{\"input_tokens\":100,\"output_tokens\":50}}\\n' "
 		"\"$text\"\n",
-		fx->dir, fx->dir, fx->dir);
+		fx->dir, fx->dir, fx->dir, fx->dir, fx->dir, fx->dir, fx->dir);
 	write_script(fx->dir, "claude", "CLAUDE_CODE_PATH", claude);
 	write_config(fx, rest);
 
@@ -517,6 +526,91 @@ test_restart_asks_for_a_lost_message(void)
 	fx_clear(&fx);
 }
 
+/* Asks @body and says whether @cli was given @id to go on in. */
+static void
+assert_goes_on(Fx *fx, const gchar *body, const gchar *cli, const gchar *id)
+{
+	g_autofree gchar *path = g_build_filename(fx->dir, cli, NULL);
+	g_autofree gchar *want = g_strdup_printf("--resume=%s ", id);
+	g_autofree gchar *text = NULL;
+
+	(void)g_unlink(path);
+	g_assert_nonnull(strstr(ask(fx, "room", body), "answer from"));
+	g_assert_true(g_file_get_contents(path, &text, NULL, NULL));
+	if (id != NULL)
+		g_assert_nonnull(strstr(text, want));
+	else
+		g_assert_null(strstr(text, "--resume"));
+	/* The first try was the right one. */
+	g_assert_cmpuint(count_lines(fx->dir, cli), ==, 1);
+}
+
+static void
+restart(Fx *fx, const gchar *rest)
+{
+	fx_drop_app(fx);
+	write_config(fx, rest);
+	/* Channels connect when the store has been read. */
+	fx->sink->asked = FALSE;
+	fx_start(fx);
+	PUMP_UNTIL(fx->sink->asked);
+}
+
+/*
+ * Each CLI goes on in its own conversation over restarts: when the first
+ * message after one asks for another CLI, once or for good, and when the
+ * configuration names another.  The stored id went to whichever CLI came
+ * first, which failed on it, and the agent's own conversation was lost.
+ */
+static void
+test_conversations_stay_with_their_cli(void)
+{
+	static const gchar claude[] =
+		"ai:\n  default: main\n  providers:\n"
+		"    - {name: main, provider: claude-code, model: opus}\n"
+		"    - {name: other, provider: grok-build, model: grok-4.7}\n";
+	static const gchar grok[] =
+		"ai:\n  default: other\n  providers:\n"
+		"    - {name: main, provider: claude-code, model: opus}\n"
+		"    - {name: other, provider: grok-build, model: grok-4.7}\n";
+	Fx fx = { 0 };
+	g_autofree gchar *script = NULL;
+
+	fx_init(&fx, claude);
+	script = g_strdup_printf(
+		"#!/bin/sh\n"
+		"echo \"$* \" | tr '\\n' ' ' >> '%s/grok-args'\n"
+		"echo >> '%s/grok-args'\n"
+		"case \"$*\" in *=sid*) echo 'words of its own' >&2; exit 1 ;; esac\n"
+		"echo '{\"type\":\"result\",\"result\":\"answer from grok\","
+		"\"text\":\"answer from grok\",\"stopReason\":\"EndTurn\","
+		"\"sessionId\":\"gid\"}'\n", fx.dir, fx.dir);
+	write_script(fx.dir, "grok", "GROK_PATH", script);
+
+	assert_goes_on(&fx, "one", "args", NULL);
+	restart(&fx, claude);
+	assert_goes_on(&fx, "$OVERRIDE(model=other) two", "grok-args", NULL);
+	assert_goes_on(&fx, "three", "args", "sid");
+
+	restart(&fx, claude);
+	assert_goes_on(&fx, "$OVERRIDE(model=other) four", "grok-args", "gid");
+	restart(&fx, claude);
+	assert_goes_on(&fx, "five", "args", "sid");
+
+	/* !swap_model needs a session that is live. */
+	(void)ask(&fx, "room", "!swap_model other");
+	assert_goes_on(&fx, "six", "grok-args", "gid");
+	(void)ask(&fx, "room", "!swap_model main");
+	assert_goes_on(&fx, "seven", "args", "sid");
+
+	restart(&fx, grok);
+	assert_goes_on(&fx, "eight", "grok-args", "gid");
+	restart(&fx, claude);
+	assert_goes_on(&fx, "nine", "args", "sid");
+	g_unsetenv("GROK_PATH");
+	fx_clear(&fx);
+}
+
 /* A channel that connects once the app has gone tells nobody */
 static void
 test_connected_after_the_app(void)
@@ -542,6 +636,209 @@ test_connected_after_the_app(void)
 	PUMP_UNTIL(g_task_get_completed(connecting));
 	while (g_main_context_iteration(NULL, FALSE))
 		;
+	fx_clear(&fx);
+}
+
+/*
+ * A `codex` of its own: `exec` ends each turn on the thread's running
+ * total, 1000 tokens more in and 100 more out every time; app-server names
+ * 30 and 7 and then fails the turn.  Turns are counted in a file, so the
+ * total outlives the app like a real thread's.
+ */
+static void
+write_codex(const gchar *dir)
+{
+	g_autofree gchar *body = g_strdup_printf(
+		"#!/bin/sh\n"
+		"case \" $* \" in *\" app-server \"*)\n"
+		"  read -r l; echo '{\"id\":1,\"result\":{}}'\n"
+		"  read -r l; read -r l\n"
+		"  echo '{\"id\":2,\"result\":{\"thread\":{\"id\":\"thr\",\"items\":[]}}}'\n"
+		"  read -r l\n"
+		"  echo '{\"id\":3,\"result\":{\"turn\":{\"id\":\"t\",\"items\":[],"
+		"\"status\":\"inProgress\"}}}'\n"
+		"  echo '{\"method\":\"thread/tokenUsage/updated\",\"params\":{"
+		"\"threadId\":\"thr\",\"turnId\":\"t\",\"tokenUsage\":{\"last\":{"
+		"\"inputTokens\":30,\"outputTokens\":7}}}}'\n"
+		"  echo '{\"method\":\"turn/completed\",\"params\":{\"threadId\":\"thr\","
+		"\"turn\":{\"id\":\"t\",\"items\":[],\"status\":\"failed\","
+		"\"error\":{\"message\":\"it broke\"}}}}'\n"
+		"  exit 0 ;;\n"
+		"esac\n"
+		"cat > /dev/null\n"
+		"echo \"$*\" > '%s/argv'\n"
+		"echo x >> '%s/codex-turns'\n"
+		"n=$(wc -l < '%s/codex-turns')\n"
+		"echo '{\"type\":\"thread.started\",\"thread_id\":\"thr\"}'\n"
+		"echo '{\"type\":\"turn.started\"}'\n"
+		"echo '{\"type\":\"item.completed\",\"item\":{\"id\":\"i\","
+		"\"type\":\"agent_message\",\"text\":\"done\"}}'\n"
+		"echo '{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":'"
+		"$((n * 1000))',\"output_tokens\":'$((n * 100))'}}'\n",
+		dir, dir, dir);
+
+	write_script(dir, "codex", "CODEX_PATH", body);
+}
+
+/*
+ * ai.confine_tools: the agent can write its workspace, this process can
+ * read the whole account.  A link it leaves where a persona file or the
+ * heartbeat file is read, brings it nothing.  Without confine_tools the
+ * link is the operator's and is read (@data is NULL then).
+ */
+static void
+test_linked_workspace_files(gconstpointer data)
+{
+	Fx fx = { 0 };
+	g_autofree gchar *secret = NULL;
+	g_autofree gchar *soul = NULL;
+	g_autofree gchar *beat = NULL;
+	g_autofree gchar *system_path = NULL;
+	g_autofree gchar *prompts_path = NULL;
+	g_autofree gchar *system_text = NULL;
+	g_autofree gchar *prompts = NULL;
+	g_autofree gchar *rules = NULL;
+	GLogLevelFlags fatal;
+	g_autofree gchar *outside = g_dir_make_tmp("lc-outside-XXXXXX", NULL);
+	guint i;
+
+	fx.dir = g_dir_make_tmp("lc-turns-XXXXXX", NULL);
+	secret = g_build_filename(outside, "secret", NULL);
+	soul = g_build_filename(fx.dir, "SOUL.org", NULL);
+	beat = g_build_filename(fx.dir, "HEARTBEAT.md", NULL);
+	g_assert_true(g_file_set_contents(secret, "host-secret", -1, NULL));
+	g_assert_cmpint(symlink(secret, soul), ==, 0);
+	g_assert_cmpint(symlink(secret, beat), ==, 0);
+	rules = g_build_filename(fx.dir, "AGENTS.org", NULL);
+	g_assert_true(g_file_set_contents(rules, "my own rules", -1, NULL));
+	fx.agent = "  identity_files: [SOUL.org, AGENTS.org]\n";
+	/* The refusal warns, on purpose. */
+	fatal = g_log_set_always_fatal(
+		(GLogLevelFlags)(G_LOG_FATAL_MASK | G_LOG_LEVEL_CRITICAL));
+	fx_init(&fx, data);
+	/* As a channel would find it: the store has been read. */
+	PUMP_UNTIL(fx.sink->asked);
+	system_path = g_build_filename(fx.dir, "system", NULL);
+	prompts_path = g_build_filename(fx.dir, "prompts", NULL);
+
+	lc_app_test_heartbeat(fx.app);
+	/* Long enough for the file to be read and the turn to have begun. */
+	for (i = 0; i < 40; i++) {
+		g_usleep(10000);
+		while (g_main_context_iteration(NULL, FALSE))
+			;
+	}
+	g_assert_cmpstr(ask(&fx, "room", "hello"), ==, "answer from opus");
+
+	g_assert_true(g_file_get_contents(system_path, &system_text, NULL, NULL));
+	g_assert_true(g_file_get_contents(prompts_path, &prompts, NULL, NULL));
+	g_assert_nonnull(strstr(prompts, "hello"));
+	if (strstr(data, "confine_tools") != NULL) {
+		g_assert_null(strstr(system_text, "host-secret"));
+		g_assert_null(strstr(prompts, "host-secret"));
+		g_assert_true(lc_guarded_covers(soul));
+	} else {
+		g_assert_nonnull(strstr(system_text, "host-secret"));
+		g_assert_nonnull(strstr(prompts, "host-secret"));
+		g_assert_false(lc_guarded_covers(soul));
+	}
+	g_assert_nonnull(strstr(system_text, "my own rules"));
+	fx_clear(&fx);
+	g_log_set_always_fatal(fatal);
+	/* The app is gone, and its hold on the directory with it. */
+	g_assert_false(lc_guarded_covers(soul));
+	g_unlink(secret);
+	g_rmdir(outside);
+}
+
+#define CODEX_AI \
+	"ai:\n" \
+	"  provider: codex-cli\n" \
+	"  model: gpt-6-astra\n"
+
+/*
+ * A codex thread that goes on after a restart: its first turn there is
+ * booked as what it used, not as nothing and not as the thread's total.
+ * The first run is a process of its own, or its memory would answer.
+ */
+static void
+test_codex_usage_after_a_restart(void)
+{
+	const gchar *dir = g_getenv("LC_TEST_CODEX_DIR");
+	Fx fx = { 0 };
+	g_autoptr(GPtrArray) rows = NULL;
+	guint i;
+
+	if (g_test_subprocess()) {
+		fx.dir = g_strdup(dir);
+		fx.config_path = g_build_filename(dir, "config.yaml", NULL);
+		fx.sink = g_object_new(TEST_TYPE_SINK_CHANNEL, NULL);
+		fx_start(&fx);
+		g_assert_cmpstr(ask(&fx, "room", "hello"), ==, "done");
+		fx_drop_app(&fx);
+		g_clear_object(&fx.sink);
+		g_free(fx.config_path);
+		g_free(fx.dir);
+		return;
+	}
+
+	fx.dir = g_dir_make_tmp("lc-turns-XXXXXX", NULL);
+	fx.config_path = g_build_filename(fx.dir, "config.yaml", NULL);
+	write_codex(fx.dir);
+	write_config(&fx, CODEX_AI);
+	g_setenv("LC_TEST_CODEX_DIR", fx.dir, TRUE);
+	g_test_trap_subprocess(NULL, 0, G_TEST_SUBPROCESS_DEFAULT);
+	g_test_trap_assert_passed();
+	g_unsetenv("LC_TEST_CODEX_DIR");
+
+	fx.sink = g_object_new(TEST_TYPE_SINK_CHANNEL, NULL);
+	fx_start(&fx);
+	/* As a channel would find it: the store has been read. */
+	PUMP_UNTIL(fx.sink->asked);
+	g_assert_cmpstr(ask(&fx, "room", "and again"), ==, "done");
+	{
+		g_autofree gchar *path = g_build_filename(fx.dir, "argv", NULL);
+		g_autofree gchar *text = NULL;
+
+		/* The conversation went on: the store's id reached codex. */
+		g_assert_true(g_file_get_contents(path, &text, NULL, NULL));
+		g_assert_nonnull(strstr(text, "resume"));
+		g_assert_nonnull(strstr(text, "thr"));
+	}
+
+	rows = usage_rows(&fx);
+	g_assert_cmpuint(rows->len, ==, 2);
+	for (i = 0; i < rows->len; i++) {
+		LcDbTokenUsage *row = g_ptr_array_index(rows, i);
+
+		g_assert_cmpint(row->input_tokens, ==, 1000);
+		g_assert_cmpint(row->output_tokens, ==, 100);
+	}
+	fx_clear(&fx);
+}
+
+/* A turn that failed after it had spent is booked with what it spent. */
+static void
+test_usage_of_a_failed_turn(void)
+{
+	Fx fx = { 0 };
+	g_autoptr(GPtrArray) rows = NULL;
+	LcDbTokenUsage *row;
+
+	fx.dir = g_dir_make_tmp("lc-turns-XXXXXX", NULL);
+	fx.config_path = g_build_filename(fx.dir, "config.yaml", NULL);
+	write_codex(fx.dir);
+	write_config(&fx, CODEX_AI "  codex:\n    transport: app-server\n");
+	fx.sink = g_object_new(TEST_TYPE_SINK_CHANNEL, NULL);
+	fx_start(&fx);
+	g_assert_nonnull(strstr(ask(&fx, "room", "hello"), "it broke"));
+
+	rows = usage_rows(&fx);
+	g_assert_cmpuint(rows->len, ==, 1);
+	row = g_ptr_array_index(rows, 0);
+	g_assert_cmpint(row->input_tokens, ==, 30);
+	g_assert_cmpint(row->output_tokens, ==, 7);
+	g_assert_cmpstr(row->provider, ==, "codex-cli");
 	fx_clear(&fx);
 }
 
@@ -1340,6 +1637,10 @@ main(int argc, char *argv[])
 	/* A refused turn and a reload both log at WARNING. */
 	g_log_set_always_fatal(G_LOG_FATAL_MASK | G_LOG_LEVEL_CRITICAL);
 
+	g_test_add_func("/app-turns/usage/codex-after-a-restart",
+	                test_codex_usage_after_a_restart);
+	g_test_add_func("/app-turns/usage/failed-turn",
+	                test_usage_of_a_failed_turn);
 	g_test_add_func("/app-turns/usage/silent-turn",
 	                test_usage_of_a_silent_turn);
 	g_test_add_func("/app-turns/usage/cron-turn",
@@ -1374,12 +1675,19 @@ main(int argc, char *argv[])
 	                test_turns_are_saved_as_they_end);
 	g_test_add_func("/app-turns/session/restart-asks-for-a-lost-message",
 	                test_restart_asks_for_a_lost_message);
+	g_test_add_func("/app-turns/conversations-stay-with-their-cli",
+	                test_conversations_stay_with_their_cli);
 	g_test_add_func("/app-turns/session/connected-after-the-app",
 	                test_connected_after_the_app);
 	g_test_add_func("/app-turns/cron/does-not-overlap",
 	                test_cron_does_not_overlap);
 	g_test_add_func("/app-turns/podomation/events-carry-their-data",
 	                test_pod_events_carry_their_data);
+	g_test_add_data_func("/app-turns/linked-files/confined",
+	                     FLAT_AI "  confine_tools: true\n",
+	                     test_linked_workspace_files);
+	g_test_add_data_func("/app-turns/linked-files/operator-links",
+	                     FLAT_AI, test_linked_workspace_files);
 	g_test_add_func("/app-turns/failover/reload-goes-back",
 	                test_reload_on_a_fallback);
 	g_test_add_func("/app-turns/failover/return-keeps-the-chosen-model",

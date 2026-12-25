@@ -387,6 +387,45 @@ lc_client_factory_apply_config(AiCliClient *client,
                 : AI_CODEX_CLI_TRANSPORT_EXEC);
 
     /*
+     * codex exec reports a thread's running total, not the turn's, so the
+     * first turn after a restart counts against no budget unless the last
+     * total was kept.  Beside the sessions whose threads they are, and for
+     * as long: with persistence off a restart resumes no thread either.
+     * Not with ai.confine_tools: ai-glib would open it by name in a
+     * directory the agent writes, and codex refuses to run confined.
+     */
+    if (AI_IS_CODEX_CLI_CLIENT(client)) {
+        const gchar *dir = lc_config_get_session_persist_dir(config);
+        g_autofree gchar *path = NULL;
+
+        if (dir != NULL && !lc_config_get_ai_confine_tools(config))
+            path = g_build_filename(dir, "codex-usage.json", NULL);
+        g_object_set(client, "usage-file", path, NULL);
+    }
+
+    /*
+     * ai.mcp_config (Since 0.48.0, VENTURE #1030): the one file the CLI
+     * may take MCP servers from.  Always applied, so taking the key out
+     * gives a reused client its own sources back.
+     */
+    {
+        const gchar *path = lc_config_get_mcp_config(config);
+
+        if (path != NULL &&
+            g_strcmp0(path, ai_cli_client_get_exclusive_mcp_config(client)) != 0)
+        {
+            g_info("ai.mcp_config: %s", path);
+            if (!g_path_is_absolute(path))
+                g_warning("ai.mcp_config: '%s' is not an absolute path. "
+                          "Every turn will be refused.", path);
+            else if (!g_file_test(path, G_FILE_TEST_IS_REGULAR))
+                g_warning("ai.mcp_config: %s is not there, so the agent has "
+                          "none of the MCP servers it should name.", path);
+        }
+        ai_cli_client_set_exclusive_mcp_config(client, path);
+    }
+
+    /*
      * ai.confine_tools (Since 0.40.0, VENTURE #431): the CLI's own host
      * tools taken away, so the agent works through tools its host runs
      * in the agent's computer.  Always applied, so taking the key out

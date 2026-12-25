@@ -152,6 +152,41 @@ lc_session_manager_process_when_free(
     GDestroyNotify         destroy
 );
 
+/*
+ * lc_session_manager_close:
+ *
+ * lc_session_close() for every session, those made later included.
+ */
+void lc_session_manager_close(LcSessionManager *self);
+
+/*
+ * lc_session_manager_wait_turns:
+ * @sessions: (element-type LcSession): what
+ *   lc_session_manager_dup_sessions() gave
+ * @end_time: monotonic time to give up at
+ *
+ * Waits for the workers of @sessions.  Any thread.
+ *
+ * Returns: %FALSE when one was still running at @end_time
+ */
+gboolean lc_session_manager_wait_turns(GPtrArray *sessions,
+                                       gint64     end_time);
+
+/* Every session there is now, each with a reference. */
+GPtrArray *lc_session_manager_dup_sessions(LcSessionManager *self);
+
+/*
+ * lc_session_manager_stop_turns:
+ * @timeout_ms: how long to wait for all of them together
+ *
+ * lc_session_stop_turns() for every session, those made later included,
+ * and a bounded wait for the turns that were running.
+ *
+ * Returns: %FALSE when a turn was still running at the bound
+ */
+gboolean lc_session_manager_stop_turns(LcSessionManager *self,
+                                       guint             timeout_ms);
+
 #endif /* __GI_SCANNER__ */
 
 G_END_DECLS

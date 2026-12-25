@@ -104,6 +104,23 @@ events(
     return read_headers(*fd);
 }
 
+/* A keyless GET of the stream that names @host as its Host. */
+static gint
+events_status_for_host(guint port, const gchar *host)
+{
+    g_autofree gchar *req = g_strdup_printf(
+        "GET /api/v1/events HTTP/1.1\r\nHost: %s\r\n"
+        "Sec-Fetch-Site: same-origin\r\n\r\n", host);
+    g_autofree gchar *r = NULL;
+    int fd = open_request(port, req);
+
+    if (fd < 0)
+        return 0;
+    r = read_headers(fd);
+    close(fd);
+    return status_of(r);
+}
+
 typedef struct {
     guint     port;
     GMainLoop *loop;
@@ -133,6 +150,17 @@ events_thread(gpointer data)
     g_autofree gchar *r = NULL;
     int fd = -1;
     guint i;
+
+    /* A page whose own name resolves here now: no Origin, and refused by
+     * its Host.  A key opens the stream whatever the Host. */
+    EXPECT(ctx, events_status_for_host(ctx->port, "evil.example") == 403,
+           "a foreign Host was not refused");
+    EXPECT(ctx, events_status_for_host(ctx->port, "evil.example:8081") == 403,
+           "a foreign Host with a port was not refused");
+    EXPECT(ctx, events_status_for_host(ctx->port, "LocalHost:8081") == 200,
+           "localhost was refused");
+    EXPECT(ctx, events_status_for_host(ctx->port, "[::1]:8081") == 200,
+           "an IPv6 loopback Host was refused");
 
     /* A web page elsewhere, no key: refused. */
     r = events(ctx->port, "Origin: http://evil.example\r\n", NULL, &fd);
@@ -372,6 +400,54 @@ run_against_server(
         g_error("%s", ctx.failure);
 }
 
+/* The local addresses the server listens on for @bind; NULL when it does
+ * not start. */
+static gchar *
+bound_to(const gchar *bind, GError **error)
+{
+    g_autoptr(LcApiServer) srv = lc_api_server_new(NULL, NULL, NULL, NULL,
+                                                   NULL, NULL, NULL);
+    GSList *uris;
+    gchar *host;
+
+    if (!lc_api_server_start(srv, bind, 0, error))
+        return NULL;
+    uris = soup_server_get_uris(lc_api_server_test_get_server(srv));
+    g_assert_cmpuint(g_slist_length(uris), ==, 1);
+    host = g_strdup(g_uri_get_host(uris->data));
+    g_slist_free_full(uris, (GDestroyNotify)g_uri_unref);
+    lc_api_server_stop(srv);
+    return host;
+}
+
+/*
+ * The server is where it was told to be, or nowhere: "localhost" is the
+ * loopback, and a name it does not know is an error.  Both used to be
+ * every interface, with the event stream open to anybody on them.
+ */
+static void
+test_bind_address(void)
+{
+    static const gchar * const refused[] = {
+        "", "*", "example.invalid", "127.0.0.1:8081", "127.1.", NULL
+    };
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *none = bound_to(NULL, NULL);
+    g_autofree gchar *name = bound_to("localhost", NULL);
+    g_autofree gchar *any = bound_to("0.0.0.0", NULL);
+    guint i;
+
+    g_assert_cmpstr(none, ==, "127.0.0.1");
+    g_assert_cmpstr(name, ==, "127.0.0.1");
+    g_assert_cmpstr(any, ==, "0.0.0.0");
+    for (i = 0; refused[i] != NULL; i++) {
+        g_test_message("'%s'", refused[i]);
+        g_assert_null(bound_to(refused[i], &error));
+        g_assert_error(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT);
+        g_clear_error(&error);
+    }
+}
+
 static void
 test_events_and_paths(void)
 {
@@ -395,6 +471,7 @@ main(int argc, char *argv[])
 {
     g_test_init(&argc, &argv, NULL);
     g_test_add_func("/api-events/origins-and-paths", test_events_and_paths);
+    g_test_add_func("/api-events/bind-address", test_bind_address);
     g_test_add_func("/api-events/stream-limit", test_events_limit);
     g_test_add_func("/api-events/unread-stream-is-closed",
                     test_events_unread);

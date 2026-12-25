@@ -209,6 +209,27 @@ lc_spawn_communicate_utf8_async(
 	g_object_unref(task);
 }
 
+GSubprocessLauncher *
+lc_spawn_source_launcher_new(const gchar *source_root)
+{
+	static const gchar * const elsewhere[] = {
+		"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR",
+		"GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+		"GIT_NAMESPACE", "GIT_PREFIX"
+	};
+	GSubprocessLauncher *launcher;
+	guint i;
+
+	g_return_val_if_fail(source_root != NULL, NULL);
+
+	launcher = g_subprocess_launcher_new(G_SUBPROCESS_FLAGS_STDOUT_PIPE |
+	                                     G_SUBPROCESS_FLAGS_STDERR_MERGE);
+	g_subprocess_launcher_set_cwd(launcher, source_root);
+	for (i = 0; i < G_N_ELEMENTS(elsewhere); i++)
+		g_subprocess_launcher_unsetenv(launcher, elsewhere[i]);
+	return launcher;
+}
+
 void
 lc_spawn_test_set_stall_ms(guint ms)
 {

@@ -1395,6 +1395,61 @@ test_new_row_types_free_null(void)
 }
 
 
+static gpointer
+open_old_file(gpointer data)
+{
+    g_autoptr(LcSqliteDatabase) db = lc_sqlite_database_new();
+    GError *error = NULL;
+
+    lc_database_open(LC_DATABASE(db), data, &error);
+    return error;
+}
+
+/* Several programs may open a file of an older version at once: whichever
+ * adds a column, all of them have it. */
+static void
+test_columns_added_at_once(void)
+{
+    static const gchar * const old[] = {
+        "ALTER TABLE sessions DROP COLUMN ai_logins",
+        "ALTER TABLE sessions DROP COLUMN generation",
+        "ALTER TABLE sessions DROP COLUMN last_activity",
+        "ALTER TABLE archived_sessions DROP COLUMN ai_logins"
+    };
+    g_autofree gchar *dir = g_dir_make_tmp("lc-test-db-XXXXXX", NULL);
+    g_autofree gchar *path = g_build_filename(dir, "s.db", NULL);
+    g_autoptr(GError) error = NULL;
+    GThread *threads[8];
+    guint round;
+    guint i;
+
+    for (round = 0; round < 25; round++) {
+        sqlite3 *raw = NULL;
+
+        error = open_old_file(path);
+        g_assert_no_error(error);
+        g_assert_cmpint(sqlite3_open(path, &raw), ==, SQLITE_OK);
+        for (i = 0; i < G_N_ELEMENTS(old); i++)
+            g_assert_cmpint(sqlite3_exec(raw, old[i], NULL, NULL, NULL), ==,
+                            SQLITE_OK);
+        sqlite3_close(raw);
+
+        for (i = 0; i < G_N_ELEMENTS(threads); i++)
+            threads[i] = g_thread_new("open", open_old_file, path);
+        for (i = 0; i < G_N_ELEMENTS(threads); i++) {
+            GError *failed = g_thread_join(threads[i]);
+
+            if (failed != NULL && error == NULL)
+                error = failed;
+            else
+                g_clear_error(&failed);
+        }
+        g_assert_no_error(error);
+    }
+    g_unlink(path);
+    g_rmdir(dir);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -1513,6 +1568,9 @@ main(int argc, char *argv[])
                     test_db_token_usage_new_free);
     g_test_add_func("/database/row-types/new-free-null",
                     test_new_row_types_free_null);
+
+    g_test_add_func("/database/columns-added-at-once",
+                    test_columns_added_at_once);
 
     /* exec */
     g_test_add_func("/database/exec/raw-sql",

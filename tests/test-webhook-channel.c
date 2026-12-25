@@ -385,6 +385,33 @@ test_endpoint_credentials(void)
     hook_free(h);
 }
 
+/* An entry with no secret in it opens nothing: not to no token, nor to an
+ * empty one.  The entry beside it still works. */
+static void
+test_empty_token(void)
+{
+    Hook *h = hook_new(FALSE);
+    /* The skipped entry is warned about, once for each request. */
+    GLogLevelFlags fatal = g_log_set_always_fatal(G_LOG_FATAL_MASK |
+                                                  G_LOG_LEVEL_CRITICAL);
+
+    g_assert_true(g_file_set_contents(h->ep_creds,
+        "tokens:\n  - name: blank\n    value: \"\"\n"
+        "  - name: copied\n    value: \"${HOOK_TOKEN}\"\n"
+        "  - name: half\n    value: \"pre-${HOOK_TOKEN}\"\n"
+        "  - name: own\n    value: own-token\n", -1, NULL));
+    g_assert_cmpuint(post(h, "/own", NULL, 100, FALSE), ==, 401);
+    g_assert_cmpuint(post(h, "/own?token=", NULL, 100, FALSE), ==, 401);
+    /* Nor does the text of a placeholder nobody filled in */
+    g_assert_cmpuint(post(h, "/own", "${HOOK_TOKEN}", 100, FALSE), ==, 401);
+    g_assert_cmpuint(post(h, "/own", "pre-${HOOK_TOKEN}", 100, FALSE), ==, 401);
+    g_assert_cmpuint(h->received, ==, 0);
+    g_assert_cmpuint(post(h, "/own?token=own-token", NULL, 100, FALSE), ==, 200);
+    g_assert_cmpstr(h->last_token_name, ==, "own");
+    g_log_set_always_fatal(fatal);
+    hook_free(h);
+}
+
 static gboolean
 count_tick(gpointer data)
 {
@@ -513,6 +540,7 @@ main(int argc, char *argv[])
                     test_body_cap_before_auth);
     g_test_add_func("/webhook-channel/http/endpoint-credentials",
                     test_endpoint_credentials);
+    g_test_add_func("/webhook-channel/http/empty-token", test_empty_token);
     g_test_add_func("/webhook-channel/http/endpoint-credentials-off-loop",
                     test_endpoint_credentials_off_loop);
 

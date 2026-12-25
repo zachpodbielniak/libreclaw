@@ -49,6 +49,64 @@ void lc_session_test_set_mcp_hook(LcSessionMcpHook hook, gpointer user_data);
 gboolean lc_session_test_is_mcp_pending(LcSession *self);
 
 /*
+ * lc_session_restore_ai_session_id:
+ * @self: an #LcSession
+ * @session_id: a CLI session id out of the store
+ * @logins: (nullable): what lc_session_dup_logins() gave for it, or %NULL
+ *   for one stored before logins were
+ *
+ * The conversation is @session_id's again.  An id means something only to
+ * the CLI and login that issued it, and a session does not know its backend
+ * before a turn: so it waits, and the first turn on its own login resumes
+ * it.  Without @logins it is taken for the configured backend's.
+ */
+void lc_session_restore_ai_session_id(LcSession   *self,
+                                      const gchar *session_id,
+                                      const gchar *logins);
+
+/*
+ * lc_session_dup_logins:
+ * @self: an #LcSession
+ *
+ * Returns: (transfer full) (nullable): which CLI and login has which id of
+ *   this conversation, "ID CLI [DIRECTORY]" a line, for the store
+ */
+gchar *lc_session_dup_logins(LcSession *self);
+
+/*
+ * lc_session_resume_ai_session_id:
+ * @self: an #LcSession, between turns
+ * @session_id: (nullable): the id an interrupted turn ran on
+ *
+ * The next turn goes on in that conversation, unless the session knows it
+ * for another CLI's.
+ */
+void lc_session_resume_ai_session_id(LcSession   *self,
+                                     const gchar *session_id);
+
+/*
+ * lc_session_settle_restored:
+ * @self: an #LcSession that is on its configured backend
+ *
+ * Says that a restored id the store gave no login is of the backend the
+ * session is on now.  Called with the baseline applied and before what one
+ * message asks for (a model of the room's, $OVERRIDE, smart routing), which
+ * may be another CLI; a turn that has no such step does it itself.
+ */
+void lc_session_settle_restored(LcSession *self);
+
+/*
+ * lc_session_login_normalize:
+ * @login: a login key as it was recorded
+ *
+ * A record from before 0.48.0 may spell a directory another way, the CLI's
+ * own one included: lc_session_login_key() has one spelling for each.
+ *
+ * Returns: (transfer full): @login as lc_session_login_key() has it now
+ */
+gchar *lc_session_login_normalize(const gchar *login);
+
+/*
  * LcSessionTurnGate:
  * @session: the session about to run a turn
  * @msg: the message of the turn
@@ -124,6 +182,80 @@ void lc_session_set_chosen_model(LcSession *self, const gchar *name);
  *   was last given
  */
 const gchar *lc_session_get_chosen_model(LcSession *self);
+
+/* A turn's end, held back by a LcSession::turn-usage handler. */
+typedef struct _LcTurnHold LcTurnHold;
+
+/*
+ * LC_TURN_HOLD_MAX_MS:
+ *
+ * How long a hold keeps an answer back at the most: a database that does
+ * not answer costs the order below, never the reply.
+ */
+#define LC_TURN_HOLD_MAX_MS (5000)
+
+/*
+ * lc_session_hold_turn:
+ * @self: an #LcSession that is emitting ::turn-usage
+ *
+ * Keeps the rest of the turn's end -- its caller's answer, the next
+ * message, ::turn-finished -- until lc_turn_hold_release(), so whoever
+ * gets the answer finds what the turn spent already written.  Without it
+ * a host that reads the usage when the reply arrives could be told of the
+ * spend with the next turn's.  Main thread.
+ *
+ * Returns: (transfer full) (nullable): the hold, or %NULL when there is no
+ *   turn to hold, it is held already or the session is closed
+ */
+LcTurnHold *lc_session_hold_turn(LcSession *self);
+
+/*
+ * lc_turn_hold_release:
+ * @hold: (transfer full): the hold
+ *
+ * Lets the turn end, on the main context it was held on.  Any thread.
+ */
+void lc_turn_hold_release(LcTurnHold *hold);
+
+/*
+ * lc_session_test_set_worker_hook:
+ * @hook: (nullable): run by every turn's worker as the last thing it does
+ *
+ * Test seam: a worker that takes its time to end.
+ */
+void lc_session_test_set_worker_hook(void (*hook)(void));
+
+/*
+ * lc_session_close:
+ *
+ * For a host that is stopping, before it cancels anything: a held turn is
+ * finished here and now, so its answer goes out while the channels are
+ * still up, and no other turn starts.  A turn that is running goes on; a
+ * message that waited stays where it is, and one that comes later is
+ * answered with %G_IO_ERROR_CANCELLED.  For good.  Main thread, with the
+ * turns' main context pushed or default.
+ */
+void lc_session_close(LcSession *self);
+
+/*
+ * lc_session_stop_turns:
+ *
+ * lc_session_close(), and then cancels the running turn, which kills its
+ * CLI and what that started, and answers every queued message, and any
+ * that comes later, with %G_IO_ERROR_CANCELLED.  For good.  Main thread;
+ * does not wait.
+ */
+void lc_session_stop_turns(LcSession *self);
+
+/*
+ * lc_session_wait_worker:
+ * @end_time: a g_get_monotonic_time() deadline
+ *
+ * Blocks until no turn's worker is running.
+ *
+ * Returns: %FALSE when one still was at @end_time
+ */
+gboolean lc_session_wait_worker(LcSession *self, gint64 end_time);
 
 #endif /* __GI_SCANNER__ */
 

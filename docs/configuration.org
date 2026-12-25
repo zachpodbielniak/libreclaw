@@ -260,7 +260,7 @@ Each entry in =providers=:
 | =api_key_env= | string | no       | ---             | Environment variable holding the API key. When omitted, the provider's built-in lookup is used.         |
 | =base_url=    | string | no       | ---             | Base URL override for the provider endpoint.                                                            |
 | =config_dir=  | string | no       | ---             | Account directory for this entry's CLI (Since 0.27.0). See below.                                       |
-| =command=     | string | for =acp= | ---            | The command line an =acp= agent is started from (Since 0.30.0). One per CLI type, like =config_dir=: the first =acp= entry with a command is the one every =acp= client the agent builds runs. |
+| =command=     | string | for =acp= | ---            | The command line an =acp= agent is started from (Since 0.30.0). One per CLI type, like =config_dir=: the first =acp= entry with a command is the one every =acp= client the agent builds runs. It is split into words and no shell runs it; only a =~/= it begins with is expanded. |
 
 #+begin_src yaml
 ai:
@@ -293,6 +293,8 @@ With this configuration, rooms or cron jobs can reference providers by name in t
 | opencode             | =XDG_CONFIG_HOME=, =XDG_DATA_HOME=, =XDG_STATE_HOME= (under the directory) |
 | cursor, antigravity  | none: they keep their login under =$HOME=, so a =config_dir= makes every turn fail with that reason rather than run on the default account |
 
+- The path is absolute, or begins with =~/=, which is the home directory of the user libreclaw runs as (the same in =ai.providers= and =ai.fallbacks=; before 0.48.0 only =ai.fallbacks= read it so, and elsewhere the CLI was given the =~= and used a directory of that name in the workspace). Any other path is refused: every turn on that login fails and says so.
+- With =ai.confine_tools= a directory in the workspace is refused as well, whichever links lead there: what is in it, hooks included, is run by the CLI on this host. Move it out of the workspace and change =config_dir=. A login that was kept in =<workspace>/~= is moved or made again the same way.
 - The directory is not created. Log in once with the variable set, e.g. =CLAUDE_CONFIG_DIR=~/.claude-work claude= or =CODEX_HOME=~/.codex-work codex login=.
 - Accounts are per CLI type within one instance: a session swapped from claude to codex lands on codex's account, never on Claude's directory. Two =ai.providers= entries of the same CLI type with different directories cannot both apply; the first listed wins.
 - Every client a session builds gets it, including the ones per-room overrides and smart routing build per message.
@@ -343,7 +345,7 @@ channels:
 #+end_src
 
 *** Claude settings (=ai.claude.settings_path=) (Since 0.27.0)
-Extra Claude settings for claude-code and claude-code-tmux sessions, as a file path (or a JSON string): hooks, usually. claude-code passes them as =--settings=; claude-code-tmux already writes =--settings= for its readiness hooks and merges these in, appending hook arrays per event. A host that gates tool calls with a =PreToolUse= hook names its settings file here.
+Extra Claude settings for claude-code and claude-code-tmux sessions, as a file path (=~/= is expanded) or a JSON string: hooks, usually. claude-code passes them as =--settings=; claude-code-tmux already writes =--settings= for its readiness hooks and merges these in, appending hook arrays per event. A host that gates tool calls with a =PreToolUse= hook names its settings file here.
 
 #+begin_src yaml
 ai:
@@ -501,6 +503,8 @@ So libreclaw sets =--sandbox workspace-write= instead. codex defaults to =read-o
 The two settings conflict deliberately: ai-glib refuses to build an argv naming both a bypass and a restrictive sandbox, and it refuses before spawning anything.
 
 - Models are codex's own ids --- =gpt-6-astra= (the default), =gpt-5.6-sol=, =gpt-5.6-terra=, =gpt-5.6-luna=, =gpt-5.5=, =gpt-5.4-mini=, =gpt-5.3-codex-spark=.
+- =codex exec= reports the running total of its thread, so a turn is booked as the difference from the last one (Since 0.48.0). The totals are kept in =codex-usage.json= in =session.persist_dir=, so the first turn after a restart counts against a budget too. A thread that is not in the file has one turn of unknown usage.
+- A turn that fails or is stopped is booked with what codex had reported by then (Since 0.48.0). Over =app-server= that is every response that had ended. =exec= names no usage for a failed turn; it is counted with the thread's next one.
 - Reasoning effort is passed as =-c model_reasoning_effort=, validated against a known set rather than interpolated --- the value lands in TOML, not in a shell argument.
 
 *** Model Fallback Chain
@@ -574,7 +578,7 @@ A config reload makes a new list with nothing held. A session that was on a fall
 One list is shared by every session of the app, because a usage limit belongs to the account. When one conversation meets it, every other one would too.
 
 **** Context
-A session id belongs to the CLI and login that issued it. A move between two entries on the same CLI and the same login (Claude Code =opus= to =sonnet=) keeps the conversation. Any other move (claude-code to codex-cli, or to another login) starts a new conversation on the fallback. The primary's session id is kept and resumed when the agent comes back. The turns run on the fallback are then not in the primary's history. The =agent.failover= frame says =context_lost: true= when this happens. Session persistence saves the primary's session id while a session is on a fallback on another login (=lc_session_get_persistent_session_id()=). A restart therefore resumes the agent's own conversation on its own backend.
+A session id belongs to the CLI and login that issued it. A move between two entries on the same CLI and the same login (Claude Code =opus= to =sonnet=) keeps the conversation. Any other move (claude-code to codex-cli, or to another login) starts a new conversation on the fallback. The primary's session id is kept and resumed when the agent comes back. The turns run on the fallback are then not in the primary's history. The =agent.failover= frame says =context_lost: true= when this happens. Session persistence saves the primary's session id while a session is on a fallback on another login (=lc_session_get_persistent_session_id()=). A restart therefore resumes the agent's own conversation on its own backend. An id read back after a restart goes to the agent's own backend, whichever CLI that is (Since 0.48.0; before, only Claude Code agents went on with their conversation).
 
 A per-turn model (=chat.message_in='s =model=) applies only on the primary: it names a model of the agent's own backend. A session that a per-room override moved to another provider is not routed by the list.
 
@@ -616,7 +620,8 @@ startup and inactivity bounds; it does not use the subprocess deadline.
 |---------------------------+---------+----------+------------------+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | =process_timeout_ms= | integer | no | =0= (disabled) | Optional wall-clock deadline in milliseconds for one synchronous or streaming CLI subprocess run. A positive value kills the child and fails the turn on expiry. The tmux provider uses its own command and inactivity bounds. |
 | =background_wait_ms= | integer | no | =1800000= (30 min) | (Since 0.30.15) How long a streamed turn keeps going after the CLI ended it with background work of its own still running (a Claude Code sub-agent or background shell). The CLI runs another turn by itself when the work finishes, and that turn's text is appended to the reply. On expiry the CLI is stopped and the reply ends with a note naming the work. =0= waits as long as the CLI runs. See [[*Late turns (Since 0.30.15)][Late turns]]. |
-| =confine_tools= | boolean | no | =false= | (Since 0.40.0) Run every CLI client this agent builds -- primary, fallbacks, per-room overrides and prompt jobs -- with ai-glib's =confine-tools=: the CLI's own shell, file and web-fetch tools are taken away, and the MCP servers the workspace names (=.mcp.json= and the session's own config) are kept. For a host that serves shell and file tools running in the agent's own computer. Only an explicit =true= turns it on. =claude-code=, =claude-tmux=, =grok-build= and =opencode= honour it; =codex-cli=, =cursor=, =antigravity= and =acp= cannot, and every turn on one is refused by ai-glib with the reason (and a warning is logged when the client is set up) -- never run with its tools. No permission bypass that would undo it is forced: =codex-cli= is never given its sandbox-lifting bypass flag. See ai-glib's =docs/confine-tools.org=. |
+| =confine_tools= | boolean | no | =false= | (Since 0.40.0) Run every CLI client this agent builds -- primary, fallbacks, per-room overrides and prompt jobs -- with ai-glib's =confine-tools=: the CLI's own shell, file and web-fetch tools are taken away, and the MCP servers of =ai.mcp_config= and of the session's own config are kept. Since 0.48.0 nothing is read from the workspace: not its =.mcp.json=, nor (for =claude-code= and =claude-tmux=) its =.claude/= settings, hooks, skills, commands and agents or its =CLAUDE.md= files and what they import, because a confined agent writes that directory from its computer. A host that also wants git kept from a repository there sets =GIT_DIR= and =GIT_CONFIG_*= in libreclaw's environment: every CLI is given them (=claude-tmux= a short list of them, see ai-glib's =docs/confine-tools.org=), and =!check-upgrade= and =!upgrade=, which are about libreclaw's own checkout, leave out where they point. The host's own hooks and rules, =ai.claude.settings_path=, still apply. For a host that serves shell and file tools running in the agent's own computer. Only an explicit =true= turns it on. =claude-code=, =claude-tmux=, =grok-build= and =opencode= honour it; =codex-cli=, =cursor=, =antigravity= and =acp= cannot, and every turn on one is refused by ai-glib with the reason (and a warning is logged when the client is set up) -- never run with its tools. No permission bypass that would undo it is forced: =codex-cli= is never given its sandbox-lifting bypass flag. See ai-glib's =docs/confine-tools.org=. It also guards what libreclaw itself opens in the agent's directories: see [[*Files in a Confined Agent's Directories][Files in a Confined Agent's Directories]]. |
+| =mcp_config= | string | no | unset | (Since 0.48.0) The absolute path (=~/= is expanded) of a ={"mcpServers": {...}}= file that is the only MCP configuration of every CLI client this agent builds. The workspace's =.mcp.json= and the CLI's own configuration are not read; the session's own provisioned servers ([[file:mcp-server.org][mcp-server.org]]) are still added. Keep the file where the agent cannot write it. A path that is not absolute refuses every turn, and a missing file is a warning in the log. Unset, the workspace's =.mcp.json= is used, unless =confine_tools= is on. =cursor=, =antigravity= and =acp= have no switch that leaves their own configuration out. |
 | =tmux.socket=             | string  | no       | ="libreclaw"=    | (Since 0.23.7) tmux server socket the =claude-code-tmux= provider runs sessions on (=tmux -L <name>=). Inspect with =tmux -L libreclaw list-sessions=. *Do not set this to ="default"=*: that is the socket a bare =tmux= uses, and a tmux server is all-or-nothing --- anything that kills it kills every session on it, so sharing it lets a LibreClaw teardown destroy your own hand-started tmux sessions. |
 | =tmux.command_timeout_ms= | integer | no       | =30000= (30 s)   | Deadline for each tmux plumbing command the =claude-code-tmux= provider runs (=new-session=, =send-keys=, =load-buffer=, =paste-buffer=, =kill-session=, ...). These complete in milliseconds when tmux is healthy; the deadline only matters when the tmux server wedges. On expiry the command is killed. |
 
@@ -624,10 +629,42 @@ startup and inactivity bounds; it does not use the subprocess deadline.
 ai:
   process_timeout_ms: 0
   confine_tools: false
+  # mcp_config: /srv/agents/kudu/mcp.json   # the only MCP servers it gets
   tmux:
     socket: "libreclaw"
     command_timeout_ms: 30000
 #+end_src
+
+*** Files in a Confined Agent's Directories
+
+(Since 0.48.0) A confined agent can write its workspace, and libreclaw runs outside the agent's confinement. So with =ai.confine_tools= on, every file libreclaw opens under =agent.workspace= or =session.persist_dir= is opened strictly:
+
+- No symbolic link below the directory is followed, neither the file nor a directory on the way to it. The directory itself may be reached through a link: that is the operator's.
+- Only a regular file is read. A FIFO, a device or a socket is refused, and never waited for.
+- A text file (identity files, the heartbeat file, skills, credentials) is read up to 4 MiB; an attachment, a voice message or a session store (=sessions.yaml=, =messages.yaml=) up to 256 MiB.
+- A write replaces a link by a file, and never writes through one. That includes the exit code a background job leaves (=<id>.done=).
+- What SQLite opens beside a session database by itself (=-journal=, =-wal=, =-shm=) is a regular file, or it is removed with a warning before the database is opened. One that cannot be removed keeps the database shut.
+
+A file that is refused is logged and treated as one that could not be read: an identity file is left out of the system prompt, a heartbeat is skipped, a skill is not listed, an attachment is not saved, a session database is not opened.
+
+Without =ai.confine_tools= the files are opened as before, links included, so a persona kept in a dotfiles repository and linked into the workspace (GNU Stow) keeps working. To confine such an agent, copy the files in, or link the workspace directory as a whole.
+
+*** Stored AI Session Ids
+
+(Since 0.48.0) The id a conversation resumes by is letters, digits, =-= and =_=, does not begin with =-=, and is at most 128 characters. An id in the session store that is anything else is dropped with a warning and that conversation starts fresh. An =acp= agent names its sessions as it likes and is given the name as JSON, so its ids are any text without control characters, up to 1024 bytes. The first rule is also asked of a model and an effort level before a CLI is started.
+
+An id is only ever given to the CLI type and login directory that issued it (since 0.48.0). Both are stored with it (=ai_logins=, a line per CLI: the id, the type, the directory, and =?= when no turn has shown yet that the id is that login's, parted by tabs), so:
+
+- an agent moved to another =ai.provider= starts a new conversation there, and finds its old one again when it is moved back;
+- a message that asks for another CLI (=$OVERRIDE=, =!swap_model=, routing, a fallback) does not take the agent's own conversation away, also when it is the first one after a restart;
+- the CLI's own directory is one login, unnamed or spelled out (=ai.config_dir: ~/.claude=);
+- when the directory a stored id belongs to is no longer configured and no longer there, it may have been renamed: the id is offered once to the login of the same CLI that is configured now. A CLI that knows it goes on with the conversation, one that does not starts a new one. A directory that is still there is another login, and its conversation stays with it; so does an id that a configured login already has.
+
+A CLI that says it does not know the id is run once more without it, and the conversation starts fresh. The CLI must say so in words ai-glib knows. Any other failure is the turn's own: the turn fails and the id is kept, because the CLI may have acted before it failed.
+
+An id stored by an older version has no type and is taken to be the configured =ai.provider='s. Only for such an id is there a second guess: when its first turn is streamed (turn steps on, or steering on), shows no output and no tool, and ends with a plain error exit that names no other cause (an HTTP status, the API, the network, a limit, a login, a model), the turn is run once more without the id, with a warning that names it.
+
+When the second run fails too, the id is kept. Closing a conversation (=!new=) closes it for every CLI.
 
 *** Late turns (Since 0.30.15)
 Claude Code can end a turn -- write its =result= -- while a sub-agent or
@@ -1264,6 +1301,8 @@ sessions:
     prompt_preview: "Can you help me with..."
     created_at: 1740000000
     last_activity: 1740001000
+    ai_logins: |            # since 0.48.0: whose the ids are
+      session-uuid-here	claude-code
   "cron::heartbeat":
     ai_session_id: "cron-session-uuid"
 
@@ -1514,7 +1553,7 @@ Controls in-flight message tracking. When a channel has =track_messages: true=, 
 *** How It Works
 1. When a message arrives on a channel with =track_messages: true=, it is registered in the message tracker with a unique ID (e.g., =msg-1-1740000000=).
 2. The tracker persists to =messages.yaml= in the =persist_dir=.
-3. When the AI response is delivered (or fails), the message is removed from the tracker.
+3. When the AI response is delivered (or fails, or is stopped with =!stop=), the message is removed from the tracker. A message that LibreClaw's own stop cut off, or that was still waiting, stays (Since 0.48.0).
 4. On restart, any messages still in the tracker are resumed: LibreClaw sets the AI session ID, sends ="continue"= to the session, and routes the response back to the original channel/room. A message that came to a session with no AI conversation yet has nothing to continue, and only its first words were kept: its room is told that it went unanswered and asked to send it again (Since 0.47.0).
 
 *** Tracked Message State
@@ -1612,7 +1651,7 @@ Lifecycle hooks execute shell commands at key points in the message pipeline. Se
 | =post_receive=  | list of strings | no       | ---     | Commands run after plugin filters, before routing. stdout prepended to message body.          |
 | =pre_prompt=    | list of strings | no       | ---     | Commands run before the AI chat call. stdout prepended to user message.                       |
 | =post_prompt=   | list of strings | no       | ---     | Commands run after AI response. stdout appended to response.                                  |
-| =timeout_seconds= | integer       | no       | =60=    | How long one hook command may run before it is killed with its process group and counted as failed. =0= means no limit. Since 0.43.1 (VENTURE #712). |
+| =timeout_seconds= | integer       | no       | =60=    | How long one hook command may run before it is killed with its process group and counted as failed. =0= means no limit. Since 0.43.1 (VENTURE #712). Stopping a turn (=!stop=, or the app stopping) kills the hook it is in the same way, whatever this says; stopping the app also ends the =pre_receive=, =post_receive= and =guardian= hooks of messages that are no turn yet, and drops those messages (Since 0.48.0). |
 
 All hook commands receive =LC_HOOK_*= environment variables with message context. See [[file:hooks.org#environment-variables][Hooks - Environment Variables]].
 
@@ -2006,12 +2045,13 @@ Embedded web dashboard for monitoring sessions, messages, and audit logs. Provid
 |----------------+---------+----------+---------------+------------------------------------------------------------------------------------------------------------|
 | =enabled=      | boolean | yes      | =false=       | Enable or disable the dashboard.                                                                           |
 | =port=         | integer | no       | =8484=        | HTTP port to listen on.                                                                                    |
-| =bind_address= | string  | no       | ="127.0.0.1"= | Network address to bind to. Use ="0.0.0.0"= for external access (not recommended without a reverse proxy). |
+| =bind_address= | string  | no       | ="127.0.0.1"= | Network address to bind to: an IP address, or =localhost= for =127.0.0.1=. Use ="0.0.0.0"= for external access (not recommended without a reverse proxy). |
 | =allowed_hosts= | list of strings | no | --- | (Since 0.45.0) Host names a request's =Host= may carry besides IP addresses and =localhost=, e.g. the name a reverse proxy forwards. Any other =Host= is refused with =403=. |
 
 *** Request guard (Since 0.45.0, VENTURE #762)
 The dashboard has no login, and a loopback port is reachable by every web page the operator's browser opens: a cross-site =text/plain= POST needs no preflight, and DNS rebinding makes a hostile page same-origin with =127.0.0.1=.  So every request is checked before its body is read, and every write before it does anything:
 
+- *Frames.* Every answer carries =X-Frame-Options: DENY= and =Content-Security-Policy: frame-ancestors 'none'= (since 0.48.0), so no site can show a page in a frame and take a click on it.
 - *Host.* An IP address, =localhost=, or a name in =allowed_hosts=; anything else is =403=.  A rebinding attack needs a DNS name of the attacker's, so it stops here.
 - *Method and size.* Only =GET=, =HEAD= and =POST= are read (=405=); a body over 1 MiB is refused unread (=413=).
 - *Writes* (=/api/chat/send=, =/api/chat/switch=, =/api/commands/run=, =/inbox/state=, =/inbox/answer=, =/inbox/delete=) must be a =POST= (=405=), same-origin when the browser says so (=Origin= equal to =http(s)://= plus =Host=, =Sec-Fetch-Site= =same-origin= or =none=; =403= otherwise), and carry the dashboard's CSRF token (=403= without it): the =csrf_token= field the pages render into their forms, or an =X-CSRF-Token= header.  A script reads the token from =GET /api/csrf= (=Cache-Control: no-store=, no CORS header, so only a same-origin page can read it).  The token is minted from the kernel at each start.

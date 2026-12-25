@@ -426,8 +426,9 @@ lc_config_get_ai_command_for(LcConfig    *self,
  *
  * Returns "ai.confine_tools": whether every CLI client this agent builds
  * runs with ai-glib's #AiCliClient:confine-tools -- its own shell, file
- * and web-fetch tools taken away, the MCP servers its workspace names
- * kept.  A host that serves shell and file tools running in the agent's
+ * and web-fetch tools taken away, its host's MCP servers kept
+ * (lc_config_get_mcp_config()), and nothing read from the workspace: not
+ * its `.mcp.json`, nor the settings and hooks a CLI looks for there.  A host that serves shell and file tools running in the agent's
  * own computer sets it.  A backend that cannot honour it (codex, cursor,
  * antigravity, acp) is refused at every turn by ai-glib, with the reason,
  * rather than run with its tools; lc_client_factory_apply_config() also
@@ -439,6 +440,27 @@ lc_config_get_ai_command_for(LcConfig    *self,
  */
 gboolean
 lc_config_get_ai_confine_tools(LcConfig *self);
+
+/**
+ * lc_config_get_mcp_config:
+ * @self: an #LcConfig
+ *
+ * Returns "ai.mcp_config": the absolute path of the one MCP configuration
+ * file (`{"mcpServers": {...}}`) every CLI client this agent builds uses.
+ * The workspace's `.mcp.json` and the CLI's own configuration are then not
+ * read; the session's own provisioned servers are still added.  It is for
+ * a host whose agent can write its workspace: the file belongs where the
+ * agent cannot.
+ *
+ * A leading `~/` is the home directory.  A path that is not absolute is refused by
+ * ai-glib at every turn.
+ *
+ * Returns: (transfer none) (nullable) (type filename): the path, or %NULL
+ *
+ * Since: 0.48.0
+ */
+const gchar *
+lc_config_get_mcp_config(LcConfig *self);
 
 /**
  * lc_config_get_ai_steer:

@@ -118,7 +118,7 @@ When the wizard is told OpenAI, the =config.yaml= it writes says =provider: "ope
 - Hatch *refuses to start* if =agent.workspace= already exists, unless you pass =--overwrite-in-place=
 - =--overwrite-in-place= requires *two separate YES confirmations* before proceeding
 - Each individual file that already exists inside the workspace requires its own YES confirmation before being overwritten
-- Hatch never touches files outside =agent.workspace=
+- Hatch never touches files outside =agent.workspace=, as long as nothing in it links out of it: hatch is run by a person and follows links. The workspace of an agent with =ai.confine_tools= is the agent's to write, so do not run hatch again on it as it stands. Stop the agent, and either give hatch a new directory and move what you want to keep into it, or look for links first (=find <workspace> -type l=)
 - A =config.yaml= hatch writes is readable by its owner only (mode =0600=, also when it replaces one that was not), because it may hold access tokens, and the =.gitignore= written beside it names it (Since 0.47.0). A =.gitignore= that already exists is left alone: add =config.yaml= to it yourself
 
 ** After Hatch

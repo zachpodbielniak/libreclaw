@@ -317,6 +317,13 @@ struct _LcDatabaseInterface {
                             gint64     *audit_entries,
                             GError    **error);
     GPtrArray * (*sum_token_usage) (LcDatabase *self, GError **error);
+
+    /* which CLI a stored conversation's ids belong to (Since 0.48.0) */
+    gboolean (*set_session_logins) (LcDatabase  *self,
+                                    const gchar *session_key,
+                                    const gchar *ai_session_id,
+                                    const gchar *ai_logins,
+                                    GError     **error);
 };
 
 /* ---- Convenience wrappers ---- */
@@ -943,6 +950,30 @@ gboolean    lc_database_delete_inbox_item (LcDatabase *self,
                                            gint64      id,
                                            GError    **error);
 
+/**
+ * lc_database_set_session_logins:
+ * @self: an #LcDatabase
+ * @session_key: the session
+ * @ai_session_id: the id its row was saved with
+ * @ai_logins: (nullable): #LcDbSession.ai_logins, or %NULL for none known
+ * @error: (nullable): return location for a #GError
+ *
+ * Records which CLI and login has which id of a stored conversation.  Only
+ * while the row holds @ai_session_id: another save may have come between,
+ * and then there is nothing to do.  A save that changes the id clears what
+ * was recorded.  A database without the function keeps none, and the ids
+ * are taken for the configured CLI's, as those of older versions are.
+ *
+ * Returns: %FALSE with @error set when the write failed
+ *
+ * Since: 0.48.0
+ */
+gboolean    lc_database_set_session_logins (LcDatabase  *self,
+                                            const gchar *session_key,
+                                            const gchar *ai_session_id,
+                                            const gchar *ai_logins,
+                                            GError     **error);
+
 /* ---- Row types returned by load functions ---- */
 
 /**
@@ -960,6 +991,10 @@ typedef struct {
     gchar  *prompt_preview;
     gint64  created_at;
     gint64  last_activity; /* unix seconds; 0 means the row has no clock */
+    gchar  *ai_logins;     /* nullable: which CLI and login has which id of
+                            * the conversation, a line each: ID, CLI,
+                            * DIRECTORY and "?" for a guess, parted by tabs
+                            * (Since 0.48.0) */
 } LcDbSession;
 
 LcDbSession * lc_db_session_new  (const gchar *session_key,
@@ -996,6 +1031,7 @@ typedef struct {
     gchar  *prompt_preview;
     gint64  created_at;
     gint64  closed_at;
+    gchar  *ai_logins;     /* as in #LcDbSession (Since 0.48.0) */
 } LcDbArchivedSession;
 
 LcDbArchivedSession * lc_db_archived_session_new  (const gchar *key,

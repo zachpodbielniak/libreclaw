@@ -8,6 +8,7 @@
  */
 
 #include "libreclaw.h"
+#include "util/lc-guarded-file.h"
 
 #include <string.h>
 #include "util/lc-source.h"
@@ -247,7 +248,7 @@ scan_directory_recursive(
     const gchar *entry;
     GError      *error = NULL;
 
-    dir = g_dir_open(dir_path, 0, &error);
+    dir = lc_guarded_dir_open(dir_path, &error);
     if (dir == NULL) {
         g_warning("Could not open skills directory '%s': %s",
                   dir_path,
@@ -265,7 +266,7 @@ scan_directory_recursive(
 
         path = g_build_filename(dir_path, entry, NULL);
 
-        if (g_file_test(path, G_FILE_TEST_IS_DIR)) {
+        if (lc_guarded_is_dir(path)) {
             scan_directory_recursive(skills, path);
             continue;
         }
@@ -314,7 +315,7 @@ load_skills(const gchar *skills_dir)
     if (skills_dir == NULL)
         return skills;
 
-    if (!g_file_test(skills_dir, G_FILE_TEST_IS_DIR)) {
+    if (!lc_guarded_is_dir(skills_dir)) {
         g_debug("Skills directory does not exist: %s", skills_dir);
         return skills;
     }

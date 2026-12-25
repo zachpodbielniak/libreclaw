@@ -8,6 +8,12 @@
  */
 
 #include "libreclaw.h"
+#include "channel/lc-channel-private.h"
+#include "util/lc-source.h"
+
+/* How often a channel that is to close is asked whether it has sent
+ * everything. */
+#define CLOSE_POLL_MS (20)
 
 /* Signal identifiers */
 enum {
@@ -27,11 +33,14 @@ static guint signals[N_SIGNALS] = { 0 };
  * "message-received" signal and re-emits it on itself, providing a
  * single aggregation point for all inbound messages.
  */
+typedef struct _CloseOp CloseOp;
+
 struct _LcChannelManager
 {
     GObject      parent_instance;
     GHashTable  *channels;       /* gchar* (owned) -> LcChannel* (owned ref) */
     GHashTable  *handler_ids;    /* gchar* (owned) -> GUINT_TO_POINTER(handler_id) */
+    CloseOp     *closing;        /* close_all_async(), which holds us */
 };
 
 G_DEFINE_FINAL_TYPE(LcChannelManager, lc_channel_manager, G_TYPE_OBJECT)
@@ -565,6 +574,156 @@ lc_channel_manager_disconnect_all_async(
         lc_channel_disconnect_async(channel, cancellable,
                                     on_channel_disconnect_complete, bulk_data);
     }
+}
+
+/* lc_channel_manager_close_all_async() under way; ends with its task. */
+struct _CloseOp
+{
+    GTask     *task;
+    GPtrArray *open;        /* LcChannel, not told to disconnect yet */
+    GPtrArray *told;        /* LcChannel, told */
+    guint      remaining;   /* of those, how many have not answered */
+    gint64     latest;
+    gint64     end;
+    guint      timer;
+    gboolean   stepping;    /* close_op_step() is at it */
+    GError    *first_error;
+};
+
+static void close_op_step(CloseOp *op);
+
+static void
+on_channel_closed(
+    GObject      *source,
+    GAsyncResult *res,
+    gpointer      user_data
+){
+    CloseOp *op = user_data;
+    g_autoptr(GError) error = NULL;
+
+    if (!lc_channel_disconnect_finish(LC_CHANNEL(source), res, &error) &&
+        op->first_error == NULL)
+        op->first_error = g_steal_pointer(&error);
+    op->remaining--;
+    close_op_step(op);
+}
+
+static guint
+count_sends(GPtrArray *channels)
+{
+    guint sends = 0;
+    guint i;
+
+    for (i = 0; i < channels->len; i++)
+        sends += lc_channel_get_sends_in_flight(g_ptr_array_index(channels, i));
+    return sends;
+}
+
+/* Tells the channels that are done sending, and ends the operation when
+ * nothing is left of it. */
+static void
+close_op_step(CloseOp *op)
+{
+    g_autoptr(GTask) task = NULL;
+    LcChannelManager *self = g_task_get_source_object(op->task);
+    gint64 now = g_get_monotonic_time();
+    guint i = 0;
+
+    /* A channel that answers, or emits, from within its disconnect. */
+    if (op->stepping)
+        return;
+    op->stepping = TRUE;
+
+    while (i < op->open->len) {
+        LcChannel *channel = g_ptr_array_index(op->open, i);
+        guint sends = lc_channel_get_sends_in_flight(channel);
+
+        if (sends > 0 && now < op->latest) {
+            i++;
+            continue;
+        }
+        if (sends > 0)
+            g_message("Shutdown: channel '%s' was still sending %u message(s)",
+                      lc_channel_get_id(channel), sends);
+        g_ptr_array_add(op->told, g_object_ref(channel));
+        g_ptr_array_remove_index(op->open, i);
+        op->remaining++;
+        lc_channel_disconnect_async(channel, NULL, on_channel_closed, op);
+    }
+    op->stepping = FALSE;
+
+    if (op->open->len > 0 || op->remaining > 0 ||
+        (count_sends(op->told) > 0 && now < op->end))
+        return;
+
+    task = g_steal_pointer(&op->task);
+    self->closing = NULL;
+    lc_source_remove(op->timer);
+    if (op->first_error != NULL)
+        g_task_return_error(task, g_steal_pointer(&op->first_error));
+    else
+        g_task_return_boolean(task, TRUE);
+    g_ptr_array_unref(op->open);
+    g_ptr_array_unref(op->told);
+    g_free(op);
+}
+
+static gboolean
+on_close_poll(gpointer user_data)
+{
+    CloseOp *op = user_data;
+
+    /* Nothing left to look at: on_channel_closed() ends it. */
+    if (op->open->len == 0 && op->remaining > 0 &&
+        g_get_monotonic_time() >= op->end) {
+        op->timer = 0;
+        return G_SOURCE_REMOVE;
+    }
+    close_op_step(op);
+    return G_SOURCE_CONTINUE;
+}
+
+void
+lc_channel_manager_close_all_async(
+    LcChannelManager    *self,
+    gint64               latest,
+    gint64               end,
+    GAsyncReadyCallback  callback,
+    gpointer             user_data
+){
+    CloseOp *op;
+    GHashTableIter iter;
+    gpointer value;
+
+    g_return_if_fail(LC_IS_CHANNEL_MANAGER(self));
+    g_return_if_fail(self->closing == NULL);
+
+    op = g_new0(CloseOp, 1);
+    op->task = g_task_new(self, NULL, callback, user_data);
+    g_task_set_source_tag(op->task, lc_channel_manager_close_all_async);
+    op->open = g_ptr_array_new_with_free_func(g_object_unref);
+    op->told = g_ptr_array_new_with_free_func(g_object_unref);
+    op->latest = latest;
+    op->end = end;
+    g_hash_table_iter_init(&iter, self->channels);
+    while (g_hash_table_iter_next(&iter, NULL, &value))
+        g_ptr_array_add(op->open, g_object_ref(value));
+
+    self->closing = op;
+    op->timer = lc_timeout_add(CLOSE_POLL_MS, on_close_poll, op);
+    close_op_step(op);
+}
+
+void
+lc_channel_manager_close_now(LcChannelManager *self)
+{
+    g_return_if_fail(LC_IS_CHANNEL_MANAGER(self));
+
+    if (self->closing == NULL)
+        return;
+    self->closing->latest = 0;
+    self->closing->end = 0;
+    close_op_step(self->closing);
 }
 
 /*

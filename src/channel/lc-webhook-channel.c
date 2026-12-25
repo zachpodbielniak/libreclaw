@@ -8,6 +8,7 @@
  */
 
 #include "libreclaw.h"
+#include "util/lc-guarded-file.h"
 #include "channel/lc-webhook-channel-private.h"
 #include "util/lc-secret.h"
 
@@ -117,7 +118,7 @@ load_tokens_from_file(
     }
 
     parser = yaml_parser_new();
-    if (!yaml_parser_load_from_file(parser, path, error))
+    if (!lc_guarded_yaml_load(parser, path, error))
         return FALSE;
 
     document = yaml_parser_dup_document(parser, 0);
@@ -163,6 +164,22 @@ load_tokens_from_file(
 
         if (name == NULL || value == NULL) {
             g_warning("Webhook token entry %u: missing name/value, skipping", i);
+            continue;
+        }
+
+        /* An empty secret is no secret: "token=" would match it. */
+        if (value[0] == '\0') {
+            g_warning("Webhook token entry %u ('%s'): the value is empty, "
+                      "skipping", i, name);
+            continue;
+        }
+
+        /* Nothing expands it in this file, so it is a secret anybody can
+         * read in the documentation the entry was copied from. */
+        if (g_regex_match_simple("\\$\\{[^}]*\\}", value, 0, 0)) {
+            g_warning("Webhook token entry %u ('%s'): the value is a "
+                      "placeholder that was never filled in, skipping",
+                      i, name);
             continue;
         }
 
@@ -543,7 +560,7 @@ on_http_request_dispatch(
         token = g_hash_table_lookup(query, "token");
     }
 
-    if (token == NULL) {
+    if (token == NULL || token[0] == '\0') {
         send_json(msg, 401, "{\"error\":\"Missing authentication token\"}");
         return;
     }

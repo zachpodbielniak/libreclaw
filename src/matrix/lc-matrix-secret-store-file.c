@@ -33,6 +33,7 @@
  */
 
 #include "matrix/lc-matrix-secret-store-file.h"
+#include "util/lc-guarded-file.h"
 #include "matrix/lc-matrix-crypto-util.h"
 #include "lc-error.h"
 
@@ -309,7 +310,7 @@ lc_matrix_secret_store_file_new(
     /* the directory, its last component never a symlink */
     parent = g_path_get_dirname(directory);
     base = g_path_get_basename(directory);
-    parent_fd = open(parent, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    parent_fd = lc_guarded_dir_fd(parent);
     if (parent_fd < 0) {
         lc_matrix_set_errno_error(error, errno, "Cannot open the Matrix secrets directory");
         return NULL;

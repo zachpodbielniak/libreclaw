@@ -453,6 +453,10 @@ on_warning(
     gpointer        user_data
 ){
     (void)user_data;
+    /* The poll of an earlier test's channel, which ends with that test's
+     * server and so may say this in the next test. */
+    if (strstr(message, "cannot be selected") != NULL)
+        return;
     if (strstr(message, "no mail is read") != NULL) {
         warned++;
         return;

@@ -8,7 +8,9 @@
  */
 
 #include "libreclaw.h"
+#include "util/lc-guarded-file.h"
 
+#include <unistd.h>
 #include <glib/gstdio.h>
 
 struct _LcAttachmentsConfig {
@@ -135,8 +137,12 @@ lc_attachments_config_get_cleanup_after_seconds(const LcAttachmentsConfig *ac)
 static gboolean
 rm_rf(const gchar *root, const gchar *path)
 {
-    gchar  *argv[4];
+    gchar  *argv[5];
     GError *err = NULL;
+    g_autofree gchar *cwd = NULL;
+    g_autofree gchar *name = NULL;
+    gint    held = -1;
+    gboolean ok;
 
     if (root == NULL || path == NULL)
         return FALSE;
@@ -149,13 +155,29 @@ rm_rf(const gchar *root, const gchar *path)
 
     argv[0] = (gchar *)"/bin/rm";
     argv[1] = (gchar *)"-rf";
-    argv[2] = (gchar *)path;
-    argv[3] = NULL;
+    argv[2] = (gchar *)"--";
+    argv[3] = (gchar *)path;
+    argv[4] = NULL;
+    if (lc_guarded_covers(root)) {
+        /*
+         * The agent can write above @path, so the removal is made from the
+         * directory that was checked, by name: rm looks nothing else up.
+         */
+        held = lc_guarded_dir_fd(root);
+        if (held < 0)
+            return FALSE;
+        cwd = g_strdup_printf("/proc/%d/fd/%d", (gint)getpid(), held);
+        name = g_path_get_basename(path);
+        argv[3] = name;
+    }
 
-    if (!g_spawn_sync(NULL, argv, NULL,
+    ok = g_spawn_sync(cwd, argv, NULL,
                       G_SPAWN_STDOUT_TO_DEV_NULL |
                       G_SPAWN_STDERR_TO_DEV_NULL,
-                      NULL, NULL, NULL, NULL, NULL, &err))
+                      NULL, NULL, NULL, NULL, NULL, &err);
+    if (held >= 0)
+        close(held);
+    if (!ok)
     {
         g_warning("attachments: failed to rm -rf %s: %s",
                   path, err ? err->message : "unknown");
@@ -184,13 +206,13 @@ lc_attachments_config_purge_tmpdir(const LcAttachmentsConfig *ac)
     if (tmpdir == NULL || tmpdir[0] == '\0')
         return 0;
 
-    if (!g_file_test(tmpdir, G_FILE_TEST_IS_DIR)) {
+    if (!lc_guarded_is_dir(tmpdir)) {
         g_debug("attachments: tmpdir '%s' not present, nothing to purge",
                 tmpdir);
         return 0;
     }
 
-    dir = g_dir_open(tmpdir, 0, &err);
+    dir = lc_guarded_dir_open(tmpdir, &err);
     if (dir == NULL) {
         g_debug("attachments: cannot open '%s' for purge: %s",
                 tmpdir, err ? err->message : "unknown");
@@ -211,7 +233,7 @@ lc_attachments_config_purge_tmpdir(const LcAttachmentsConfig *ac)
          */
         full = g_build_filename(tmpdir, entry, NULL);
 
-        if (g_stat(full, &sb) != 0)
+        if (g_lstat(full, &sb) != 0)
             continue;
 
         if ((gint64)sb.st_mtime + ttl_secs > now)

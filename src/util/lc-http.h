@@ -259,4 +259,46 @@ lc_http_send_and_read(
     GError       **error
 );
 
+/**
+ * lc_http_host_name: (skip)
+ * @host: (nullable): a Host header's value
+ *
+ * Returns: (transfer full) (nullable): its host part, lowercased and
+ *   without an IPv6 address's brackets, or %NULL when it is malformed
+ */
+G_GNUC_INTERNAL
+gchar *
+lc_http_host_name(const gchar *host);
+
+/**
+ * lc_http_host_is_literal: (skip)
+ * @host: (nullable): a Host header's value
+ *
+ * Whether a request's Host is an IP address or "localhost".  A page on a
+ * site whose name was made to resolve to this machine (DNS rebinding) is
+ * same-origin with a server here and sends no Origin on a GET, but its
+ * browser still names the site in Host.
+ *
+ * Returns: %TRUE when no DNS name is involved
+ */
+G_GNUC_INTERNAL
+gboolean
+lc_http_host_is_literal(const gchar *host);
+
+/**
+ * lc_http_bind_address_new: (skip)
+ * @bind_address: (nullable): a configured bind address
+ * @error: (out) (optional): return location for a #GError
+ *
+ * The address a listener binds: the IPv4 loopback for %NULL and for
+ * "localhost", an IP address as it is written.  Any other name is an error
+ * and never another address: a listener that is not where it was told to
+ * be is running somewhere nobody knows about.
+ *
+ * Returns: (transfer full) (nullable): the address, or %NULL with @error
+ */
+G_GNUC_INTERNAL
+GInetAddress *
+lc_http_bind_address_new(const gchar *bind_address, GError **error);
+
 G_END_DECLS

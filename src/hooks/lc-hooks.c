@@ -8,9 +8,13 @@
  */
 
 #include "libreclaw.h"
+#include "hooks/lc-hooks-private.h"
 
 #include <string.h>
 #include <signal.h>
+#include <stdio.h>
+#include <sys/prctl.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 
 /* Number of hook points in the LcHookPoint enum */
@@ -481,6 +485,7 @@ typedef struct {
 	GError       *error;
 	gboolean      done;
 	gboolean      timed_out;
+	gboolean      stopped;       /* the caller's cancellable */
 } HookSpawn;
 
 /* The hook's own process group: a deadline kills the pipeline it
@@ -491,6 +496,9 @@ hook_child_setup(gpointer user_data)
 {
 	(void)user_data;
 	(void)setpgid(0, 0);
+	/* A process that exits takes the hook it waits for along.  The worker
+	 * that forks it is the one that waits, so it does not end first. */
+	(void)prctl(PR_SET_PDEATHSIG, SIGKILL);
 }
 
 static void
@@ -507,25 +515,132 @@ on_hook_communicated(
 	hs->done = TRUE;
 }
 
-static gboolean
-on_hook_deadline(gpointer user_data)
+/* The parent of @pid, or 0 when there is no telling. */
+static pid_t
+hook_parent_of(pid_t pid)
 {
-	HookSpawn   *hs = (HookSpawn *)user_data;
+	g_autofree gchar *path = g_strdup_printf("/proc/%d/stat", (gint)pid);
+	g_autofree gchar *text = NULL;
+	const gchar *p;
+	gchar state;
+	gint parent = 0;
+
+	if (!g_file_get_contents(path, &text, NULL, NULL))
+		return 0;
+	/* The name before it may hold anything, a ')' too. */
+	p = strrchr(text, ')');
+	if (p == NULL || sscanf(p + 1, " %c %d", &state, &parent) != 2)
+		return 0;
+	return (pid_t)parent;
+}
+
+/*
+ * Handles on everything below @root, whichever session or process group it
+ * put itself in.  A handle and not a number: what is killed later is then
+ * the process that was looked at.  A process whose parent has ended is not
+ * below anything any more, and is not found.
+ */
+static GArray *
+hook_descendants(pid_t root)
+{
+	g_autoptr(GHashTable) below = g_hash_table_new(NULL, NULL);
+	GArray *handles = g_array_new(FALSE, FALSE, sizeof(gint));
+	gboolean found = TRUE;
+
+	g_hash_table_add(below, GINT_TO_POINTER((gint)root));
+	/* Until a look round finds nobody new: they start children too. */
+	while (found) {
+		g_autoptr(GDir) proc = g_dir_open("/proc", 0, NULL);
+		const gchar *name;
+
+		found = FALSE;
+		while (proc != NULL && (name = g_dir_read_name(proc)) != NULL) {
+			pid_t pid = (pid_t)g_ascii_strtoll(name, NULL, 10);
+			pid_t parent;
+			gint fd;
+
+			if (pid <= 1 ||
+			    g_hash_table_contains(below, GINT_TO_POINTER((gint)pid)))
+				continue;
+			parent = hook_parent_of(pid);
+			if (parent <= 1 ||
+			    !g_hash_table_contains(below,
+			                           GINT_TO_POINTER((gint)parent)))
+				continue;
+			fd = (gint)syscall(SYS_pidfd_open, pid, 0);
+			if (fd < 0)
+				continue;
+			/* Still that one, now that the handle holds it */
+			if (hook_parent_of(pid) != parent) {
+				close(fd);
+				continue;
+			}
+			(void)syscall(SYS_pidfd_send_signal, fd, SIGSTOP, NULL, 0);
+			g_hash_table_add(below, GINT_TO_POINTER((gint)pid));
+			g_array_append_val(handles, fd);
+			found = TRUE;
+		}
+	}
+	return handles;
+}
+
+/* Ends the hook, everything in its group and everything below it, and the
+ * wait for it. */
+static void
+hook_kill(HookSpawn *hs)
+{
 	const gchar *ident;
 
-	hs->timed_out = TRUE;
 	ident = g_subprocess_get_identifier(hs->proc);
 	if (ident != NULL) {
 		gint64 pid;
 
 		pid = g_ascii_strtoll(ident, NULL, 10);
-		if (pid > 1)
+		if (pid > 1) {
+			g_autoptr(GArray) below = NULL;
+			guint i;
+
+			/* Held still first: a parent that ends in between hands its
+			 * children to init, and they are nobody's then. */
+			(void)kill(-(pid_t)pid, SIGSTOP);
+			below = hook_descendants((pid_t)pid);
 			(void)kill(-(pid_t)pid, SIGKILL);
+			for (i = 0; i < below->len; i++) {
+				gint fd = g_array_index(below, gint, i);
+
+				(void)syscall(SYS_pidfd_send_signal, fd, SIGKILL,
+				              NULL, 0);
+				close(fd);
+			}
+		}
 	}
 	g_subprocess_force_exit(hs->proc);
 	/* Killing the shell does not end the read while anything else
 	 * still holds the pipe; cancelling it does. */
 	g_cancellable_cancel(hs->cancellable);
+}
+
+static gboolean
+on_hook_deadline(gpointer user_data)
+{
+	HookSpawn *hs = (HookSpawn *)user_data;
+
+	hs->timed_out = TRUE;
+	hook_kill(hs);
+
+	return G_SOURCE_REMOVE;
+}
+
+static gboolean
+on_hook_stopped(
+    GCancellable *cancellable,
+    gpointer      user_data
+){
+	HookSpawn *hs = (HookSpawn *)user_data;
+
+	(void)cancellable;
+	hs->stopped = TRUE;
+	hook_kill(hs);
 
 	return G_SOURCE_REMOVE;
 }
@@ -542,19 +657,22 @@ on_hook_deadline(gpointer user_data)
  *
  * Returns: %TRUE when the command ran to a clean exit(0); its stdout in
  *   @stdout_out.  %FALSE with @error set when it could not start, timed
- *   out (G_IO_ERROR_TIMED_OUT) or exited otherwise (G_IO_ERROR_FAILED).
+ *   out (G_IO_ERROR_TIMED_OUT), was stopped by @cancellable
+ *   (G_IO_ERROR_CANCELLED) or exited otherwise (G_IO_ERROR_FAILED).
  */
 static gboolean
 hook_spawn_one(
     const gchar  *cmd,
     gchar       **envp,
     guint         timeout_seconds,
+    GCancellable *cancellable,
     gchar       **stdout_out,
     GError      **error
 ){
 	g_autoptr(GMainContext)        ctx = NULL;
 	g_autoptr(GSubprocessLauncher) launcher = NULL;
 	g_autoptr(GSource)             deadline = NULL;
+	g_autoptr(GSource)             stop = NULL;
 	const gchar                   *argv[] = { "/bin/sh", "-c", NULL, NULL };
 	HookSpawn                      hs;
 	gboolean                       ok = FALSE;
@@ -562,6 +680,9 @@ hook_spawn_one(
 	*stdout_out = NULL;
 	argv[2] = cmd;
 	memset(&hs, 0, sizeof(hs));
+
+	if (g_cancellable_set_error_if_cancelled(cancellable, error))
+		return FALSE;
 
 	ctx = g_main_context_new();
 	g_main_context_push_thread_default(ctx);
@@ -590,8 +711,18 @@ hook_spawn_one(
 		g_source_attach(deadline, ctx);
 	}
 
+	if (cancellable != NULL) {
+		stop = g_cancellable_source_new(cancellable);
+		g_source_set_callback(stop, G_SOURCE_FUNC(on_hook_stopped),
+		                      &hs, NULL);
+		g_source_attach(stop, ctx);
+	}
+
 	while (!hs.done)
 		g_main_context_iteration(ctx, TRUE);
+
+	if (stop != NULL)
+		g_source_destroy(stop);
 
 	if (deadline != NULL)
 		g_source_destroy(deadline);
@@ -602,7 +733,10 @@ hook_spawn_one(
 		g_subprocess_force_exit(hs.proc);
 	(void)g_subprocess_wait(hs.proc, NULL, NULL);
 
-	if (hs.timed_out) {
+	if (hs.stopped) {
+		g_set_error(error, G_IO_ERROR, G_IO_ERROR_CANCELLED,
+		            "stopped with its turn");
+	} else if (hs.timed_out) {
 		g_set_error(error, G_IO_ERROR, G_IO_ERROR_TIMED_OUT,
 		            "killed after %u seconds", timeout_seconds);
 	} else if (hs.error != NULL) {
@@ -660,6 +794,27 @@ lc_hooks_run(
     const gchar   *curr_tokens_str,
     const gchar   *audio_path,
     const gchar   *audio_mime
+){
+	return lc_hooks_run_cancellable(hooks, point, channel_id, room_id,
+	                                sender_id, session_key, body,
+	                                prev_tokens_str, curr_tokens_str,
+	                                audio_path, audio_mime, NULL);
+}
+
+gchar *
+lc_hooks_run_cancellable(
+    const LcHooks *hooks,
+    LcHookPoint    point,
+    const gchar   *channel_id,
+    const gchar   *room_id,
+    const gchar   *sender_id,
+    const gchar   *session_key,
+    const gchar   *body,
+    const gchar   *prev_tokens_str,
+    const gchar   *curr_tokens_str,
+    const gchar   *audio_path,
+    const gchar   *audio_mime,
+    GCancellable  *cancellable
 ){
 	GStrv    cmds;
 	gchar  **cmd;
@@ -764,7 +919,7 @@ lc_hooks_run(
 		       hook_point_name(point), *cmd);
 
 		if (hook_spawn_one(*cmd, envp, hooks->timeout_seconds,
-		                   &stdout_buf, &err))
+		                   cancellable, &stdout_buf, &err))
 		{
 			if (stdout_buf != NULL && stdout_buf[0] != '\0') {
 				g_string_append(output, stdout_buf);
@@ -774,6 +929,11 @@ lc_hooks_run(
 		                           G_IO_ERROR_FAILED)) {
 			g_info("Hook [%s]: command exited non-zero: %s",
 			       hook_point_name(point), *cmd);
+		} else if (g_error_matches(err, G_IO_ERROR,
+		                           G_IO_ERROR_CANCELLED)) {
+			g_info("Hook [%s]: stopped: %s",
+			       hook_point_name(point), *cmd);
+			break;
 		} else {
 			g_warning("Hook [%s]: '%s': %s",
 			          hook_point_name(point), *cmd,
@@ -970,7 +1130,7 @@ lc_hooks_run_with_result(
 		       hook_point_name(point), *cmd);
 
 		if (hook_spawn_one(*cmd, envp, hooks->timeout_seconds,
-		                   &stdout_buf, &err))
+		                   NULL, &stdout_buf, &err))
 		{
 			if (stdout_buf != NULL && stdout_buf[0] != '\0') {
 				g_string_append(output, stdout_buf);
@@ -1059,14 +1219,13 @@ hooks_run_thread(
 	gchar        *result;
 
 	(void)source_obj;
-	(void)cancellable;
 
-	result = lc_hooks_run(
+	result = lc_hooks_run_cancellable(
 	    d->hooks, d->point,
 	    d->channel_id, d->room_id, d->sender_id,
 	    d->session_key, d->body,
 	    d->prev_tokens_str, d->curr_tokens_str,
-	    d->audio_path, d->audio_mime);
+	    d->audio_path, d->audio_mime, cancellable);
 
 	g_task_return_pointer(task, result, g_free);
 }

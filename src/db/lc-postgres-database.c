@@ -403,6 +403,41 @@ pg_token_usage_has_totals(PGconn *conn, gboolean *has)
     return TRUE;
 }
 
+/*
+ * A nullable text column a database made by an older version has not got.
+ * Looked for first: ALTER TABLE locks the table even when there is nothing
+ * to add.
+ */
+static gboolean
+pg_add_text_column(
+    PGconn      *conn,
+    const gchar *table,
+    const gchar *column,
+    GError     **error
+){
+    g_autofree gchar *find = g_strdup_printf(
+        "SELECT 1 FROM information_schema.columns "
+        "WHERE table_schema = current_schema() "
+        "  AND table_name = '%s' AND column_name = '%s'", table, column);
+    PGresult *res = PQexec(conn, find);
+    gboolean ok = PQresultStatus(res) == PGRES_TUPLES_OK;
+
+    if (ok && PQntuples(res) == 0) {
+        g_autofree gchar *add = g_strdup_printf(
+            "ALTER TABLE %s ADD COLUMN IF NOT EXISTS %s TEXT", table, column);
+
+        PQclear(res);
+        res = PQexec(conn, add);
+        ok = PQresultStatus(res) == PGRES_COMMAND_OK;
+    }
+    if (!ok)
+        g_set_error(error, LC_ERROR, LC_ERROR_DATABASE,
+                    "Failed to add %s.%s: %s", table, column,
+                    PQerrorMessage(conn));
+    PQclear(res);
+    return ok;
+}
+
 static gboolean
 pg_restate_token_usage_totals(PGconn *conn, GError **error)
 {
@@ -587,7 +622,8 @@ postgres_open(LcDatabase *base, const gchar *connstr, GError **error)
     if (PQntuples(res) == 0) {
         PQclear(res);
         res = PQexec(self->conn,
-            "ALTER TABLE sessions ADD COLUMN last_activity BIGINT");
+            "ALTER TABLE sessions ADD COLUMN IF NOT EXISTS "
+            "last_activity BIGINT");
         if (PQresultStatus(res) != PGRES_COMMAND_OK) {
             g_set_error(error, LC_ERROR, LC_ERROR_DATABASE,
                         "Failed to add sessions.last_activity: %s",
@@ -625,7 +661,7 @@ postgres_open(LcDatabase *base, const gchar *connstr, GError **error)
     if (PQntuples(res) == 0) {
         PQclear(res);
         res = PQexec(self->conn,
-            "ALTER TABLE sessions ADD COLUMN generation "
+            "ALTER TABLE sessions ADD COLUMN IF NOT EXISTS generation "
             "BIGINT NOT NULL DEFAULT 0");
         if (PQresultStatus(res) != PGRES_COMMAND_OK) {
             g_set_error(error, LC_ERROR, LC_ERROR_DATABASE,
@@ -639,6 +675,16 @@ postgres_open(LcDatabase *base, const gchar *connstr, GError **error)
         }
     }
     PQclear(res);
+
+    /* Whose the ids are: NULL in a row stored before 0.48.0. */
+    if (!pg_add_text_column(self->conn, "sessions", "ai_logins", error) ||
+        !pg_add_text_column(self->conn, "archived_sessions", "ai_logins",
+                            error)) {
+        PQfinish(self->conn);
+        self->conn = NULL;
+        g_mutex_unlock(&self->lock);
+        return FALSE;
+    }
 
     if (!pg_restate_token_usage_totals(self->conn, error)) {
         PQfinish(self->conn);
@@ -771,6 +817,10 @@ postgres_save_session(
         "VALUES ($1, $2, $3, $4, $5, $6, $7, 1) "
         "ON CONFLICT (session_key) DO UPDATE SET "
         "  ai_session_id  = EXCLUDED.ai_session_id, "
+        "  ai_logins      = CASE "
+        "      WHEN sessions.ai_session_id "
+        "           IS NOT DISTINCT FROM EXCLUDED.ai_session_id "
+        "      THEN sessions.ai_logins ELSE NULL END, "
         "  sender         = EXCLUDED.sender, "
         "  channel        = EXCLUDED.channel, "
         "  room           = EXCLUDED.room, "
@@ -804,7 +854,7 @@ postgres_load_sessions(LcDatabase *base, GError **error)
     g_mutex_lock(&self->lock);
     res = pg_exec_params(self,
         "SELECT session_key, ai_session_id, sender, channel, room, "
-        "       prompt_preview, created_at, last_activity "
+        "       prompt_preview, created_at, last_activity, ai_logins "
         "FROM sessions WHERE active = 1",
         0, NULL, NULL, NULL, NULL, 0);
 
@@ -833,6 +883,7 @@ postgres_load_sessions(LcDatabase *base, GError **error)
         if (!PQgetisnull(res, ri, 7))
             row->last_activity = g_ascii_strtoll(
                 PQgetvalue(res, ri, 7), NULL, 10);
+        row->ai_logins = g_strdup(pg_getval(res, ri, 8));
         g_ptr_array_add(rows, row);
     }
 
@@ -980,8 +1031,8 @@ postgres_load_archived_sessions(LcDatabase *base, GError **error)
 
     g_mutex_lock(&self->lock);
     res = pg_exec_params(self,
-        "SELECT key, ai_session_id, prompt_preview, created_at, closed_at "
-        "FROM archived_sessions ORDER BY closed_at DESC",
+        "SELECT key, ai_session_id, prompt_preview, created_at, closed_at, "
+        "       ai_logins FROM archived_sessions ORDER BY closed_at DESC",
         0, NULL, NULL, NULL, NULL, 0);
 
     if (PQresultStatus(res) != PGRES_TUPLES_OK) {
@@ -996,12 +1047,15 @@ postgres_load_archived_sessions(LcDatabase *base, GError **error)
         (GDestroyNotify)lc_db_archived_session_free);
 
     for (ri = 0; ri < ntuples; ri++) {
-        g_ptr_array_add(rows, lc_db_archived_session_new(
+        LcDbArchivedSession *row = lc_db_archived_session_new(
             pg_getval(res, ri, 0),
             pg_getval(res, ri, 1),
             pg_getval(res, ri, 2),
             g_ascii_strtoll(PQgetvalue(res, ri, 3), NULL, 10),
-            g_ascii_strtoll(PQgetvalue(res, ri, 4), NULL, 10)));
+            g_ascii_strtoll(PQgetvalue(res, ri, 4), NULL, 10));
+
+        row->ai_logins = g_strdup(pg_getval(res, ri, 5));
+        g_ptr_array_add(rows, row);
     }
 
     PQclear(res);
@@ -2453,6 +2507,10 @@ postgres_save_session_generation(
         "VALUES ($1, $2, $3, $4, $5, $6, $7, 1, $8, $9) "
         "ON CONFLICT (session_key) DO UPDATE SET "
         "  ai_session_id  = EXCLUDED.ai_session_id, "
+        "  ai_logins      = CASE "
+        "      WHEN sessions.ai_session_id "
+        "           IS NOT DISTINCT FROM EXCLUDED.ai_session_id "
+        "      THEN sessions.ai_logins ELSE NULL END, "
         "  sender         = EXCLUDED.sender, "
         "  channel        = EXCLUDED.channel, "
         "  room           = EXCLUDED.room, "
@@ -2477,6 +2535,38 @@ postgres_save_session_generation(
     PQclear(res);
     g_mutex_unlock(&self->lock);
     return TRUE;
+}
+
+static gboolean
+postgres_set_session_logins(
+    LcDatabase  *base,
+    const gchar *session_key,
+    const gchar *ai_session_id,
+    const gchar *ai_logins,
+    GError     **error
+){
+    LcPostgresDatabase *self = LC_POSTGRES_DATABASE(base);
+    PGresult           *res;
+    const gchar        *params[3];
+    gboolean            ok;
+
+    g_return_val_if_fail(self->conn != NULL, FALSE);
+
+    params[0] = ai_logins;
+    params[1] = session_key;
+    params[2] = ai_session_id;
+
+    g_mutex_lock(&self->lock);
+    res = pg_exec_params(self,
+        "UPDATE sessions SET ai_logins = $1 "
+        "WHERE session_key = $2 AND ai_session_id = $3",
+        3, NULL, params, NULL, NULL, 0);
+    ok = PQresultStatus(res) == PGRES_COMMAND_OK;
+    if (!ok)
+        set_pg_error(error, self->conn, "set_session_logins");
+    PQclear(res);
+    g_mutex_unlock(&self->lock);
+    return ok;
 }
 
 /*
@@ -2690,10 +2780,11 @@ pg_insert_archived_row(LcPostgresDatabase *self, LcDbArchivedSession *row,
     PGresult         *res;
     g_autofree gchar *created_str = NULL;
     g_autofree gchar *closed_str = NULL;
-    const gchar      *params[5];
+    const gchar      *params[6];
 
     created_str = g_strdup_printf("%" G_GINT64_FORMAT, row->created_at);
     closed_str = g_strdup_printf("%" G_GINT64_FORMAT, row->closed_at);
+    params[5] = row->ai_logins;
     params[0] = null_safe(row->key);
     params[1] = null_safe(row->ai_session_id);
     params[2] = null_safe(row->prompt_preview);
@@ -2702,9 +2793,9 @@ pg_insert_archived_row(LcPostgresDatabase *self, LcDbArchivedSession *row,
 
     res = pg_exec_params_in_txn(self,
         "INSERT INTO archived_sessions "
-        "(key, ai_session_id, prompt_preview, created_at, closed_at) "
-        "VALUES ($1, $2, $3, $4, $5)",
-        5, NULL, params, NULL, NULL, 0);
+        "(key, ai_session_id, prompt_preview, created_at, closed_at, "
+        " ai_logins) VALUES ($1, $2, $3, $4, $5, $6)",
+        6, NULL, params, NULL, NULL, 0);
     if (PQresultStatus(res) != PGRES_COMMAND_OK) {
         set_pg_error(error, self->conn, "replace_archived insert");
         PQclear(res);
@@ -2995,6 +3086,7 @@ lc_postgres_database_iface_init(LcDatabaseInterface *iface)
     iface->save_session_generation = postgres_save_session_generation;
     iface->deactivate_session_generation =
         postgres_deactivate_session_generation;
+    iface->set_session_logins = postgres_set_session_logins;
     iface->persist_generation_floor = postgres_persist_generation_floor;
     iface->replace_archived_generation =
         postgres_replace_archived_generation;

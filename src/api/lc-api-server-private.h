@@ -41,6 +41,13 @@ G_BEGIN_DECLS
 void lc_api_server_test_set_max_sse_clients(LcApiServer *self,
                                             guint        max_clients);
 
+/*
+ * lc_api_server_test_get_server:
+ *
+ * Test seam: the #SoupServer (transfer none), to ask where it listens.
+ */
+gpointer lc_api_server_test_get_server(LcApiServer *self);
+
 #endif /* __GI_SCANNER__ */
 
 G_END_DECLS

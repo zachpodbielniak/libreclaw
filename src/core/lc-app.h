@@ -88,10 +88,77 @@ lc_app_start_embedded(LcApp *self, GError **error);
  * Saves sessions synchronously before returning. The manager stays
  * alive; dispose saves again if the host drops the app later.
  *
+ * Blocks until the running turns have ended, up to 4 seconds, and with
+ * it the host's loop: a host that has other work uses
+ * lc_app_stop_embedded_async().  Called while such a stop is pending, it
+ * finishes that one, and the pending callbacks run: before it returns when
+ * it is called from a callback of the loop their stop was asked on, else
+ * from that loop.  Once the app is stopped it does nothing.  An answer
+ * that is still being sent goes on being sent if the host keeps iterating.
+ *
  * Since: 0.18.0
  */
 void
 lc_app_stop_embedded(LcApp *self);
+
+/**
+ * lc_app_stop_embedded_async:
+ * @self: an #LcApp created via lc_app_new_embedded()
+ * @callback: (nullable): called when the app is stopped
+ * @user_data: data for @callback
+ *
+ * lc_app_stop_embedded() without the wait.  Before it returns, a turn
+ * that had its answer has sent it, no other turn starts, the running ones
+ * are cancelled (their CLIs and hooks are killed, and so are the hooks of
+ * messages that had not reached a turn, which are dropped) and the
+ * sessions are saved.  @callback runs when the turns are gone and the channels have
+ * closed, or after 4 seconds, on the thread-default main context of this
+ * call.  Call it on the thread that runs the app's main context, and keep
+ * iterating that context until @callback has run; the stop holds a
+ * reference to @self until then.
+ *
+ * While the stop is pending:
+ *
+ * - lc_app_stop_embedded_async() joins it, and lc_app_stop_embedded()
+ *   finishes it now, blocking;
+ * - @self may be unreferenced, and its getters called;
+ * - lc_app_start_embedded() on @self is refused with
+ *   %G_IO_ERROR_PENDING, and once it is stopped with %G_IO_ERROR_CLOSED:
+ *   an app is started once;
+ * - lc_app_start_embedded() on another #LcApp with the same configuration
+ *   file is refused with %G_IO_ERROR_PENDING: this one still has the
+ *   database and the session files, and may still have a CLI at work in
+ *   the workspace.  Start it from @callback, or later.
+ *
+ * Messages on their way to a channel are waited for, within the limit.
+ *
+ * Since: 0.48.0
+ */
+void
+lc_app_stop_embedded_async(
+    LcApp               *self,
+    GAsyncReadyCallback  callback,
+    gpointer             user_data
+);
+
+/**
+ * lc_app_stop_embedded_finish:
+ * @self: an #LcApp
+ * @result: what the callback of lc_app_stop_embedded_async() was given
+ * @error: (out) (optional): return location for a #GError
+ *
+ * Returns: %TRUE when nothing of the app's turns is left.  %FALSE with
+ *   %G_IO_ERROR_TIMED_OUT when a turn was still running at the limit; the
+ *   app is stopped then too.
+ *
+ * Since: 0.48.0
+ */
+gboolean
+lc_app_stop_embedded_finish(
+    LcApp         *self,
+    GAsyncResult  *result,
+    GError       **error
+);
 
 /**
  * lc_app_run:

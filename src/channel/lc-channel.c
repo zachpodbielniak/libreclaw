@@ -359,6 +359,37 @@ send_report_free(SendReport *report)
     g_free(report);
 }
 
+/* Kept on the object: an interface has no instance data of its own.
+ * Locked, since a send may be asked for on any thread. */
+G_LOCK_DEFINE_STATIC(channel_sends);
+
+static GQuark
+channel_sends_quark(void)
+{
+    return g_quark_from_static_string("lc-channel-sends-in-flight");
+}
+
+guint
+lc_channel_get_sends_in_flight(LcChannel *self)
+{
+    g_return_val_if_fail(LC_IS_CHANNEL(self), 0);
+
+    return GPOINTER_TO_UINT(g_object_get_qdata(G_OBJECT(self),
+                                               channel_sends_quark()));
+}
+
+static void
+channel_count_send(LcChannel *self, gint by)
+{
+    guint now;
+
+    G_LOCK(channel_sends);
+    now = lc_channel_get_sends_in_flight(self) + (guint)by;
+    g_object_set_qdata(G_OBJECT(self), channel_sends_quark(),
+                       GUINT_TO_POINTER(now));
+    G_UNLOCK(channel_sends);
+}
+
 /*
  * A send's outcome, for every send (VENTURE #840).  The channel's own
  * result is finished here, exactly once, because a GTask can be
@@ -381,6 +412,7 @@ on_send_reported(
     gboolean            ok;
 
     (void)source;  /* the channel, unless it named none: report has it */
+    channel_count_send(self, -1);
     iface = LC_CHANNEL_GET_IFACE(self);
     ok = iface->send_message_finish(self, res, &error);
 
@@ -443,6 +475,7 @@ channel_send(
         g_task_set_check_cancellable(report->caller, FALSE);
     }
 
+    channel_count_send(self, 1);
     iface->send_message_async(self, msg, cancellable, on_send_reported,
                               report);
 }

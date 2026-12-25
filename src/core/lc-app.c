@@ -8,6 +8,7 @@
  */
 
 #include "libreclaw.h"
+#include "util/lc-guarded-file.h"
 #include "util/lc-source.h"
 #include "util/lc-spawn.h"
 #include "channel/lc-webhook-channel-private.h"
@@ -15,6 +16,7 @@
 #include "session/lc-session-private.h"
 #include "core/lc-message-private.h"
 #include "core/lc-app-private.h"
+#include "channel/lc-channel-private.h"
 
 #include <cmark.h>
 #include <errno.h>
@@ -337,10 +339,30 @@ enum {
 
 static guint app_signals[APP_N_SIGNALS];
 
-/* How long the exit waits for channels to disconnect (VENTURE #595). */
-#define APP_CHANNEL_DRAIN_MS (5000)
+/* How long a stop may take, from being told to its end: the exit's wait for
+ * the channels (VENTURE #595), and an embedded stop's for its turns and
+ * channels together.  Clearly under the 5 seconds a supervisor gives
+ * before it kills. */
+#define APP_STOP_MS (4000)
 
 static void app_drain_channels(LcApp *self, guint timeout_ms);
+static void app_set_stopping_config(LcApp *self, gboolean stopping);
+static gboolean app_config_is_stopping(LcApp *self);
+
+/* The last of that, and of a stop: a channel whose send has not ended by
+ * then is disconnected all the same, so that it can save its state. */
+#define APP_STOP_CLOSE_MS (250)
+
+/* Set on a message's cancellable by !stop / !kill. */
+#define USER_STOP_KEY "lc-user-stop"
+
+/* How far down an embedded app is. */
+typedef enum {
+    APP_STOP_NONE,
+    APP_STOP_TURNS,       /* its turns are cancelled and not all gone */
+    APP_STOP_CHANNELS,    /* its channels are closing */
+    APP_STOP_DONE
+} AppStopState;
 
 struct _LcApp {
     GObject           parent_instance;
@@ -378,6 +400,7 @@ struct _LcApp {
     GMainLoop        *main_loop;
     GFileMonitor     *config_monitor;
     guint             config_reload_timer; /* lc_ token: a reload pending */
+    gchar           **guarded_roots;       /* app_guard_agent_dirs() */
     LcGuardianManager *guardian_manager;   /* nullable: guardian middleware */
     LcPodomation     *podomation;         /* nullable: podomation integration */
     LcCostBudget     *cost_budget;        /* nullable: cost tracking */
@@ -421,6 +444,20 @@ struct _LcApp {
     gboolean          channel_connect_ready;
     gboolean          channels_connect_started;
     gboolean          channels_stopped;   /* the app is quitting or stopped */
+
+    /*
+     * The way down.  stopping is set first of all, before the held turns
+     * are answered; the rest is lc_app_stop_embedded_async()'s.
+     */
+    gboolean          stopping;
+    AppStopState      stop_state;
+    GPtrArray        *stop_tasks;         /* (element-type GTask) waiting */
+    gboolean          stop_timed_out;     /* a turn outlived the bound */
+    gint64            stop_deadline;      /* monotonic */
+    guint             stop_timer;
+    gboolean          stop_blocking;      /* lc_app_stop_embedded() is at it */
+    GCancellable     *receive_stop;       /* ends the hooks of messages that
+                                           * have not reached a turn */
 };
 
 G_DEFINE_FINAL_TYPE(LcApp, lc_app, G_TYPE_OBJECT)
@@ -618,6 +655,10 @@ static void on_resume_message_finish(GObject      *source,
                                      gpointer      user_data);
 
 static void on_config_reloaded(LcConfig *config, gpointer user_data);
+static void app_guard_agent_dirs(LcApp *self);
+static gboolean apply_provider_to_session(LcApp       *self,
+                                          LcSession   *session,
+                                          const gchar *name);
 static void on_config_file_changed(GFileMonitor      *monitor,
                                    GFile             *file,
                                    GFile             *other_file,
@@ -1237,14 +1278,42 @@ resume_data_free(ResumeData *data)
     g_slice_free(ResumeData, data);
 }
 
+/*
+ * The baseline of a turn: the configured default, or with ai.model a list
+ * and no provider named, the first of the list.  Not on a fallback: the
+ * session goes from there to an entry of the failover list, the primary
+ * being the first, and the default put in between built a client for
+ * nothing and dropped the fallback's on every turn.
+ */
+static void
+session_put_baseline(LcApp *self, LcSession *session)
+{
+    lc_session_set_config_error(session, NULL);
+    if (lc_session_get_failover_index(session) <= 0 &&
+        !apply_provider_to_session(
+            self, session,
+            lc_config_get_ai_default_provider_name(self->config)) &&
+        self->provider_table != NULL &&
+        g_hash_table_size(self->provider_table) == 0)
+        apply_provider_to_session(self, session,
+                                  lc_config_get_ai_model(self->config));
+
+    /* Before anything one message asks for: this is the backend that a
+     * conversation stored without its login was on. */
+    lc_session_settle_restored(session);
+}
+
 /* The conversation a resumed turn continues, for --resume */
 static void
 resume_prepare(LcSession *session, gpointer user_data)
 {
     ResumeData *data = (ResumeData *)user_data;
+    g_autoptr(LcApp) self = g_weak_ref_get(&data->app_ref);
 
-    if (data->ai_session_id != NULL)
-        lc_session_set_ai_session_id(session, data->ai_session_id);
+    /* The agent's own backend: a session is made on Claude Code. */
+    if (self != NULL)
+        session_put_baseline(self, session);
+    lc_session_resume_ai_session_id(session, data->ai_session_id);
 }
 
 /* Tells the room a tracked message came from about it, on the channel
@@ -1351,6 +1420,7 @@ typedef struct {
     gchar       *trigger;
     gchar       *outcome;
     gint64       recorded_at;
+    LcTurnHold  *hold;          /* (nullable) the turn that waits for it */
     gboolean     stop;          /* the writer's last entry */
 } DbWrite;
 
@@ -1372,6 +1442,9 @@ db_write_free(gpointer data)
 {
     DbWrite *w = data;
 
+    /* Written, or never going to be: either way its turn may end. */
+    if (w->hold != NULL)
+        lc_turn_hold_release(g_steal_pointer(&w->hold));
     g_clear_object(&w->database);
     g_free(w->session_key);
     g_free(w->channel);
@@ -2191,9 +2264,12 @@ app_fork_login_check(LcSessionManager *manager,
     LcApp            *self = LC_APP(user_data);
     GPtrArray        *providers;
     g_autofree gchar *matched_type = NULL;
+    /* As it was recorded, which may be an older spelling of the key. */
+    g_autofree gchar *normal = lc_session_login_normalize(login);
     guint             i;
 
     (void)manager;
+    login = normal;
 
     /* ---- Which configured login is it? ---- */
     providers = lc_config_get_ai_providers(self->config);
@@ -2862,6 +2938,16 @@ app_weak_ref_new(LcApp *self)
     return ref;
 }
 
+/* Frees what app_weak_ref_new() made. */
+static void
+app_weak_ref_free(gpointer data)
+{
+    GWeakRef *ref = data;
+
+    g_weak_ref_clear(ref);
+    g_free(ref);
+}
+
 /*
  * Channels connect once, after startup load has settled and after
  * step 10.  Whichever happens second connects.
@@ -3069,6 +3155,29 @@ lc_app_save_sessions_for_shutdown(LcApp *self)
     g_clear_error(&error);
 }
 
+/*
+ * app_answer_held_turns:
+ *
+ * The first step of every way down: a turn that has its answer and waits
+ * only for its usage row (lc_session_hold_turn()) is finished now, and no
+ * other starts.  Before anything is cancelled and while the channels are
+ * up and the plugins there -- a cancelled one lost its answer, and one
+ * left to the loop had no channel to go to.  The row is written all the
+ * same: dispose waits for it.  The manager has every one of them: a
+ * session in use is not removed.
+ */
+static void
+app_answer_held_turns(LcApp *self)
+{
+    self->stopping = TRUE;
+    if (self->session_manager == NULL)
+        return;
+
+    g_main_context_push_thread_default(self->main_context);
+    lc_session_manager_close(self->session_manager);
+    g_main_context_pop_thread_default(self->main_context);
+}
+
 static void
 lc_app_dispose(GObject *object)
 {
@@ -3170,8 +3279,15 @@ lc_app_dispose(GObject *object)
         g_signal_handlers_disconnect_by_data(self->failover, self);
     g_clear_object(&self->failover);
     g_clear_pointer(&self->session_cancellables, g_hash_table_unref);
+    g_clear_pointer(&self->stop_tasks, g_ptr_array_unref);
+    app_set_stopping_config(self, FALSE);
+    if (self->receive_stop != NULL)
+        g_cancellable_cancel(self->receive_stop);
+    g_clear_object(&self->receive_stop);
     g_clear_pointer(&self->main_loop, g_main_loop_unref);
     g_clear_pointer(&self->config_path, g_free);
+    /* Last: the sessions were saved under it.  No config, no roots. */
+    app_guard_agent_dirs(self);
 
     G_OBJECT_CLASS(lc_app_parent_class)->dispose(object);
 }
@@ -3237,6 +3353,8 @@ lc_app_init(LcApp *self)
     self->sessions_loaded        = TRUE;
     self->channel_connect_ready  = FALSE;
     self->channels_connect_started = FALSE;
+    self->stop_tasks = g_ptr_array_new_with_free_func(g_object_unref);
+    self->receive_stop = g_cancellable_new();
 }
 
 /* ------------------------------------------------------------------ */
@@ -3335,6 +3453,25 @@ lc_app_start_embedded(LcApp *self, GError **error)
     g_return_val_if_fail(LC_IS_APP(self), FALSE);
     g_return_val_if_fail(self->embedded_mode, FALSE);
 
+    /* Its sessions are closed for good, and its channels may still be
+     * going down. */
+    if (self->stopping) {
+        g_set_error(error, G_IO_ERROR,
+                    self->stop_state == APP_STOP_DONE ? G_IO_ERROR_CLOSED
+                                                      : G_IO_ERROR_PENDING,
+                    self->stop_state == APP_STOP_DONE
+                        ? "This app was stopped; start a new one"
+                        : "This app is still being stopped");
+        return FALSE;
+    }
+
+    if (app_config_is_stopping(self)) {
+        g_set_error(error, G_IO_ERROR, G_IO_ERROR_PENDING,
+                    "Another app on '%s' is still being stopped",
+                    self->config_path);
+        return FALSE;
+    }
+
     /*
      * Pushed so the *_async() family and g_task_new() report onto the
      * caller's loop.
@@ -3375,27 +3512,102 @@ lc_app_start_embedded(LcApp *self, GError **error)
 }
 
 /*
- * lc_app_stop_embedded:
- * @self: an #LcApp created via lc_app_new_embedded()
- *
- * Tears down components brought up by lc_app_start_embedded().
- * Disconnects channels, stops the cron scheduler, deactivates
- * plugins, and unrefs the podomation integration.  Does NOT unref
- * the shared_pod_engine — the host owns that.  Sessions are saved
- * synchronously first, while the manager is still alive.
- *
- * The channels are told to disconnect and not waited for: the host
- * keeps iterating the context, which is where the last of them finish.
- *
- * Since: 0.18.0
+ * The configurations whose app is being stopped, by their file's real
+ * path.  A second app on one would open the database and the workspace
+ * the first is not done with.
  */
-void
-lc_app_stop_embedded(LcApp *self)
-{
-    g_return_if_fail(LC_IS_APP(self));
-    g_return_if_fail(self->embedded_mode);
+G_LOCK_DEFINE_STATIC(stopping_configs);
+static GHashTable *stopping_configs;    /* path (owned) -> LcApp, borrowed
+                                         * and never followed */
 
-    g_info("lc_app_stop_embedded: shutting down components");
+static gchar *
+app_real_config_path(LcApp *self)
+{
+    g_autofree gchar *full = NULL;
+    gchar *real;
+    gchar *copy;
+
+    if (self->config_path == NULL)
+        return NULL;
+    real = realpath(self->config_path, NULL);
+    if (real == NULL)
+        return g_canonicalize_filename(self->config_path, NULL);
+    copy = g_strdup(real);
+    free(real);
+    return copy;
+}
+
+static void
+app_set_stopping_config(LcApp *self, gboolean stopping)
+{
+    GHashTableIter iter;
+    gpointer app;
+
+    G_LOCK(stopping_configs);
+    if (stopping) {
+        gchar *path = app_real_config_path(self);
+
+        if (stopping_configs == NULL)
+            stopping_configs = g_hash_table_new_full(g_str_hash, g_str_equal,
+                                                     g_free, NULL);
+        if (path != NULL)
+            g_hash_table_replace(stopping_configs, path, self);
+    } else if (stopping_configs != NULL) {
+        g_hash_table_iter_init(&iter, stopping_configs);
+        while (g_hash_table_iter_next(&iter, NULL, &app)) {
+            if (app == self)
+                g_hash_table_iter_remove(&iter);
+        }
+    }
+    G_UNLOCK(stopping_configs);
+}
+
+static gboolean
+app_config_is_stopping(LcApp *self)
+{
+    g_autofree gchar *path = app_real_config_path(self);
+    gboolean stopping;
+
+    G_LOCK(stopping_configs);
+    stopping = path != NULL && stopping_configs != NULL &&
+               g_hash_table_contains(stopping_configs, path);
+    G_UNLOCK(stopping_configs);
+    return stopping;
+}
+
+/* The app's turns, waited for on a thread of their own. */
+typedef struct {
+    LcApp        *app;          /* owned ref, dropped on the app's context */
+    GMainContext *context;      /* owned ref */
+    GPtrArray    *sessions;     /* (element-type LcSession) owned */
+    gint64        end_time;
+    gboolean      ended;
+} StopWait;
+
+static void
+stop_wait_free(gpointer data)
+{
+    StopWait *wait = data;
+
+    g_ptr_array_unref(wait->sessions);
+    g_object_unref(wait->app);
+    g_main_context_unref(wait->context);
+    g_free(wait);
+}
+
+/*
+ * The first half of an embedded stop: everything that is told rather than
+ * waited for.  Leaves the app in APP_STOP_TURNS.
+ */
+static void
+app_stop_begin(LcApp *self)
+{
+    self->stop_state = APP_STOP_TURNS;
+    app_set_stopping_config(self, TRUE);
+    g_cancellable_cancel(self->receive_stop);
+
+    g_info("Embedded app: shutting down components");
+    app_answer_held_turns(self);
     lc_app_save_sessions_for_shutdown(self);
 
     /* Same cleanup sequence lc_app_quit() performs, minus the main
@@ -3420,23 +3632,275 @@ lc_app_stop_embedded(LcApp *self)
     if (self->bridge_server != NULL)
         lc_bridge_server_stop(self->bridge_server);
 
+    /*
+     * A process that is stopped takes its turns' CLIs with it.  Here the
+     * process goes on, and so did they: with all their tools, beside
+     * whatever the host started next in the same workspace.  After
+     * everything above that could start a turn.  The cancellables of
+     * messages cover a turn whose session was removed while it ran.
+     */
+    if (self->session_manager != NULL) {
+        GHashTableIter iter;
+        gpointer value;
+        guint i;
+
+        g_main_context_push_thread_default(self->main_context);
+        g_hash_table_iter_init(&iter, self->session_cancellables);
+        while (g_hash_table_iter_next(&iter, NULL, &value)) {
+            GPtrArray *pending = value;
+
+            for (i = 0; i < pending->len; i++)
+                g_cancellable_cancel(g_ptr_array_index(pending, i));
+        }
+        (void)lc_session_manager_stop_turns(self->session_manager, 0);
+        g_main_context_pop_thread_default(self->main_context);
+    }
+}
+
+/* Every lc_app_stop_embedded_async() waiting for this stop is answered. */
+static void
+app_stop_complete(LcApp *self)
+{
+    g_autoptr(GPtrArray) tasks = NULL;
+    guint i;
+
+    if (self->stop_state == APP_STOP_DONE)
+        return;
+
+    self->stop_state = APP_STOP_DONE;
+    app_set_stopping_config(self, FALSE);
+    lc_source_remove(self->stop_timer);
+    self->stop_timer = 0;
+
+    tasks = g_steal_pointer(&self->stop_tasks);
+    self->stop_tasks = g_ptr_array_new_with_free_func(g_object_unref);
+    for (i = 0; i < tasks->len; i++) {
+        GTask *task = g_ptr_array_index(tasks, i);
+
+        if (self->stop_timed_out)
+            g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_TIMED_OUT,
+                                    "A turn was still running %d ms after "
+                                    "it was told to stop",
+                                    APP_STOP_MS);
+        else
+            g_task_return_boolean(task, TRUE);
+    }
+}
+
+static void
+on_stop_channels_closed(
+    GObject      *source,
+    GAsyncResult *result,
+    gpointer      user_data
+){
+    GWeakRef        *ref = user_data;
+    g_autoptr(LcApp) self = g_weak_ref_get(ref);
+    g_autoptr(GError) error = NULL;
+
+    app_weak_ref_free(ref);
+    if (!lc_channel_manager_disconnect_all_finish(LC_CHANNEL_MANAGER(source),
+                                                  result, &error))
+        g_message("Shutdown: a channel did not close cleanly: %s",
+                  error->message);
+    if (self != NULL)
+        app_stop_complete(self);
+}
+
+static gboolean
+on_stop_channels_deadline(gpointer user_data)
+{
+    LcApp *self = LC_APP(user_data);
+
+    g_message("Shutdown: channels still closing after %d ms",
+              APP_STOP_MS);
+    self->stop_timer = 0;
+    app_stop_complete(self);
+    return G_SOURCE_REMOVE;
+}
+
+/*
+ * The second half: the turns are gone, or as gone as the bound lets them
+ * be.  The channels are told to close; on_stop_channels_closed() or the
+ * deadline finishes the stop for whoever waits for it on the loop.
+ */
+static void
+app_stop_end(LcApp *self, gboolean turns_ended)
+{
+    gint64 latest = 0;
+    gint64 end = 0;
+
+    if (self->stop_state != APP_STOP_TURNS)
+        return;
+
+    self->stop_state = APP_STOP_CHANNELS;
+    self->stop_timed_out = !turns_ended;
+    if (!turns_ended)
+        g_warning("A turn was still running %d ms after it was told to "
+                  "stop", APP_STOP_MS);
+
     if (self->podomation != NULL) {
         lc_podomation_stop(self->podomation);
         g_clear_object(&self->podomation);
     }
 
-    /* Said above, and not done: a stopped agent's channels went on
-     * polling and receiving for as long as the host held the app. */
-    self->channels_stopped = TRUE;
-    if (self->channel_manager != NULL) {
-        g_main_context_push_thread_default(self->main_context);
-        lc_channel_manager_disconnect_all_async(self->channel_manager, NULL,
-                                                NULL, NULL);
-        g_main_context_pop_thread_default(self->main_context);
-    }
-
     /* The shared_pod_engine is borrowed — do not unref. */
     self->shared_pod_engine = NULL;
+
+    /* A stopped agent's channels went on polling and receiving for as
+     * long as the host held the app. */
+    self->channels_stopped = TRUE;
+    if (self->channel_manager == NULL) {
+        app_stop_complete(self);
+        return;
+    }
+
+    /*
+     * Disconnecting ends a channel's requests, so an answer that was handed
+     * to it is waited for.  Only for a caller on the loop: nothing else
+     * turns it here.
+     */
+    g_main_context_push_thread_default(self->main_context);
+    if (self->stop_tasks->len > 0 && !self->stop_blocking) {
+        gint64 left = (self->stop_deadline - g_get_monotonic_time()) /
+                      G_TIME_SPAN_MILLISECOND;
+
+        self->stop_timer = lc_timeout_add((guint)MAX(left, 0),
+                                          on_stop_channels_deadline, self);
+        latest = self->stop_deadline -
+                 (gint64)APP_STOP_CLOSE_MS * G_TIME_SPAN_MILLISECOND;
+        end = self->stop_deadline;
+    }
+    lc_channel_manager_close_all_async(self->channel_manager, latest, end,
+                                       on_stop_channels_closed,
+                                       app_weak_ref_new(self));
+    g_main_context_pop_thread_default(self->main_context);
+}
+
+static gboolean
+on_stop_turns_ended(gpointer user_data)
+{
+    StopWait *wait = user_data;
+
+    app_stop_end(wait->app, wait->ended);
+    return G_SOURCE_REMOVE;
+}
+
+static gpointer
+stop_wait_main(gpointer data)
+{
+    StopWait *wait = data;
+    GSource *source = g_idle_source_new();
+
+    wait->ended = lc_session_manager_wait_turns(wait->sessions,
+                                                wait->end_time);
+
+    g_source_set_priority(source, G_PRIORITY_DEFAULT);
+    g_source_set_callback(source, on_stop_turns_ended, wait,
+                          stop_wait_free);
+    g_source_attach(source, wait->context);
+    g_source_unref(source);
+    return NULL;
+}
+
+/*
+ * lc_app_stop_embedded_async: see the header for what may be called when.
+ *
+ * The wait for the workers is on a thread of its own and not one of the
+ * GTask pool's: that is where the turns run, and a pool full of turns
+ * that will not end would keep the wait -- and its deadline -- queued
+ * behind them.
+ */
+void
+lc_app_stop_embedded_async(
+    LcApp               *self,
+    GAsyncReadyCallback  callback,
+    gpointer             user_data
+){
+    g_autoptr(GTask) task = NULL;
+    StopWait *wait;
+
+    g_return_if_fail(LC_IS_APP(self));
+    g_return_if_fail(self->embedded_mode);
+
+    task = g_task_new(self, NULL, callback, user_data);
+    g_task_set_source_tag(task, lc_app_stop_embedded_async);
+
+    if (self->stop_state == APP_STOP_DONE) {
+        g_task_return_boolean(task, TRUE);
+        return;
+    }
+
+    g_ptr_array_add(self->stop_tasks, g_steal_pointer(&task));
+    if (self->stop_state != APP_STOP_NONE)
+        return;
+
+    self->stop_deadline = g_get_monotonic_time() +
+                          (gint64)APP_STOP_MS * G_TIME_SPAN_MILLISECOND;
+    app_stop_begin(self);
+
+    wait = g_new0(StopWait, 1);
+    wait->app = g_object_ref(self);
+    wait->context = g_main_context_ref(self->main_context != NULL
+                                           ? self->main_context
+                                           : g_main_context_default());
+    wait->sessions = self->session_manager != NULL
+        ? lc_session_manager_dup_sessions(self->session_manager)
+        : g_ptr_array_new_with_free_func(g_object_unref);
+    wait->end_time = self->stop_deadline;
+    g_thread_unref(g_thread_new("lc-stop-wait", stop_wait_main, wait));
+}
+
+gboolean
+lc_app_stop_embedded_finish(
+    LcApp         *self,
+    GAsyncResult  *result,
+    GError       **error
+){
+    g_return_val_if_fail(LC_IS_APP(self), FALSE);
+    g_return_val_if_fail(g_task_is_valid(result, self), FALSE);
+
+    return g_task_propagate_boolean(G_TASK(result), error);
+}
+
+/*
+ * lc_app_stop_embedded:
+ * @self: an #LcApp created via lc_app_new_embedded()
+ *
+ * lc_app_stop_embedded_async() for a caller with no loop to go on with:
+ * blocks until the turns are gone, up to APP_STOP_MS.  The channels
+ * are told to disconnect and not waited for: the host keeps iterating the
+ * context, which is where the last of them finish.
+ *
+ * Since: 0.18.0
+ */
+void
+lc_app_stop_embedded(LcApp *self)
+{
+    gboolean ended = TRUE;
+
+    g_return_if_fail(LC_IS_APP(self));
+    g_return_if_fail(self->embedded_mode);
+
+    if (self->stop_state == APP_STOP_DONE)
+        return;
+
+    self->stop_blocking = TRUE;
+    if (self->stop_state == APP_STOP_NONE)
+        app_stop_begin(self);
+    if (self->stop_state == APP_STOP_CHANNELS && self->channel_manager != NULL)
+        lc_channel_manager_close_now(self->channel_manager);
+    if (self->stop_state == APP_STOP_TURNS) {
+        if (self->session_manager != NULL) {
+            g_autoptr(GPtrArray) sessions =
+                lc_session_manager_dup_sessions(self->session_manager);
+
+            ended = lc_session_manager_wait_turns(sessions,
+                g_get_monotonic_time() +
+                (gint64)APP_STOP_MS * G_TIME_SPAN_MILLISECOND);
+        }
+        app_stop_end(self, ended);
+    }
+    app_stop_complete(self);
 }
 
 /* ------------------------------------------------------------------ */
@@ -3499,7 +3963,7 @@ build_pg_connstr_from_credentials(const gchar *path, GError **error)
         YamlMapping *mapping;
 
         parser = yaml_parser_new();
-        if (!yaml_parser_load_from_file(parser, path, error))
+        if (!lc_guarded_yaml_load(parser, path, error))
             return NULL;
 
         document = yaml_parser_dup_document(parser, 0);
@@ -3556,14 +4020,13 @@ build_pg_connstr_from_credentials(const gchar *path, GError **error)
 
     /* JSON branch */
     {
-        g_autoptr(GFile)      file     = NULL;
         g_autofree gchar     *contents = NULL;
         g_autoptr(JsonParser) parser   = NULL;
         JsonNode   *root;
         JsonObject *obj;
 
-        file = g_file_new_for_path(path);
-        if (!g_file_load_contents(file, NULL, &contents, NULL, NULL, error))
+        if (!lc_guarded_get_contents(path, LC_GUARDED_TEXT_MAX, &contents,
+                                     NULL, error))
             return NULL;
 
         parser = json_parser_new();
@@ -3969,6 +4432,9 @@ apply_provider_to_session(
     if (ap == NULL) {
         /* Not a named provider — treat as raw model string */
         g_info("apply_provider: '%s' not in table, using as raw model", name);
+        /* An agent with no ai.providers comes only through here, and its
+         * client needs the config (ai.confine_tools among it) as much. */
+        lc_session_set_client_config(session, self->config);
         lc_session_set_model(session, name);
         return TRUE;
     }
@@ -4238,6 +4704,36 @@ apply_config_reload(LcApp *self)
  */
 #define CONFIG_RELOAD_QUIET_MS 500
 
+/*
+ * With ai.confine_tools the workspace and the sessions directory are the
+ * agent's to write, and this process is not confined: every file of theirs
+ * is opened without following a link (util/lc-guarded-file.h).  Called
+ * whenever the configuration has been read.  The new roots come before the
+ * old ones go, so a reload leaves no moment without them.
+ */
+static void
+app_guard_agent_dirs(LcApp *self)
+{
+    g_auto(GStrv) old = g_steal_pointer(&self->guarded_roots);
+    guint i;
+
+    if (self->config != NULL && lc_config_get_ai_confine_tools(self->config)) {
+        g_autoptr(GStrvBuilder) roots = g_strv_builder_new();
+        const gchar *workspace = lc_config_get_agent_workspace(self->config);
+        const gchar *sessions = lc_config_get_session_persist_dir(self->config);
+
+        if (workspace != NULL && *workspace != '\0')
+            g_strv_builder_add(roots, workspace);
+        if (sessions != NULL && *sessions != '\0')
+            g_strv_builder_add(roots, sessions);
+        self->guarded_roots = g_strv_builder_end(roots);
+        for (i = 0; self->guarded_roots[i] != NULL; i++)
+            lc_guarded_root_add(self->guarded_roots[i]);
+    }
+    for (i = 0; old != NULL && old[i] != NULL; i++)
+        lc_guarded_root_remove(old[i]);
+}
+
 /* The burst is over: read the file and apply it. */
 static gboolean
 on_config_reload_timer(gpointer user_data)
@@ -4270,6 +4766,7 @@ on_config_reloaded(LcConfig *config, gpointer user_data)
 
     (void)config;
 
+    app_guard_agent_dirs(LC_APP(user_data));
     apply_config_reload(LC_APP(user_data));
     lc_source_leave_dispatch_context(pushed);
 }
@@ -4377,6 +4874,9 @@ lc_app_run(LcApp *self)
     }
 
     g_info("Configuration loaded successfully");
+
+    /* Before the first file of the agent's is opened. */
+    app_guard_agent_dirs(self);
 
     /* ---- 1a. Purge stale attachment downloads from previous runs ----
      * Removes per-event subdirectories in the configured tmpdir whose
@@ -4578,7 +5078,7 @@ lc_app_run(LcApp *self)
                     g_autofree gchar *db_path = NULL;
                     LcSqliteDatabase *sqlite_db;
 
-                    if (g_mkdir_with_parents(persist_dir, 0755) != 0) {
+                    if (lc_guarded_mkdir(persist_dir, 0755) != 0) {
                         g_warning("Failed to create persist directory: %s",
                                   persist_dir);
                     } else {
@@ -4700,7 +5200,7 @@ lc_app_run(LcApp *self)
 
                 yaml_path = g_build_filename(persist_dir,
                     "messages.yaml", NULL);
-                if (g_file_test(yaml_path, G_FILE_TEST_EXISTS)) {
+                if (lc_guarded_exists(yaml_path)) {
                     GError *mt_error = NULL;
 
                     /* Load from YAML first */
@@ -4721,7 +5221,7 @@ lc_app_run(LcApp *self)
                                 g_autofree gchar *bak = NULL;
                                 bak = g_strconcat(yaml_path,
                                     ".not-needed", NULL);
-                                if (g_rename(yaml_path, bak) == 0)
+                                if (lc_guarded_rename(yaml_path, bak) == 0)
                                     g_warning("Renamed %s -> %s",
                                               yaml_path, bak);
                             }
@@ -5876,12 +6376,14 @@ lc_app_run(LcApp *self)
         g_main_loop_run(self->main_loop);
         g_info("Main loop exited");
 
-        /* quit() already saved.  A loop that left another way still flushes. */
+        /* quit() already did both.  A loop that left another way still
+         * answers and saves. */
+        app_answer_held_turns(self);
         lc_app_save_sessions_for_shutdown(self);
 
         /* Channels down, their last writes on disk, before the process
          * goes (VENTURE #595). */
-        app_drain_channels(self, APP_CHANNEL_DRAIN_MS);
+        app_drain_channels(self, APP_STOP_MS);
         lc_otel_shutdown();
     } else {
         g_info("LcApp setup complete (embedded mode — no main loop)");
@@ -5930,10 +6432,10 @@ on_drain_deadline(gpointer user_data)
 /*
  * app_drain_channels:
  *
- * Disconnects every channel and runs the app's context -- the main loop
- * has returned, so this is the only thing turning it -- until they all
- * have, or @timeout_ms passes.  A channel's disconnect may finish later
- * than its call: the matrix-glib channel's completes once matrix-glib's
+ * Disconnects every channel, once what it is sending is out, and runs the
+ * app's context -- the main loop has returned, so this is the only thing
+ * turning it -- until they all have, or @timeout_ms passes.  A channel's
+ * disconnect may finish later than its call: the matrix-glib channel's completes once matrix-glib's
  * store thread has written the agent's last crypto state (Olm and
  * Megolm ratchets, verification verdicts), which a process exiting
  * straight after the loop would lose.  Nothing here blocks on I/O; the
@@ -5947,6 +6449,7 @@ app_drain_channels(
     GMainContext *context;
     ChannelDrain *drain;
     GSource *deadline;
+    gint64 end;
     gboolean expired = FALSE;
 
     if (self->channel_manager == NULL || self->main_loop == NULL)
@@ -5956,12 +6459,18 @@ app_drain_channels(
     drain = g_new0(ChannelDrain, 1);
     drain->refs = 2;   /* this function, and the callback */
 
-    lc_channel_manager_disconnect_all_async(self->channel_manager, NULL,
-                                            on_channels_drained, drain);
-
     deadline = g_timeout_source_new(timeout_ms);
     g_source_set_callback(deadline, on_drain_deadline, &expired, NULL);
     g_source_attach(deadline, context);
+
+    /* What was answered on the way down is still being sent. */
+    end = g_get_monotonic_time() + (gint64)timeout_ms * G_TIME_SPAN_MILLISECOND;
+    g_main_context_push_thread_default(context);
+    lc_channel_manager_close_all_async(
+        self->channel_manager,
+        end - (gint64)APP_STOP_CLOSE_MS * G_TIME_SPAN_MILLISECOND, end,
+        on_channels_drained, drain);
+    g_main_context_pop_thread_default(context);
 
     while (!drain->done && !expired)
         g_main_context_iteration(context, TRUE);
@@ -5989,6 +6498,8 @@ lc_app_quit(LcApp *self)
     g_return_if_fail(LC_IS_APP(self));
 
     g_info("Shutdown requested");
+    g_cancellable_cancel(self->receive_stop);
+    app_answer_held_turns(self);
     self->channels_stopped = TRUE;
     lc_app_save_sessions_for_shutdown(self);
 
@@ -6934,7 +7445,7 @@ write_restart_marker(
     gen = yaml_generator_new();
     yaml_generator_set_document(gen, doc);
 
-    if (!yaml_generator_to_file(gen, marker_path, &error)) {
+    if (!lc_guarded_yaml_save(gen, marker_path, &error)) {
         g_warning("RESTART: Failed to write marker to '%s': %s",
                   marker_path, error->message);
         g_error_free(error);
@@ -6979,7 +7490,7 @@ send_restart_notification(
               reply, channel_id,
               room_id != NULL ? room_id : "(none)");
 
-    g_unlink(marker_path);
+    lc_guarded_unlink(marker_path);
 }
 
 /**
@@ -7045,18 +7556,18 @@ check_restart_marker(LcApp *self)
     dir = g_path_get_dirname(self->config_path);
     marker_path = g_build_filename(dir, "restart-marker.yaml", NULL);
 
-    if (!g_file_test(marker_path, G_FILE_TEST_EXISTS)) {
+    if (!lc_guarded_exists(marker_path)) {
         g_message("RESTART: No marker file at '%s'", marker_path);
         return;
     }
 
     g_message("RESTART: Marker file found, parsing YAML");
     parser = yaml_parser_new();
-    if (!yaml_parser_load_from_file(parser, marker_path, &error)) {
+    if (!lc_guarded_yaml_load(parser, marker_path, &error)) {
         g_warning("RESTART: Failed to read restart marker: %s", error->message);
         g_error_free(error);
         g_object_unref(parser);
-        g_unlink(marker_path);
+        lc_guarded_unlink(marker_path);
         return;
     }
 
@@ -7066,7 +7577,7 @@ check_restart_marker(LcApp *self)
     {
         g_warning("RESTART: Invalid YAML structure (root is not mapping)");
         g_object_unref(parser);
-        g_unlink(marker_path);
+        lc_guarded_unlink(marker_path);
         return;
     }
 
@@ -7083,7 +7594,7 @@ check_restart_marker(LcApp *self)
     if (channel_id == NULL) {
         g_warning("RESTART: Missing channel_id in marker");
         g_object_unref(parser);
-        g_unlink(marker_path);
+        lc_guarded_unlink(marker_path);
         return;
     }
 
@@ -7091,7 +7602,7 @@ check_restart_marker(LcApp *self)
     if (chan == NULL) {
         g_warning("RESTART: Channel '%s' not found in manager", channel_id);
         g_object_unref(parser);
-        g_unlink(marker_path);
+        lc_guarded_unlink(marker_path);
         return;
     }
 
@@ -7394,7 +7905,8 @@ stt_transcribe_thread(
     (void)cancellable;
 
     /* 1. Read audio file */
-    if (!g_file_get_contents(d->att_path, &contents, &len, &ferr)) {
+    if (!lc_guarded_get_contents(d->att_path, LC_GUARDED_STORE_MAX, &contents,
+                                 &len, &ferr)) {
         g_warning("STT: failed to read %s: %s",
                   d->att_path, ferr->message);
         g_error_free(ferr);
@@ -7788,22 +8300,7 @@ on_turn_prepare(LcSession *session, gpointer user_data)
     if (self == NULL || choice == NULL)
         return;
 
-    /*
-     * The baseline: the configured default, or with ai.model a list and
-     * no provider named, the first of the list.  Not on a fallback: the
-     * session goes from there to an entry of the failover list, the
-     * primary being the first, and the default put in between built a
-     * client for nothing and dropped the fallback's on every turn.
-     */
-    lc_session_set_config_error(session, NULL);
-    if (lc_session_get_failover_index(session) <= 0 &&
-        !apply_provider_to_session(
-            self, session,
-            lc_config_get_ai_default_provider_name(self->config)) &&
-        self->provider_table != NULL &&
-        g_hash_table_size(self->provider_table) == 0)
-        apply_provider_to_session(self, session,
-                                  lc_config_get_ai_model(self->config));
+    session_put_baseline(self, session);
 
     /*
      * Then what !swap_model chose for this session: the baseline is put
@@ -8596,7 +9093,7 @@ process_msg_after_stt(SttCtx *ctx, gchar *transcript)
                              session_key,
                              lc_inbound_message_get_body(filtered_msg),
                              NULL, NULL, NULL, NULL,
-                             NULL, NULL, NULL);
+                             self->receive_stop, NULL, NULL);
             }
 
             lc_guardian_manager_evaluate_async(
@@ -8739,6 +9236,18 @@ on_post_receive_done(
                   lc_inbound_message_get_sender_id(ctx->msg),
                   ctx->pre ? "pre_receive" : "post_receive");
         post_recv_ctx_free(ctx);
+        return;
+    }
+
+    /*
+     * Its hooks were ended by the stop, and no turn starts any more: the
+     * message goes no further on half of what they were to say.
+     */
+    if (g_cancellable_is_cancelled(app->receive_stop)) {
+        g_message("Dropping message from '%s': the app is stopping, and "
+                  "its %s hooks with it",
+                  lc_inbound_message_get_sender_id(ctx->msg),
+                  ctx->pre ? "pre_receive" : "post_receive");
         return;
     }
 
@@ -8897,7 +9406,7 @@ receive_enqueue(
         NULL,  /* no session key yet */
         lc_inbound_message_get_body(now),
         NULL, NULL, NULL, NULL,
-        NULL,
+        self->receive_stop,
         on_post_receive_done,
         ctx);
 }
@@ -9354,6 +9863,9 @@ process_msg_after_hooks(
                     pending = session_cancellable_running(self, s_key);
 
                     if (pending != NULL) {
+                        /* Not to be taken up again by the next run. */
+                        g_object_set_data(G_OBJECT(pending), USER_STOP_KEY,
+                                          GINT_TO_POINTER(1));
                         g_cancellable_cancel(pending);
                         reply_text = "Stopped.";
                     } else {
@@ -10030,9 +10542,7 @@ process_msg_after_hooks(
 
                     ddata = command_dispatch_data_new(self, channel_id, room_id, thread_id, "check-upgrade");
 
-                    launcher = g_subprocess_launcher_new(
-                        G_SUBPROCESS_FLAGS_STDOUT_PIPE | G_SUBPROCESS_FLAGS_STDERR_MERGE);
-                    g_subprocess_launcher_set_cwd(launcher, source_root);
+                    launcher = lc_spawn_source_launcher_new(source_root);
 
                     lc_spawn_communicate_utf8_async(launcher, 0,
                         (const gchar * const[]){
@@ -10084,9 +10594,7 @@ process_msg_after_hooks(
                         udata = upgrade_data_new(self, channel_id, room_id,
                                                  thread_id, source_root);
 
-                        launcher = g_subprocess_launcher_new(
-                            G_SUBPROCESS_FLAGS_STDOUT_PIPE | G_SUBPROCESS_FLAGS_STDERR_MERGE);
-                        g_subprocess_launcher_set_cwd(launcher, source_root);
+                        launcher = lc_spawn_source_launcher_new(source_root);
 
                         lc_spawn_communicate_utf8_async(launcher, 0,
                             (const gchar * const[]){
@@ -11278,7 +11786,8 @@ app_start_tts(
     GTask         *task;
     gboolean       tts_active;
 
-    if (app->audio_manager == NULL
+    /* On the way down the text goes out while it can, without audio. */
+    if (app->audio_manager == NULL || app->stopping
         || g_strcmp0(data->tts_override, "off") == 0)
         return FALSE;
 
@@ -11486,6 +11995,20 @@ session_cancellable_running(
     return g_ptr_array_index(pending, 0);
 }
 
+/* Whether @error is the app's own stop, and not a person's !stop, which
+ * marks the message's @cancellable. */
+static gboolean
+app_stop_cut_off(
+    LcApp        *app,
+    const GError *error,
+    GCancellable *cancellable
+){
+    return app->stopping &&
+           g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED) &&
+           (cancellable == NULL ||
+            g_object_get_data(G_OBJECT(cancellable), USER_STOP_KEY) == NULL);
+}
+
 static void
 on_process_message_finish(
     GObject      *source,
@@ -11568,8 +12091,14 @@ on_process_message_finish(
     /* Stop progress timer */
     stop_progress_timer(data);
 
-    /* Remove from in-flight message tracker (regardless of outcome) */
-    if (data->tracked_message_id != NULL) {
+    /*
+     * Out of the in-flight tracker, however it ended -- but for a message
+     * our own stop cut off or never got to.  That one is what the tracker
+     * is for: the next run takes it up again.  One a person stopped is
+     * done with.
+     */
+    if (data->tracked_message_id != NULL &&
+        !app_stop_cut_off(app, error, data->cancellable)) {
         lc_message_tracker_remove(app->message_tracker,
                                    data->tracked_message_id);
     }
@@ -11990,7 +12519,8 @@ lc_app_record_usage(
     gint64       output_tokens,
     gint64       reported_cost_micros,
     const gchar *provider_session,
-    gint64       provider_total_micros
+    gint64       provider_total_micros,
+    LcSession   *turn
 ){
     gint64 now;
 
@@ -12028,6 +12558,9 @@ lc_app_record_usage(
             w->kind   = DB_WRITE_TOKEN_USAGE;
             w->micros = cost_micros;
         }
+        /* The turn is answered once its row is there to be read. */
+        if (turn != NULL)
+            w->hold = lc_session_hold_turn(turn);
         /* On the writer (#804, #883): Postgres's PQexec() blocks. */
         db_write_start(self, w);
     }
@@ -12062,7 +12595,8 @@ lc_app_record_turn_usage(
         (gint64)lc_session_get_last_output_tokens(session),
         lc_session_get_last_cost_micros(session),
         lc_session_get_last_provider_session(session),
-        lc_session_get_last_provider_total_micros(session));
+        lc_session_get_last_provider_total_micros(session),
+        session);
 }
 
 /* LcSession::turn-usage: one turn is over and says what it spent. */
@@ -12337,7 +12871,7 @@ on_subagent_job_completed(
                                 /* The sidecar carries tokens and no
                                  * cost, so this one is still estimated
                                  * from the price table. */
-                                -1, NULL, -1);
+                                -1, NULL, -1, NULL);
         }
     }
 
@@ -13238,7 +13772,8 @@ heartbeat_read_file_thread(
     (void)source_obj;
     (void)cancellable;
 
-    if (!g_file_get_contents(d->hb_path, &contents, NULL, &err)) {
+    if (!lc_guarded_get_contents(d->hb_path, LC_GUARDED_TEXT_MAX, &contents,
+                                 NULL, &err)) {
         g_debug("Heartbeat: file '%s' not found, skipping (%s)",
                 d->hb_path, err->message);
         g_error_free(err);
@@ -13630,9 +14165,7 @@ on_upgrade_pull_finish(
     /* Stage 2: build */
     command_send_response(data->base, "Rebuilding...");
 
-    launcher = g_subprocess_launcher_new(
-        G_SUBPROCESS_FLAGS_STDOUT_PIPE | G_SUBPROCESS_FLAGS_STDERR_MERGE);
-    g_subprocess_launcher_set_cwd(launcher, data->source_root);
+    launcher = lc_spawn_source_launcher_new(data->source_root);
 
     lc_spawn_communicate_utf8_async(launcher, 0,
         (const gchar * const[]){
@@ -13901,11 +14434,18 @@ on_resume_message_finish(
     if (app == NULL)
         goto out;
 
+    outbound = lc_session_process_message_finish(session, result, &error);
+
+    /* Cut off again, by our own stop: the next run has another go. */
+    if (app_stop_cut_off(app, error, NULL)) {
+        g_clear_error(&error);
+        goto out;
+    }
+
     /* Remove from tracker regardless of success/failure */
     lc_message_tracker_remove(app->message_tracker,
                                data->tracked_message_id);
 
-    outbound = lc_session_process_message_finish(session, result, &error);
     if (outbound == NULL && error != NULL) {
         g_warning("Resume '%s': AI processing failed: %s",
                   data->tracked_message_id, error->message);
@@ -14063,6 +14603,19 @@ on_cron_thread_dump_spawn_failed(
 }
 
 /*
+ * lc_app_test_heartbeat:
+ *
+ * See lc-app-private.h.
+ */
+void
+lc_app_test_heartbeat(LcApp *self)
+{
+    g_return_if_fail(LC_IS_APP(self));
+
+    (void)on_heartbeat_timer(self);
+}
+
+/*
  * lc_app_test_record_usage_total:
  *
  * See lc-app-private.h.
@@ -14078,7 +14631,7 @@ lc_app_test_record_usage_total(
 
     lc_app_record_usage(self, session_key, "local", "r", "claude-code",
                         "sonnet", 100, 10, -1, provider_session,
-                        provider_total_micros);
+                        provider_total_micros, NULL);
 }
 
 /*
@@ -14099,5 +14652,5 @@ lc_app_test_record_usage(
 
     lc_app_record_usage(self, session_key, channel_id, room_id,
                         "claude-code", "sonnet", input_tokens,
-                        output_tokens, 0, NULL, -1);
+                        output_tokens, 0, NULL, -1, NULL);
 }

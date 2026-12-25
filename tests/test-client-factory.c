@@ -574,6 +574,58 @@ test_apply_config_codex_transport(Fixture       *f,
 }
 
 /*
+ * ai.mcp_config reaches every client, beside or without confinement, and
+ * is cleared again when the key goes.  A relative path is said here and
+ * refused by ai-glib.
+ */
+static void
+test_apply_config_mcp_config(Fixture       *f,
+                             gconstpointer  user_data)
+{
+    static const gchar * const types[] = {
+        "claude-code", "claude-tmux", "grok-build", "opencode", "codex-cli",
+        NULL
+    };
+    g_autoptr(LcConfig) on = NULL;
+    g_autoptr(LcConfig) off = NULL;
+    g_autoptr(LcConfig) relative = NULL;
+    g_autoptr(LcConfig) empty = NULL;
+    g_autoptr(AiCliClient) claude = NULL;
+    guint i;
+
+    (void)user_data;
+
+    /* A file that is there: this test's own binary will do. */
+    on = load_yaml(f, BASE_AGENT "ai:\n  mcp_config: /proc/self/exe\n");
+    off = load_yaml(f, BASE_AGENT "ai:\n  default: \"x\"\n");
+    empty = load_yaml(f, BASE_AGENT "ai:\n  mcp_config: \"\"\n");
+    g_assert_cmpstr(lc_config_get_mcp_config(on), ==, "/proc/self/exe");
+    g_assert_null(lc_config_get_mcp_config(off));
+    g_assert_null(lc_config_get_mcp_config(empty));
+
+    for (i = 0; types[i] != NULL; i++) {
+        g_autoptr(AiCliClient) client =
+            lc_client_factory_new(types[i], "m", NULL, NULL, FALSE);
+
+        g_test_message("%s", types[i]);
+        lc_client_factory_apply_config(client, on);
+        g_assert_cmpstr(ai_cli_client_get_exclusive_mcp_config(client), ==,
+                        "/proc/self/exe");
+        lc_client_factory_apply_config(client, off);
+        g_assert_null(ai_cli_client_get_exclusive_mcp_config(client));
+    }
+
+    claude = lc_client_factory_new("claude-code", "m", NULL, NULL, FALSE);
+    relative = load_yaml(f, BASE_AGENT "ai:\n  mcp_config: .mcp.json\n");
+    g_test_expect_message("LibreClaw", G_LOG_LEVEL_INFO,
+                          "ai.mcp_config: .mcp.json");
+    g_test_expect_message("LibreClaw", G_LOG_LEVEL_WARNING,
+                          "*ai.mcp_config: '.mcp.json' is not an absolute*");
+    lc_client_factory_apply_config(claude, relative);
+    g_test_assert_expected_messages();
+}
+
+/*
  * ai.confine_tools reaches every client, is cleared again when the key
  * goes, and a backend that cannot honour it is named in a warning (its
  * runs are refused by ai-glib itself).  VENTURE #431.
@@ -688,6 +740,9 @@ main(int argc, char *argv[])
                fixture_teardown);
     g_test_add("/lc/client-factory/apply/codex-transport", Fixture, NULL,
                fixture_setup, test_apply_config_codex_transport,
+               fixture_teardown);
+    g_test_add("/lc/client-factory/apply/mcp-config", Fixture, NULL,
+               fixture_setup, test_apply_config_mcp_config,
                fixture_teardown);
     g_test_add("/lc/client-factory/apply/confine-tools", Fixture, NULL,
                fixture_setup, test_apply_config_confine_tools,
