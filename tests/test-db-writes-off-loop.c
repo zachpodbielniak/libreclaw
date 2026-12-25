@@ -46,6 +46,10 @@ static const gchar *extra_config = "";
 /* The sink's sends take this long to reach their server. */
 static guint send_takes_ms;
 
+/* The sink never says it has closed; what waits for that, until the end. */
+static gboolean never_closes;
+static GTask *closing;
+
 static gint write_begun;          /* atomic: slow_write() has been entered */
 
 static void
@@ -160,6 +164,10 @@ sink_disconnect_async(
 	                                   user_data);
 
 	TEST_SINK_CHANNEL(channel)->closed = TRUE;
+	if (never_closes) {
+		closing = g_steal_pointer(&task);
+		return;
+	}
 	g_task_return_boolean(task, TRUE);
 }
 
@@ -817,6 +825,7 @@ test_stop_answers_held_turn(gconstpointer data)
 typedef struct {
 	AppFx *fx;
 	guint  step;
+	gint64 told;         /* when SIGTERM was sent */
 } QuitRun;
 
 /* From inside lc_app_run(): a message, and SIGTERM once its row is being
@@ -834,6 +843,7 @@ quit_run_step(gpointer data)
 		run->step = 1;
 	} else if (g_atomic_int_get(&write_begun)) {
 		g_assert_cmpuint(run->fx->sink->sent->len, ==, 0);
+		run->told = g_get_monotonic_time();
 		kill(getpid(), SIGTERM);
 		return G_SOURCE_REMOVE;
 	}
@@ -846,7 +856,7 @@ static void
 test_sigterm_answers_held_turn(gconstpointer data)
 {
 	AppFx fx = { NULL, NULL, NULL };
-	QuitRun run = { &fx, 0 };
+	QuitRun run = { &fx, 0, 0 };
 
 	claude_script = ANSWERING_CLI;
 	send_takes_ms = GPOINTER_TO_UINT(data);
@@ -913,7 +923,7 @@ static void
 test_sigterm_send_hangs(void)
 {
 	AppFx fx = { NULL, NULL, NULL };
-	QuitRun run = { &fx, 0 };
+	QuitRun run = { &fx, 0, 0 };
 	gint64 t0;
 
 	claude_script = ANSWERING_CLI;
@@ -928,6 +938,42 @@ test_sigterm_send_hangs(void)
 	g_assert_cmpuint(fx.sink->sent->len, ==, 0);
 	g_assert_true(fx.sink->closed);
 	stall_usage(FALSE);
+	app_fx_remove(&fx);
+}
+
+/* Told to let go of what is waiting for the sink to close. */
+static void
+sink_let_go(void)
+{
+	never_closes = FALSE;
+	g_assert_nonnull(closing);
+	g_task_return_boolean(closing, TRUE);
+	g_clear_object(&closing);
+	run_for(20);
+}
+
+/*
+ * A stop is over before a supervisor's 5 seconds are, whatever a channel
+ * does: here neither the send nor the close ever ends.
+ */
+static void
+test_sigterm_never_closes(void)
+{
+	AppFx fx = { NULL, NULL, NULL };
+	QuitRun run = { &fx, 0, 0 };
+
+	claude_script = ANSWERING_CLI;
+	send_takes_ms = 60 * 1000;
+	never_closes = TRUE;
+	app_fx_make(&fx, FALSE);
+	stall_usage(TRUE);
+
+	g_timeout_add(10, quit_run_step, &run);
+	g_assert_cmpint(lc_app_run(fx.app), ==, 0);
+	g_assert_cmpint(g_get_monotonic_time() - run.told, <, 4700 * 1000);
+	g_assert_true(fx.sink->closed);
+	stall_usage(FALSE);
+	sink_let_go();
 	app_fx_remove(&fx);
 }
 
@@ -1091,8 +1137,32 @@ test_stop_async(void)
 	app_fx_remove(&fx);
 }
 
+/* What test_sigterm_never_closes() asks, of an embedded one. */
+static void
+test_stop_async_never_closes(void)
+{
+	AppFx fx = { NULL, NULL, NULL };
+	Stopped one = { 0, FALSE, NULL };
+	gint64 t0;
+
+	claude_script = ANSWERING_CLI;
+	never_closes = TRUE;
+	app_fx_init(&fx);
+
+	t0 = g_get_monotonic_time();
+	lc_app_stop_embedded_async(fx.app, on_stopped, &one);
+	g_clear_object(&fx.app);
+	run_until(is_stopped, &one);
+	g_assert_cmpint(g_get_monotonic_time() - t0, <, 4700 * 1000);
+	g_assert_true(one.ok);
+	g_assert_no_error(one.error);
+	g_assert_true(fx.sink->closed);
+	sink_let_go();
+	app_fx_remove(&fx);
+}
+
 /*
- * A turn that does not end costs the stop its five seconds and no more,
+ * A turn that does not end costs the stop its four seconds and no more,
  * and the caller is told.  The app lives until then without the host.
  */
 static void
@@ -1114,7 +1184,7 @@ test_stop_async_deadline(void)
 	lc_app_stop_embedded_async(fx.app, on_stopped, &one);
 	g_clear_object(&fx.app);
 	run_until(is_stopped, &one);
-	g_assert_cmpint(g_get_monotonic_time() - t0, >=, 4900 * 1000);
+	g_assert_cmpint(g_get_monotonic_time() - t0, >=, 3900 * 1000);
 	g_assert_cmpint(g_get_monotonic_time() - t0, <, 15 * G_USEC_PER_SEC);
 	g_assert_false(one.ok);
 	g_assert_error(one.error, G_IO_ERROR, G_IO_ERROR_TIMED_OUT);
@@ -1355,6 +1425,10 @@ main(int argc, char *argv[])
 	                     GUINT_TO_POINTER(700),
 	                     test_sigterm_answers_held_turn);
 	g_test_add_func("/app/sigterm-send-that-hangs", test_sigterm_send_hangs);
+	g_test_add_func("/app/sigterm-channel-never-closes",
+	                test_sigterm_never_closes);
+	g_test_add_func("/app/embedded/stop-async-channel-never-closes",
+	                test_stop_async_never_closes);
 	g_test_add_func("/app/embedded/stop-async-waits-for-the-send",
 	                test_stop_async_waits_for_send);
 	g_test_add_func("/app/embedded/stop-ends-receive-hooks/pre",

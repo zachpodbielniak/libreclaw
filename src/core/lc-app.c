@@ -339,8 +339,11 @@ enum {
 
 static guint app_signals[APP_N_SIGNALS];
 
-/* How long the exit waits for channels to disconnect (VENTURE #595). */
-#define APP_CHANNEL_DRAIN_MS (5000)
+/* How long a stop may take, from being told to its end: the exit's wait for
+ * the channels (VENTURE #595), and an embedded stop's for its turns and
+ * channels together.  Clearly under the 5 seconds a supervisor gives
+ * before it kills. */
+#define APP_STOP_MS (4000)
 
 static void app_drain_channels(LcApp *self, guint timeout_ms);
 static guint app_sends_in_flight(LcApp *self);
@@ -1393,9 +1396,6 @@ resume_refused(
 /* charged whole -- and dispose closed the database under rows still   */
 /* queued, losing the last turn's usage with a CRITICAL.               */
 /* ------------------------------------------------------------------ */
-
-/* How long an embedded stop waits for its turns and channels to end. */
-#define APP_STOP_TURNS_MS (5 * 1000)
 
 /* How long dispose waits for queued rows before leaving them. */
 #define DB_WRITER_DISPOSE_BOUND_MS (10 * 1000)
@@ -3684,7 +3684,7 @@ app_stop_complete(LcApp *self)
             g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_TIMED_OUT,
                                     "A turn was still running %d ms after "
                                     "it was told to stop",
-                                    APP_STOP_TURNS_MS);
+                                    APP_STOP_MS);
         else
             g_task_return_boolean(task, TRUE);
     }
@@ -3715,7 +3715,7 @@ on_stop_channels_deadline(gpointer user_data)
     LcApp *self = LC_APP(user_data);
 
     g_message("Shutdown: channels still closing after %d ms",
-              APP_STOP_TURNS_MS);
+              APP_STOP_MS);
     self->stop_timer = 0;
     app_stop_complete(self);
     return G_SOURCE_REMOVE;
@@ -3775,7 +3775,7 @@ app_stop_end(LcApp *self, gboolean turns_ended)
     self->stop_timed_out = !turns_ended;
     if (!turns_ended)
         g_warning("A turn was still running %d ms after it was told to "
-                  "stop", APP_STOP_TURNS_MS);
+                  "stop", APP_STOP_MS);
 
     if (self->podomation != NULL) {
         lc_podomation_stop(self->podomation);
@@ -3884,7 +3884,7 @@ lc_app_stop_embedded_async(
         return;
 
     self->stop_deadline = g_get_monotonic_time() +
-                          (gint64)APP_STOP_TURNS_MS * G_TIME_SPAN_MILLISECOND;
+                          (gint64)APP_STOP_MS * G_TIME_SPAN_MILLISECOND;
     app_stop_begin(self);
 
     wait = g_new0(StopWait, 1);
@@ -3916,7 +3916,7 @@ lc_app_stop_embedded_finish(
  * @self: an #LcApp created via lc_app_new_embedded()
  *
  * lc_app_stop_embedded_async() for a caller with no loop to go on with:
- * blocks until the turns are gone, up to APP_STOP_TURNS_MS.  The channels
+ * blocks until the turns are gone, up to APP_STOP_MS.  The channels
  * are told to disconnect and not waited for: the host keeps iterating the
  * context, which is where the last of them finish.
  *
@@ -3948,7 +3948,7 @@ lc_app_stop_embedded(LcApp *self)
 
             ended = lc_session_manager_wait_turns(sessions,
                 g_get_monotonic_time() +
-                (gint64)APP_STOP_TURNS_MS * G_TIME_SPAN_MILLISECOND);
+                (gint64)APP_STOP_MS * G_TIME_SPAN_MILLISECOND);
         }
         app_stop_end(self, ended);
     }
@@ -6435,7 +6435,7 @@ lc_app_run(LcApp *self)
 
         /* Channels down, their last writes on disk, before the process
          * goes (VENTURE #595). */
-        app_drain_channels(self, APP_CHANNEL_DRAIN_MS);
+        app_drain_channels(self, APP_STOP_MS);
         lc_otel_shutdown();
     } else {
         g_info("LcApp setup complete (embedded mode — no main loop)");
@@ -10602,9 +10602,7 @@ process_msg_after_hooks(
 
                     ddata = command_dispatch_data_new(self, channel_id, room_id, thread_id, "check-upgrade");
 
-                    launcher = g_subprocess_launcher_new(
-                        G_SUBPROCESS_FLAGS_STDOUT_PIPE | G_SUBPROCESS_FLAGS_STDERR_MERGE);
-                    g_subprocess_launcher_set_cwd(launcher, source_root);
+                    launcher = lc_spawn_source_launcher_new(source_root);
 
                     lc_spawn_communicate_utf8_async(launcher, 0,
                         (const gchar * const[]){
@@ -10656,9 +10654,7 @@ process_msg_after_hooks(
                         udata = upgrade_data_new(self, channel_id, room_id,
                                                  thread_id, source_root);
 
-                        launcher = g_subprocess_launcher_new(
-                            G_SUBPROCESS_FLAGS_STDOUT_PIPE | G_SUBPROCESS_FLAGS_STDERR_MERGE);
-                        g_subprocess_launcher_set_cwd(launcher, source_root);
+                        launcher = lc_spawn_source_launcher_new(source_root);
 
                         lc_spawn_communicate_utf8_async(launcher, 0,
                             (const gchar * const[]){
@@ -14229,9 +14225,7 @@ on_upgrade_pull_finish(
     /* Stage 2: build */
     command_send_response(data->base, "Rebuilding...");
 
-    launcher = g_subprocess_launcher_new(
-        G_SUBPROCESS_FLAGS_STDOUT_PIPE | G_SUBPROCESS_FLAGS_STDERR_MERGE);
-    g_subprocess_launcher_set_cwd(launcher, data->source_root);
+    launcher = lc_spawn_source_launcher_new(data->source_root);
 
     lc_spawn_communicate_utf8_async(launcher, 0,
         (const gchar * const[]){

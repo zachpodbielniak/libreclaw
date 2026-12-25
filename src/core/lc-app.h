@@ -88,7 +88,7 @@ lc_app_start_embedded(LcApp *self, GError **error);
  * Saves sessions synchronously before returning. The manager stays
  * alive; dispose saves again if the host drops the app later.
  *
- * Blocks until the running turns have ended, up to 5 seconds, and with
+ * Blocks until the running turns have ended, up to 4 seconds, and with
  * it the host's loop: a host that has other work uses
  * lc_app_stop_embedded_async().  Called while such a stop is pending, it
  * finishes that one, and the pending callbacks run: before it returns when
@@ -112,7 +112,7 @@ lc_app_stop_embedded(LcApp *self);
  * are cancelled (their CLIs and hooks are killed, and so are the hooks of
  * messages that had not reached a turn, which are dropped) and the
  * sessions are saved.  @callback runs when the turns are gone and the channels have
- * closed, or after 5 seconds, on the thread-default main context of this
+ * closed, or after 4 seconds, on the thread-default main context of this
  * call.  Call it on the thread that runs the app's main context, and keep
  * iterating that context until @callback has run; the stop holds a
  * reference to @self until then.
