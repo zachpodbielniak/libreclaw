@@ -9,6 +9,9 @@
 
 #include "libreclaw.h"
 
+#include <signal.h>
+#include <stdlib.h>
+#include <glib/gstdio.h>
 #include <string.h>
 
 /* ========================================================================= */
@@ -817,6 +820,65 @@ test_hooks_channel_run_fires_specific(void)
 /* main                                                                      */
 /* ========================================================================= */
 
+static void
+on_hooks_cancelled(GObject *source, GAsyncResult *result, gpointer data)
+{
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *out = lc_hooks_run_finish(result, &error);
+
+	(void)source;
+	g_assert_null(out);
+	g_assert_error(error, G_IO_ERROR, G_IO_ERROR_CANCELLED);
+	g_main_loop_quit(data);
+}
+
+static gboolean
+cancel_when_started(gpointer data)
+{
+	gpointer *d = data;
+
+	if (!g_file_test(d[0], G_FILE_TEST_EXISTS))
+		return G_SOURCE_CONTINUE;
+	g_cancellable_cancel(d[1]);
+	return G_SOURCE_REMOVE;
+}
+
+/* Cancelling lc_hooks_run_async() ends the hook that is running, and none
+ * after it is started: it only dropped the answer. */
+static void
+test_hooks_run_async_cancel(void)
+{
+	g_autoptr(LcHooks) hooks = lc_hooks_new();
+	g_autoptr(GCancellable) cancellable = g_cancellable_new();
+	g_autoptr(GMainLoop) loop = g_main_loop_new(NULL, FALSE);
+	g_autofree gchar *dir = g_dir_make_tmp("lc-hooks-XXXXXX", NULL);
+	g_autofree gchar *pid = g_build_filename(dir, "pid", NULL);
+	g_autofree gchar *second = g_build_filename(dir, "second", NULL);
+	g_autofree gchar *one = g_strdup_printf(
+		"echo $$ > %s/p; mv %s/p %s; exec sleep 60", dir, dir, pid);
+	g_autofree gchar *two = g_strdup_printf("echo > %s", second);
+	g_autofree gchar *text = NULL;
+	const gchar *cmds[] = { one, two, NULL };
+	gpointer d[2] = { pid, cancellable };
+	gint i;
+
+	lc_hooks_set_commands(hooks, LC_HOOK_PRE_PROMPT, (GStrv)cmds);
+	lc_hooks_run_async(hooks, LC_HOOK_PRE_PROMPT, NULL, NULL, NULL, NULL,
+	                   NULL, NULL, NULL, NULL, NULL, cancellable,
+	                   on_hooks_cancelled, loop);
+	g_timeout_add(5, cancel_when_started, d);
+	g_main_loop_run(loop);
+
+	g_assert_true(g_file_get_contents(pid, &text, NULL, NULL));
+	for (i = 0; i < 300 && kill(atoi(text), 0) == 0; i++)
+		g_usleep(10 * 1000);
+	g_assert_cmpint(kill(atoi(text), 0), !=, 0);
+	g_usleep(100 * 1000);
+	g_assert_false(g_file_test(second, G_FILE_TEST_EXISTS));
+	g_unlink(pid);
+	g_rmdir(dir);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -831,6 +893,8 @@ main(int argc, char *argv[])
 	g_test_add_func("/hooks/run-env-vars", test_hooks_run_env_vars);
 	g_test_add_func("/hooks/run-multiple-commands",
 	                test_hooks_run_multiple_commands);
+	g_test_add_func("/hooks/run-async-cancel",
+	                test_hooks_run_async_cancel);
 	g_test_add_func("/hooks/run-no-commands", test_hooks_run_no_commands);
 	g_test_add_func("/hooks/run-failing-command",
 	                test_hooks_run_failing_command);

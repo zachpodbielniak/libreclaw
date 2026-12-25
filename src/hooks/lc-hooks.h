@@ -330,7 +330,8 @@ lc_hooks_run(
  * @curr_tokens_str: (nullable): LC_HOOK_CURR_TOKENS env var value
  * @audio_path: (nullable): LC_HOOK_AUDIO_PATH env var value
  * @audio_mime: (nullable): LC_HOOK_AUDIO_MIME env var value
- * @cancellable: (nullable): a #GCancellable
+ * @cancellable: (nullable): a #GCancellable; since 0.48.0 it also kills
+ *   the command that is running, with its process group
  * @callback: callback to invoke on the main thread when done
  * @user_data: data for @callback
  *
