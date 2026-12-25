@@ -2468,6 +2468,7 @@ static struct {
     guint        status;
     const gchar *answer;
     gsize        limit;      /* a body over it: 413; 0: none */
+    const gchar *poison;     /* a body with it: 500, every time */
     guint        puts;       /* all of them */
 } script;
 
@@ -2481,6 +2482,11 @@ h_send_scripted(
     script.puts++;
     if (script.limit > 0 && strlen(request->body) > script.limit) {
         reply_json(msg, 413, "{\"errcode\":\"M_TOO_LARGE\"}");
+        return;
+    }
+    if (script.poison != NULL &&
+        strstr(request->body, script.poison) != NULL) {
+        reply_json(msg, 500, "{\"errcode\":\"M_UNKNOWN\"}");
         return;
     }
     if (script.skip > 0) {
@@ -2861,16 +2867,86 @@ test_send_an_outage_is_shared(void)
         g_assert_error(second.error, LC_ERROR, LC_ERROR_CHANNEL_SEND);
         g_clear_error(&first.error);
         g_clear_error(&second.error);
-        g_assert_cmpuint(script.puts, ==, round == 0 ? 30 : 20);
+        g_assert_cmpuint(script.puts, ==, round == 0 ? 30 : 25);
         if (round == 1) {
             g_assert_error(third.error, LC_ERROR, LC_ERROR_CHANNEL_SEND);
-            g_assert_nonnull(strstr(third.error->message, "dropped"));
+            g_assert_nonnull(strstr(third.error->message, "without a try"));
+            g_assert_nonnull(strstr(third.error->message, "HTTP 502"));
             g_clear_error(&third.error);
         }
         script.failures = 0;
         start_send(fx, "back", NULL, &first);
         PUMP_UNTIL(first.done);
         g_assert_true(first.ok);
+        script_fx_free(fx);
+    }
+}
+
+/* Whatever made the reply before them fail, those that waited for it are
+ * tried: the server may refuse only that one, or be back. */
+static void
+test_send_one_failure_is_not_an_outage(void)
+{
+    guint round;
+
+    for (round = 0; round < 2; round++) {
+        Fx *fx = script_fx();
+        g_autoptr(GPtrArray) sent = NULL;
+        SendResult first;
+        SendResult second;
+        SendResult third;
+
+        if (round == 0)
+            script.poison = "first";
+        else
+            script.failures = 20;   /* all the first one's tries */
+        start_send(fx, "first", NULL, &first);
+        start_send(fx, "second", NULL, &second);
+        start_send(fx, "third", NULL, &third);
+        PUMP_UNTIL(first.done && second.done && third.done);
+        g_assert_error(first.error, LC_ERROR, LC_ERROR_CHANNEL_SEND);
+        g_clear_error(&first.error);
+        g_assert_true(second.ok);
+        g_assert_true(third.ok);
+        g_assert_cmpuint(script.puts, ==, 22);
+        sent = sent_contents(fx);
+        g_assert_cmpuint(sent->len, ==, 2);
+        g_assert_cmpstr(json_object_get_string_member(
+                            g_ptr_array_index(sent, 0), "body"), ==, "second");
+        g_assert_cmpstr(json_object_get_string_member(
+                            g_ptr_array_index(sent, 1), "body"), ==, "third");
+        script_fx_free(fx);
+    }
+}
+
+/* A rate limit, with the server's error or a proxy's page, is no outage:
+ * each reply has all its tries, and says what happened to it. */
+static void
+test_send_a_rate_limit_is_an_answer(void)
+{
+    guint round;
+
+    for (round = 0; round < 2; round++) {
+        Fx *fx = script_fx();
+        SendResult results[3];
+        guint i;
+
+        matrix_http_set_max_retries(matrix_client_get_http(
+            lc_matrix_glib_channel_get_client(fx->bot)), 0);
+        script.failures = 1000;
+        script.status = 429;
+        script.answer = round == 0 ? "{\"errcode\":\"M_LIMIT_EXCEEDED\"}"
+                                   : "{}";
+        for (i = 0; i < 3; i++)
+            start_send(fx, "hello", NULL, &results[i]);
+        PUMP_UNTIL(results[0].done && results[1].done && results[2].done);
+        for (i = 0; i < 3; i++) {
+            g_assert_error(results[i].error, LC_ERROR, LC_ERROR_CHANNEL_SEND);
+            g_assert_nonnull(strstr(results[i].error->message, "HTTP 429"));
+            g_assert_null(strstr(results[i].error->message, "without a try"));
+            g_clear_error(&results[i].error);
+        }
+        g_assert_cmpuint(script.puts, ==, 60);
         script_fx_free(fx);
     }
 }
@@ -11310,6 +11386,10 @@ main(int argc, char *argv[])
                     test_send_refused_by_status);
     g_test_add_func("/mg-channel/send/an-outage-is-shared",
                     test_send_an_outage_is_shared);
+    g_test_add_func("/mg-channel/send/one-failure-is-not-an-outage",
+                    test_send_one_failure_is_not_an_outage);
+    g_test_add_func("/mg-channel/send/a-rate-limit-is-an-answer",
+                    test_send_a_rate_limit_is_an_answer);
     g_test_add_func("/mg-channel/send/the-line-is-bounded",
                     test_send_the_line_is_bounded);
     g_test_add_func("/mg-channel/send/disconnect-while-retrying",

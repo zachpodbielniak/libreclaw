@@ -1822,8 +1822,12 @@ typedef struct {
     guint         put_failures;      /* then this many get put_status */
     guint         put_status;
     const gchar  *put_answer;        /* and this body */
+    const gchar  *put_poison;        /* a body with it gets 500, always */
     gsize         put_limit;         /* over it: 413 M_TOO_LARGE; 0: none */
 } MockMatrixServer;
+
+/* A 5xx that makes the four waits before the last try 250 ms each. */
+#define SLOW_FAILURE "{\"errcode\":\"M_UNKNOWN\",\"retry_after_ms\":250}"
 
 /* What GET /rooms/{room}/event/{event} answers for one event id. */
 typedef struct {
@@ -2254,6 +2258,16 @@ mock_server_room_event_cb(
         soup_server_message_set_response(msg, "application/json",
                                          SOUP_MEMORY_STATIC, large,
                                          strlen(large));
+        return;
+    }
+    if (mock->put_poison != NULL &&
+        strstr(g_ptr_array_index(mock->room_bodies,
+                                 mock->room_bodies->len - 1),
+               mock->put_poison) != NULL) {
+        soup_server_message_set_status(msg, 500, NULL);
+        soup_server_message_set_response(msg, "application/json",
+                                         SOUP_MEMORY_STATIC, SLOW_FAILURE,
+                                         strlen(SLOW_FAILURE));
         return;
     }
     if (mock->put_failures > 0 && mock->put_skip == 0) {
@@ -5243,35 +5257,42 @@ test_send_an_outage_is_shared(void)
     long_teardown(&fx);
 }
 
-/* Those that waited much longer than a reply is tried go without a try,
- * and each is reported. */
+/* A reply that is tried five times and fails with @why. */
+static void
+expect_all_tries(const gchar *why)
+{
+    guint i;
+
+    for (i = 0; i < 4; i++)
+        g_test_expect_message("LibreClaw", G_LOG_LEVEL_INFO,
+                              "*not sent yet*");
+    g_test_expect_message("LibreClaw", G_LOG_LEVEL_WARNING, why);
+}
+
+/* The server takes nothing for much longer than a reply is tried: the
+ * second gets one try, and when that fails too the third goes without. */
 static void
 test_send_a_long_wait_ends(void)
 {
     static const gchar *const want[] = { "one", "one", "one", "one", "one",
-                                         NULL };
+                                         "two", NULL };
     LongFixture fx;
     SendResult one;
     SendResult two;
     SendResult three;
-    guint i;
 
     long_setup(&fx);   /* tried for 75 ms, waited for 750 ms at most */
     fx.mock->put_failures = 1000;
-    fx.mock->put_status = 429;
-    fx.mock->put_answer = "{\"errcode\":\"M_LIMIT_EXCEEDED\","
-                          "\"retry_after_ms\":250}";
+    fx.mock->put_status = 503;
+    fx.mock->put_answer = SLOW_FAILURE;
     long_send(&fx, "one", NULL, &one);
     long_send(&fx, "two", NULL, &two);
     long_send(&fx, "three", NULL, &three);
-    for (i = 0; i < 4; i++)
-        g_test_expect_message("LibreClaw", G_LOG_LEVEL_INFO,
-                              "*not sent yet*");
-    g_test_expect_message("LibreClaw", G_LOG_LEVEL_WARNING, "*HTTP 429*");
+    expect_all_tries("*failed to send*HTTP 503*");
     g_test_expect_message("LibreClaw", G_LOG_LEVEL_WARNING,
-                          "*dropping queued reply*does not take any*");
+                          "*failed to send*HTTP 503*");
     g_test_expect_message("LibreClaw", G_LOG_LEVEL_WARNING,
-                          "*dropping queued reply*does not take any*");
+                          "*dropping queued reply*not tried*HTTP 503*");
     WAIT_UNTIL(three.finished, 8000);
     g_test_assert_expected_messages();
     g_assert_false(one.ok || two.ok || three.ok);
@@ -5280,6 +5301,78 @@ test_send_a_long_wait_ends(void)
     g_clear_error(&two.error);
     g_clear_error(&three.error);
     g_assert_cmpuint(fx.signals.failed, ==, 3);
+    assert_puts(fx.mock, want);
+    long_teardown(&fx);
+}
+
+/* Whatever made the reply before them fail, those that waited for it are
+ * tried, however long that was: the server may refuse only that one, or be
+ * back just after its last try. */
+static void
+test_send_one_failure_is_not_an_outage(void)
+{
+    static const gchar *const want[] = { "one", "one", "one", "one", "one",
+                                         "two", "three", NULL };
+    guint round;
+
+    for (round = 0; round < 2; round++) {
+        LongFixture fx;
+        SendResult one;
+        SendResult two;
+        SendResult three;
+
+        long_setup(&fx);
+        if (round == 0) {
+            fx.mock->put_poison = "one";
+        } else {
+            fx.mock->put_failures = 5;
+            fx.mock->put_status = 503;
+            fx.mock->put_answer = SLOW_FAILURE;
+        }
+        expect_all_tries("*failed to send*HTTP 50?*");
+        long_send(&fx, "one", NULL, &one);
+        long_send(&fx, "two", NULL, &two);
+        long_send(&fx, "three", NULL, &three);
+        WAIT_UNTIL(three.finished, 8000);
+        g_test_assert_expected_messages();
+        g_assert_error(one.error, LC_ERROR, LC_ERROR_CHANNEL_SEND);
+        g_clear_error(&one.error);
+        g_assert_true(two.ok);
+        g_assert_true(three.ok);
+        assert_puts(fx.mock, want);
+        long_teardown(&fx);
+    }
+}
+
+/* A rate limit is no outage: each reply has all its tries. */
+static void
+test_send_a_rate_limit_is_an_answer(void)
+{
+    static const gchar *const want[] = { "one", "one", "one", "one", "one",
+                                         "two", "two", "two", "two", "two",
+                                         "three", "three", "three", "three",
+                                         "three", NULL };
+    LongFixture fx;
+    SendResult results[3];
+    guint i;
+
+    long_setup(&fx);
+    fx.mock->put_failures = 1000;
+    fx.mock->put_status = 429;
+    fx.mock->put_answer = "{\"errcode\":\"M_LIMIT_EXCEEDED\","
+                          "\"retry_after_ms\":250}";
+    for (i = 0; i < 3; i++)
+        expect_all_tries("*failed to send*HTTP 429*");
+    long_send(&fx, "one", NULL, &results[0]);
+    long_send(&fx, "two", NULL, &results[1]);
+    long_send(&fx, "three", NULL, &results[2]);
+    WAIT_UNTIL(results[2].finished, 20000);
+    g_test_assert_expected_messages();
+    for (i = 0; i < 3; i++) {
+        g_assert_error(results[i].error, LC_ERROR, LC_ERROR_CHANNEL_SEND);
+        g_assert_nonnull(strstr(results[i].error->message, "HTTP 429"));
+        g_clear_error(&results[i].error);
+    }
     assert_puts(fx.mock, want);
     long_teardown(&fx);
 }
@@ -6916,6 +7009,10 @@ main(int argc, char *argv[])
                     test_send_an_outage_is_shared);
     g_test_add_func("/matrix-channel/send/a-long-wait-ends",
                     test_send_a_long_wait_ends);
+    g_test_add_func("/matrix-channel/send/one-failure-is-not-an-outage",
+                    test_send_one_failure_is_not_an_outage);
+    g_test_add_func("/matrix-channel/send/a-rate-limit-is-an-answer",
+                    test_send_a_rate_limit_is_an_answer);
     g_test_add_func("/matrix-channel/send/the-line-is-bounded",
                     test_send_the_line_is_bounded);
     g_test_add_func("/matrix-channel/send/disconnect-ends-waiting-texts",

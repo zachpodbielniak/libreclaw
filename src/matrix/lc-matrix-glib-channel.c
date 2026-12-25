@@ -118,7 +118,10 @@ static guint send_retry_ms = SEND_RETRY_MS;
 /* What one such retry takes, with the tries matrix-glib makes in it, and
  * what all of them do.  A reply that waited behind one that failed that
  * way has used up as much of it as it waited: a room's replies fail a few
- * minutes after they were written, not a few minutes each, in turn. */
+ * minutes after they were written, not a few minutes each, in turn.  One
+ * that has nothing left gets a single round all the same, because the
+ * one before may have failed for what is in it; only behind such a round
+ * that failed the same way is a reply not tried at all. */
 #define SEND_ROUND_MS              ((gint64)send_retry_ms * 3 / 2)
 #define SEND_BUDGET_MS             (SEND_RETRIES * SEND_ROUND_MS)
 /* Replies waiting for their turn, per room; the oldest goes first. */
@@ -4109,12 +4112,13 @@ struct _SendJob {
     gint64               ready_us;    /* monotonic: when it took its place */
     gint64               waited_ms;   /* behind texts the server did not
                                        * take, see SEND_BUDGET_MS */
-    gboolean             unreachable; /* failed for a reason that may pass */
+    gchar               *unreachable; /* why the server did not take it: no
+                                       * answer or a 5xx; else NULL */
 };
 
 static void send_next(SendJob *job);
 static void send_next_text(LcMatrixGlibChannel *self, MatrixRoom *room,
-                           gboolean unreachable);
+                           const gchar *unreachable, gboolean last_try);
 static gboolean send_smaller(SendJob *job);
 static void send_text_part(SendJob *job);
 
@@ -4135,6 +4139,7 @@ send_job_free(SendJob *job)
     g_clear_object(&job->room);
     g_clear_pointer(&job->msg, lc_outbound_message_free);
     g_free(job->sent_body);
+    g_free(job->unreachable);
     g_free(job->body);
     g_free(job->html);
     g_clear_pointer(&job->names, g_hash_table_unref);
@@ -4158,7 +4163,8 @@ send_job_finish(
     g_autoptr(LcMatrixGlibChannel) self = g_object_ref(job->self);
     g_autoptr(MatrixRoom) room = g_object_ref(job->room);
     g_autoptr(MatrixEvent) unsent = NULL;
-    gboolean unreachable = job->unreachable;
+    g_autofree gchar *unreachable = g_steal_pointer(&job->unreachable);
+    gboolean last_try = job->waited_ms >= SEND_BUDGET_MS;
 
     self->sends = g_list_remove(self->sends, job);
 
@@ -4198,7 +4204,7 @@ send_job_finish(
         send_job_free(job);
 
     if (!self->failing_sends)
-        send_next_text(self, room, unreachable);
+        send_next_text(self, room, unreachable, last_try);
 }
 
 /*
@@ -4215,8 +4221,15 @@ send_may_pass(
     SendJob     *job,
     MatrixEvent *echo
 ){
-    job->unreachable = matrix_event_is_send_error_transient(echo);
-    return job->unreachable && job->retries < SEND_RETRIES &&
+    const GError *why = matrix_event_get_send_error(echo);
+    gboolean passes = matrix_event_is_send_error_transient(echo);
+
+    /* A rate limit is an answer: it says nothing about the next reply. */
+    g_clear_pointer(&job->unreachable, g_free);
+    if (passes && !g_error_matches(why, MATRIX_SERVER_ERROR,
+                                   MATRIX_SERVER_ERROR_LIMIT_EXCEEDED))
+        job->unreachable = g_strdup(why != NULL ? why->message : "no answer");
+    return passes && job->retries < SEND_RETRIES &&
            job->waited_ms + job->retries * SEND_ROUND_MS < SEND_BUDGET_MS;
 }
 
@@ -4352,7 +4365,7 @@ on_echo_state(
     if (state != MATRIX_SEND_STATE_SENT)
         return;
 
-    job->unreachable = FALSE;
+    g_clear_pointer(&job->unreachable, g_free);
     job->waited_ms = 0;
     if (job->echo_is_text) {
         remember_own_message(job->self, matrix_event_get_event_id(echo),
@@ -4668,16 +4681,17 @@ start_text(SendJob *job)
  * A text of @room is out, or failed: the next one's turn.  One at a time,
  * and each from here: a text may need several events, or the same words
  * again in smaller ones, and matrix-glib's queue would put whatever it
- * was given meanwhile between them.  @unreachable: the one before failed
- * because the server did not take it; those that waited for it longer
- * than a reply is tried are not worth another try, of a server that has
- * not come back.
+ * was given meanwhile between them.  @unreachable: why the server did not
+ * take the one before, or NULL.  What the next one waited for it counts as
+ * tried; it still gets a round of its own, unless the one before was on
+ * its @last_try as well: then the server has not come back.
  */
 static void
 send_next_text(
     LcMatrixGlibChannel *self,
     MatrixRoom          *room,
-    gboolean             unreachable
+    const gchar         *unreachable,
+    gboolean             last_try
 ){
     guint count;
     SendJob *next = first_text(self, room, FALSE, &count);
@@ -4685,17 +4699,17 @@ send_next_text(
     if (next == NULL || !next->waiting)
         return;
     next->waiting = FALSE;
-    if (unreachable) {
+    if (unreachable != NULL)
         next->waited_ms = (g_get_monotonic_time() - next->ready_us) / 1000;
-        if (next->waited_ms >= SEND_BUDGET_MS) {
-            /* its end gives the next one its turn */
-            next->unreachable = TRUE;
-            send_job_finish(next, g_error_new(
-                LC_ERROR, LC_ERROR_CHANNEL_SEND,
-                "Matrix reply dropped: the homeserver took nothing for "
-                "%" G_GINT64_FORMAT " s", next->waited_ms / 1000));
-            return;
-        }
+    if (unreachable != NULL && last_try && next->waited_ms >= SEND_BUDGET_MS) {
+        /* its end gives the next one its turn, for the same reason */
+        next->unreachable = g_strdup(unreachable);
+        send_job_finish(next, g_error_new(
+            LC_ERROR, LC_ERROR_CHANNEL_SEND,
+            "Matrix reply dropped without a try after %" G_GINT64_FORMAT
+            " s: the homeserver did not take those before it: %s",
+            next->waited_ms / 1000, unreachable));
+        return;
     }
     start_text(next);
 }

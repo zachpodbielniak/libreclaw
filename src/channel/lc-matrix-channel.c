@@ -67,9 +67,11 @@
 #define TEXT_RETRY_AFTER_MAX_MS    (60000)
 static guint text_retry_ms = TEXT_RETRY_MS;
 /* What those waits add up to.  A reply that waited behind one that failed
- * this way has used up as much of it as it waited, and after ten times
- * that it is not tried at all: a room's replies fail soon after they were
- * written, not one after the other. */
+ * this way has used up as much of it as it waited, and gets a single try
+ * when nothing is left.  After ten times that it is not tried at all, if
+ * the one before it had a single try too and failed the same way: a
+ * room's replies fail soon after they were written, not one after the
+ * other, and none for what was in another. */
 #define TEXT_BUDGET_MS             (((gint64)text_retry_ms << TEXT_MAX_RETRIES) - text_retry_ms)
 #define TEXT_WAIT_MAX_MS           (TEXT_BUDGET_MS * 10)
 /* Replies waiting for their turn, per room; the oldest goes first. */
@@ -332,7 +334,8 @@ struct _TextJob {
     gboolean           waiting;    /* for the ones before it in the room */
     gint64             ready_us;   /* monotonic: when it took its place */
     gint64             waited_ms;  /* behind texts the server did not take */
-    gboolean           unreachable; /* failed for a reason that may pass */
+    gchar             *unreachable; /* why the server did not take it: no
+                                     * answer or a 5xx; else NULL */
 };
 
 static void text_job_run(TextJob *job);
@@ -430,8 +433,6 @@ flush_pending_text(LcMatrixChannel *self)
          * around it.  Fail it rather than confuse the room.
          */
         if (now - pending->queued_at > PENDING_TEXT_MAX_AGE_US) {
-            /* nor are those that waited behind it for as long */
-            pending->job->unreachable = TRUE;
             pending_text_fail(pending, "channel did not reconnect in time");
             continue;
         }
@@ -5756,6 +5757,7 @@ text_job_free(TextJob *job)
     g_free(job->part);
     g_free(job->json);
     g_free(job->txn_id);
+    g_free(job->unreachable);
     g_object_unref(job->task);
     g_free(job);
 }
@@ -5791,14 +5793,17 @@ first_text(
  * run_next_text:
  *
  * A text to @room is out, or failed: the next one's turn, if it waits for
- * it.  @unreachable: the one before failed because the server did not
- * take it; one that waited for that long is not worth another try.
+ * it.  @unreachable: why the server did not take the one before, or NULL.
+ * What the next one waited for it counts as tried.  It is not tried at
+ * all only when that was long, and the one before was on its @last_try:
+ * then the server has not come back.
  */
 static void
 run_next_text(
     LcMatrixChannel *self,
     const gchar     *room,
-    gboolean         unreachable
+    const gchar     *unreachable,
+    gboolean         last_try
 ){
     guint count;
     TextJob *next = first_text(self, room, FALSE, &count);
@@ -5806,14 +5811,18 @@ run_next_text(
     if (next == NULL || !next->waiting)
         return;
     next->waiting = FALSE;
-    if (unreachable) {
+    if (unreachable != NULL)
         next->waited_ms = (g_get_monotonic_time() - next->ready_us) / 1000;
-        if (next->waited_ms >= TEXT_WAIT_MAX_MS) {
-            /* its end gives the next one its turn */
-            next->unreachable = TRUE;
-            text_job_drop(next, "the homeserver does not take any");
-            return;
-        }
+    if (unreachable != NULL && last_try &&
+        next->waited_ms >= TEXT_WAIT_MAX_MS) {
+        g_autofree gchar *why = g_strdup_printf(
+            "not tried after %" G_GINT64_FORMAT " s, the homeserver did not "
+            "take those before it: %s", next->waited_ms / 1000, unreachable);
+
+        /* its end gives the next one its turn, for the same reason */
+        next->unreachable = g_strdup(unreachable);
+        text_job_drop(next, why);
+        return;
     }
     text_job_run(next);
 }
@@ -5827,7 +5836,8 @@ text_job_finish(
     g_autoptr(LcMatrixChannel) self = g_object_ref(job->self);
     g_autofree gchar *room = g_strdup(
         lc_outbound_message_get_target_room(job->msg));
-    gboolean unreachable = job->unreachable;
+    g_autofree gchar *unreachable = g_steal_pointer(&job->unreachable);
+    gboolean last_try = job->waited_ms >= TEXT_BUDGET_MS;
 
     self->text_jobs = g_list_remove(self->text_jobs, job);
     if (error != NULL)
@@ -5837,7 +5847,7 @@ text_job_finish(
     text_job_free(job);
 
     if (!self->failing_text)
-        run_next_text(self, room, unreachable);
+        run_next_text(self, room, unreachable, last_try);
 }
 
 /*
@@ -6136,7 +6146,7 @@ on_send_response(
 
         remember_own_message(job->self, event_id, job->part);
         job->parts_sent++;
-        job->unreachable = FALSE;
+        g_clear_pointer(&job->unreachable, g_free);
         job->waited_ms = 0;
         if (!job->more_parts) {
             text_job_finish(job, NULL);
@@ -6175,8 +6185,11 @@ on_send_response(
     }
 
     /* What the waits before this try add up to, with the time spent behind
-     * others.  A rate limit is not an outage: the server names the wait. */
-    job->unreachable = passes;
+     * others.  A rate limit is not an outage: the server names the wait,
+     * and it says nothing about the next reply. */
+    g_clear_pointer(&job->unreachable, g_free);
+    if (passes && status != 429)
+        job->unreachable = g_strdup(reason);
     tried_ms = job->waited_ms + ((gint64)text_retry_ms << job->tries) -
                text_retry_ms;
     if (passes && !job->dropped && job->tries < TEXT_MAX_RETRIES &&
