@@ -261,26 +261,6 @@ lc_client_factory_type_name(AiCliClient *client)
     return NULL;
 }
 
-/*
- * Apply every ai.tmux.* / ai.process_timeout_ms knob to @client.
- *
- * Separate from lc_client_factory_new() because a session's client is
- * built by LcSession, which deliberately knows nothing about LcConfig,
- * and is then tuned by LcApp afterwards.  Shared rather than left in
- * LcApp because a prompt subagent job builds its client in a different
- * process entirely and has to arrive at the same settings.
- *
- * Leaving this behind in LcApp is exactly the bug 0.25.9 fixed for
- * provider resolution and client construction and then reintroduced
- * one layer up: prompt jobs silently ran on ai-glib's defaults, so a
- * configured `max_prompt_send_attempts: 12` retried five times, an
- * explicit `prompt_send_exponential_backoff: false` backed off
- * exponentially anyway, and the job's tmux session landed on ai-glib's
- * own socket instead of ours -- invisible to `tmux -L <ai.tmux.socket>`
- * and to the orphan reaper that watches it.
- *
- * A %NULL @client or @config is a no-op, so callers need no guard.
- */
 /* The variables lc_client_factory_set_environment() gave a client. */
 #define GIVEN_KEY "lc-client-factory-environment"
 
@@ -354,6 +334,26 @@ lc_client_factory_set_environment(
                            (GDestroyNotify)g_hash_table_unref);
 }
 
+/*
+ * Apply every ai.tmux.* / ai.process_timeout_ms knob to @client.
+ *
+ * Separate from lc_client_factory_new() because a session's client is
+ * built by LcSession, which deliberately knows nothing about LcConfig,
+ * and is then tuned by LcApp afterwards.  Shared rather than left in
+ * LcApp because a prompt subagent job builds its client in a different
+ * process entirely and has to arrive at the same settings.
+ *
+ * Leaving this behind in LcApp is exactly the bug 0.25.9 fixed for
+ * provider resolution and client construction and then reintroduced
+ * one layer up: prompt jobs silently ran on ai-glib's defaults, so a
+ * configured `max_prompt_send_attempts: 12` retried five times, an
+ * explicit `prompt_send_exponential_backoff: false` backed off
+ * exponentially anyway, and the job's tmux session landed on ai-glib's
+ * own socket instead of ours -- invisible to `tmux -L <ai.tmux.socket>`
+ * and to the orphan reaper that watches it.
+ *
+ * A %NULL @client or @config is a no-op, so callers need no guard.
+ */
 void
 lc_client_factory_apply_config(AiCliClient *client,
                                LcConfig    *config)
