@@ -619,6 +619,9 @@ lc_hatch_run(
         TRUE        /* session_persistence: the REPL is one conversation */
     );
 
+    lc_client_factory_set_environment(client,
+                                      lc_config_get_ai_environment(config));
+
     /* ---- 10. Run the interactive REPL ----
      *
      * Shared with `libreclaw skill new` and any embedding host; see

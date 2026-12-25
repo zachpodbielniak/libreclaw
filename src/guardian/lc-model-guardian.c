@@ -20,6 +20,7 @@ struct _LcModelGuardian {
 	AiProviderType  provider;
 	gchar          *model;
 	gchar          *system_prompt;
+	GHashTable     *environment;    /* nullable; under prompt_lock */
 	guint           timeout_seconds;
 	GMutex          prompt_lock;   /* protects system_prompt updates */
 };
@@ -68,6 +69,7 @@ typedef struct {
 	AiProviderType  provider;
 	gchar          *model;
 	gchar          *system_prompt;
+	GHashTable     *environment;    /* nullable */
 	guint           timeout_seconds;
 } ModelEvalData;
 
@@ -81,6 +83,7 @@ model_eval_data_free(ModelEvalData *d)
 	g_free(d->room_id);
 	g_free(d->model);
 	g_free(d->system_prompt);
+	g_clear_pointer(&d->environment, g_hash_table_unref);
 	g_slice_free(ModelEvalData, d);
 }
 
@@ -362,6 +365,22 @@ remove_tmpdir(const gchar *dir)
 	}
 }
 
+/* The classifier; when a CLI runs it, that has ai.environment. */
+static AiSimple *
+guardian_ai_new(
+    AiProviderType  provider,
+    const gchar    *model,
+    GHashTable     *environment
+){
+	AiSimple   *ai = ai_simple_new_with_provider(provider, model);
+	AiProvider *client = ai_simple_get_provider(ai);
+
+	if (AI_IS_CLI_CLIENT(client))
+		lc_client_factory_set_environment(AI_CLI_CLIENT(client),
+		                                  environment);
+	return ai;
+}
+
 /* ---- Sync evaluate ---- */
 
 static LcGuardianResult *
@@ -377,6 +396,7 @@ model_evaluate(
 	g_autofree gchar *prompt = NULL;
 	g_autofree gchar *response_text = NULL;
 	g_autofree gchar *sys_prompt = NULL;
+	g_autoptr(GHashTable) environment = NULL;
 	GCancellable     *timeout_cancel;
 	guint             timeout_source_id = 0;
 	gchar            *tmpdir = NULL;
@@ -386,9 +406,11 @@ model_evaluate(
 	/* Snapshot the system prompt under lock */
 	g_mutex_lock(&self->prompt_lock);
 	sys_prompt = g_strdup(self->system_prompt);
+	if (self->environment != NULL)
+		environment = g_hash_table_ref(self->environment);
 	g_mutex_unlock(&self->prompt_lock);
 
-	ai = ai_simple_new_with_provider(self->provider, self->model);
+	ai = guardian_ai_new(self->provider, self->model, environment);
 	ai_simple_set_system_prompt(ai, sys_prompt);
 
 	/* Run the CLI subprocess in an isolated temp dir so it doesn't
@@ -501,7 +523,7 @@ model_evaluate_thread(GTask        *task,
 		    g_object_unref);
 	}
 
-	ai = ai_simple_new_with_provider(d->provider, d->model);
+	ai = guardian_ai_new(d->provider, d->model, d->environment);
 	ai_simple_set_system_prompt(ai, d->system_prompt);
 
 	/* Run the CLI subprocess in an isolated temp dir so it doesn't
@@ -594,6 +616,8 @@ model_evaluate_async(
 
 	g_mutex_lock(&self->prompt_lock);
 	d->system_prompt = g_strdup(self->system_prompt);
+	if (self->environment != NULL)
+		d->environment = g_hash_table_ref(self->environment);
 	g_mutex_unlock(&self->prompt_lock);
 
 	g_task_set_task_data(task, d, (GDestroyNotify)model_eval_data_free);
@@ -628,6 +652,7 @@ lc_model_guardian_finalize(GObject *object)
 
 	g_free(self->model);
 	g_free(self->system_prompt);
+	g_clear_pointer(&self->environment, g_hash_table_unref);
 	g_mutex_clear(&self->prompt_lock);
 
 	G_OBJECT_CLASS(lc_model_guardian_parent_class)->finalize(object);
@@ -685,6 +710,21 @@ lc_model_guardian_set_system_prompt(
 	g_mutex_lock(&self->prompt_lock);
 	g_free(self->system_prompt);
 	self->system_prompt = g_strdup(system_prompt);
+	g_mutex_unlock(&self->prompt_lock);
+}
+
+void
+lc_model_guardian_set_environment(
+    LcModelGuardian *self,
+    GHashTable      *environment
+){
+	g_return_if_fail(LC_IS_MODEL_GUARDIAN(self));
+
+	if (environment != NULL)
+		g_hash_table_ref(environment);
+	g_mutex_lock(&self->prompt_lock);
+	g_clear_pointer(&self->environment, g_hash_table_unref);
+	self->environment = environment;
 	g_mutex_unlock(&self->prompt_lock);
 }
 

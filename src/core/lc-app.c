@@ -4654,6 +4654,8 @@ apply_config_reload(LcApp *self)
                 self->guardian_manager = lc_guardian_manager_new(gc);
                 g_warning("  Reloaded: guardian (newly enabled)");
             }
+            lc_guardian_manager_set_environment(self->guardian_manager,
+                lc_config_get_ai_environment(self->config));
         } else {
             g_clear_object(&self->guardian_manager);
             g_warning("  Reloaded: guardian (disabled)");
@@ -5989,6 +5991,8 @@ lc_app_run(LcApp *self)
         gc = lc_config_get_guardian_config(self->config);
         if (gc != NULL && lc_guardian_config_get_enabled(gc)) {
             self->guardian_manager = lc_guardian_manager_new(gc);
+            lc_guardian_manager_set_environment(self->guardian_manager,
+                lc_config_get_ai_environment(self->config));
             g_info("Guardian: manager initialized");
         } else {
             g_info("Guardian: disabled or not configured");

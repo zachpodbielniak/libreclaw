@@ -281,12 +281,88 @@ lc_client_factory_type_name(AiCliClient *client)
  *
  * A %NULL @client or @config is a no-op, so callers need no guard.
  */
+/* The variables lc_client_factory_set_environment() gave a client. */
+#define GIVEN_KEY "lc-client-factory-environment"
+
+/* Whether @name stands for the account directory of @client's CLI. */
+static gboolean
+is_account_variable(AiCliClient *client, const gchar *name)
+{
+    const gchar *const *vars =
+        AI_CLI_CLIENT_GET_CLASS(client)->config_dir_env;
+    gsize length = strlen(name);
+    guint i;
+
+    /* "NAME", or "NAME=a directory below it". */
+    for (i = 0; vars != NULL && vars[i] != NULL; i++)
+        if (strncmp(vars[i], name, length) == 0 &&
+            (vars[i][length] == '\0' || vars[i][length] == '='))
+            return TRUE;
+    return FALSE;
+}
+
+/*
+ * Not ai_cli_client_set_environment(): that replaces the whole table, and
+ * with it the account directory's variables and the running turn's.
+ */
+void
+lc_client_factory_set_environment(
+    AiCliClient *client,
+    GHashTable  *environment
+){
+    GHashTable *before;
+    GHashTable *given;
+    GHashTableIter iter;
+    gpointer name;
+    gpointer value;
+
+    g_return_if_fail(client == NULL || AI_IS_CLI_CLIENT(client));
+
+    if (client == NULL)
+        return;
+
+    before = g_object_get_data(G_OBJECT(client), GIVEN_KEY);
+    if (before == NULL &&
+        (environment == NULL || g_hash_table_size(environment) == 0))
+        return;
+
+    given = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+    if (environment != NULL) {
+        g_hash_table_iter_init(&iter, environment);
+        while (g_hash_table_iter_next(&iter, &name, &value)) {
+            if (is_account_variable(client, name)) {
+                if (before == NULL)
+                    g_message("ai.environment: %s is not used for %s: "
+                              "config_dir of its ai.providers entry sets it",
+                              (const gchar *)name,
+                              lc_client_factory_type_name(client));
+                continue;
+            }
+            ai_cli_client_set_env(client, name, value);
+            g_hash_table_add(given, g_strdup(name));
+        }
+    }
+
+    if (before != NULL) {
+        g_hash_table_iter_init(&iter, before);
+        while (g_hash_table_iter_next(&iter, &name, NULL))
+            if (!g_hash_table_contains(given, name))
+                ai_cli_client_unset_env(client, name);
+    }
+
+    g_object_set_data_full(G_OBJECT(client), GIVEN_KEY, given,
+                           (GDestroyNotify)g_hash_table_unref);
+}
+
 void
 lc_client_factory_apply_config(AiCliClient *client,
                                LcConfig    *config)
 {
     if (client == NULL || config == NULL)
         return;
+
+    lc_client_factory_set_environment(client,
+                                      lc_config_get_ai_environment(config));
 
     if (AI_IS_CLAUDE_TMUX_CLIENT(client))
     {

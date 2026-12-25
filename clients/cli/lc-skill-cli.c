@@ -225,6 +225,9 @@ verb_new(gint argc, gchar **argv)
         TRUE         /* session_persistence: the REPL is one conversation */
     );
 
+    lc_client_factory_set_environment(client,
+                                      lc_config_get_ai_environment(config));
+
     g_print("\n[skill] Drafting a new skill in %s\n", skills_dir);
     g_print("[skill] Type 'exit' when you are done.\n\n");
 

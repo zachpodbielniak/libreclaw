@@ -15,6 +15,7 @@ struct _LcGuardianManager {
 	LcGuardianConfig     *config;
 	LcConstraintGuardian *constraint_guardian; /* nullable */
 	LcModelGuardian      *model_guardian;      /* nullable */
+	GHashTable           *environment;         /* nullable */
 };
 
 G_DEFINE_FINAL_TYPE(LcGuardianManager, lc_guardian_manager, G_TYPE_OBJECT)
@@ -144,6 +145,7 @@ lc_guardian_manager_finalize(GObject *object)
 	lc_guardian_config_free(self->config);
 	g_clear_object(&self->constraint_guardian);
 	g_clear_object(&self->model_guardian);
+	g_clear_pointer(&self->environment, g_hash_table_unref);
 
 	G_OBJECT_CLASS(lc_guardian_manager_parent_class)->finalize(object);
 }
@@ -358,6 +360,8 @@ lc_guardian_manager_reload(
 		    lc_guardian_config_get_model_name(config),
 		    lc_guardian_config_get_system_prompt(config),
 		    lc_guardian_config_get_timeout(config));
+		lc_model_guardian_set_environment(self->model_guardian,
+		                                  self->environment);
 		g_info("Guardian: model evaluator (re)built on reload "
 		       "(provider=%d, model='%s')",
 		       lc_guardian_config_get_model_provider(config),
@@ -366,6 +370,22 @@ lc_guardian_manager_reload(
 
 	lc_guardian_config_free(old);
 	g_info("Guardian manager config reloaded");
+}
+
+void
+lc_guardian_manager_set_environment(
+    LcGuardianManager *self,
+    GHashTable        *environment
+){
+	g_return_if_fail(LC_IS_GUARDIAN_MANAGER(self));
+
+	if (environment != NULL)
+		g_hash_table_ref(environment);
+	g_clear_pointer(&self->environment, g_hash_table_unref);
+	self->environment = environment;
+	if (self->model_guardian != NULL)
+		lc_model_guardian_set_environment(self->model_guardian,
+		                                  environment);
 }
 
 /*

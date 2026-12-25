@@ -15,6 +15,7 @@
 
 #include "libreclaw.h"
 #include "guardian/lc-guardian-manager-private.h"
+#include <glib/gstdio.h>
 #include <string.h>
 
 /* ================================================================== */
@@ -1290,6 +1291,80 @@ test_parse_response_idempotent(void)
 /* main                                                                */
 /* ================================================================== */
 
+/*
+ * The CLI that classifies has ai.environment, evaluated either way, also in
+ * a guardian that a reload has built anew.
+ */
+static void
+on_evaluated(GObject *source, GAsyncResult *result, gpointer data)
+{
+    g_autoptr(LcGuardianResult) got = lc_guardian_evaluate_finish(
+        LC_GUARDIAN(source), result, NULL);
+
+    g_assert_nonnull(got);
+    *(gboolean *)data = TRUE;
+}
+
+static void
+test_model_guardian_environment(void)
+{
+    g_autofree gchar *dir = g_dir_make_tmp("lc-guardian-env-XXXXXX", NULL);
+    g_autofree gchar *cli = g_build_filename(dir, "claude", NULL);
+    g_autofree gchar *seen = g_build_filename(dir, "seen", NULL);
+    g_autofree gchar *script = g_strdup_printf(
+        "#!/bin/sh\ncat > /dev/null\nprintf %%s \"$LC_TEST_KEY\" > '%s'\n"
+        "echo '{\"type\":\"result\",\"subtype\":\"success\","
+        "\"is_error\":false,\"session_id\":\"s\",\"result\":"
+        "\"{\\\"verdict\\\":\\\"allow\\\"}\"}'\n", seen);
+    g_autoptr(GHashTable) env = g_hash_table_new(g_str_hash, g_str_equal);
+    g_autoptr(LcGuardianConfig) cfg = lc_guardian_config_new();
+    g_autoptr(LcGuardianManager) mgr = NULL;
+    gint i;
+
+    g_assert_true(g_file_set_contents_full(cli, script, -1,
+                                           G_FILE_SET_CONTENTS_NONE, 0700,
+                                           NULL));
+    g_setenv("CLAUDE_CODE_PATH", cli, TRUE);
+    g_hash_table_insert(env, (gpointer)"LC_TEST_KEY", (gpointer)"planted");
+    lc_guardian_config_set_model_enabled(cfg, TRUE);
+    lc_guardian_config_set_model_provider(cfg, AI_PROVIDER_CLAUDE_CODE);
+    lc_guardian_config_set_model_name(cfg, "haiku");
+    lc_guardian_config_set_timeout(cfg, 30);
+    mgr = lc_guardian_manager_new(cfg);
+    lc_guardian_manager_set_environment(mgr, env);
+
+    for (i = 0; i < 3; i++) {
+        LcGuardian *guardian;
+        g_autofree gchar *got = NULL;
+
+        if (i == 2) {
+            lc_guardian_config_set_model_name(cfg, "sonnet");
+            lc_guardian_manager_reload(mgr, cfg);
+        }
+        guardian = lc_guardian_manager_test_get_model_guardian(mgr);
+        if (i == 0) {
+            g_autoptr(LcGuardianResult) result = lc_guardian_evaluate(
+                guardian, "hello", NULL, NULL, NULL);
+
+            g_assert_nonnull(result);
+        } else {
+            gboolean done = FALSE;
+
+            lc_guardian_evaluate_async(guardian, "hello", NULL, NULL, NULL,
+                                       on_evaluated, &done);
+            while (!done)
+                g_main_context_iteration(NULL, TRUE);
+        }
+        g_assert_true(g_file_get_contents(seen, &got, NULL, NULL));
+        g_assert_cmpstr(got, ==, "planted");
+        g_assert_cmpint(g_unlink(seen), ==, 0);
+    }
+
+    g_unsetenv("CLAUDE_CODE_PATH");
+    g_assert_cmpint(g_unlink(cli), ==, 0);
+    g_assert_cmpint(g_rmdir(dir), ==, 0);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1448,6 +1523,8 @@ main(int argc, char **argv)
                     test_parse_response_only_opening_brace);
     g_test_add_func("/model-guardian/parse/block-confidence-low",
                     test_parse_response_block_confidence_low);
+    g_test_add_func("/model-guardian/environment",
+                    test_model_guardian_environment);
     g_test_add_func("/model-guardian/parse/idempotent",
                     test_parse_response_idempotent);
 

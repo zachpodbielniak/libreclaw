@@ -57,6 +57,22 @@ lc_model_guardian_set_system_prompt(
 );
 
 /**
+ * lc_model_guardian_set_environment:
+ * @self: an #LcModelGuardian
+ * @environment: (nullable) (element-type utf8 utf8): the variables a CLI
+ *   that runs the classifier is started with; not to be changed any more
+ *
+ * See lc_client_factory_set_environment().  Thread-safe.
+ *
+ * Since: 0.48.0
+ */
+void
+lc_model_guardian_set_environment(
+    LcModelGuardian *self,
+    GHashTable      *environment
+);
+
+/**
  * lc_model_guardian_parse_response:
  * @response_text: (nullable): raw response text from the classifier model
  *
