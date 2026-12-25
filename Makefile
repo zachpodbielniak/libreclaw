@@ -240,6 +240,7 @@ LIB_SOURCES = \
 	$(SRCDIR)/podomation/lc-podomation.c \
 	$(SRCDIR)/hatch/lc-hatch.c \
 	$(SRCDIR)/otel/lc-otel.c \
+	$(SRCDIR)/util/lc-guarded-file.c \
 	$(SRCDIR)/util/lc-secret.c \
 	$(SRCDIR)/util/lc-source.c \
 	$(SRCDIR)/util/lc-spawn.c \

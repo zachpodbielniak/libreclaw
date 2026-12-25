@@ -391,12 +391,14 @@ lc_client_factory_apply_config(AiCliClient *client,
      * first turn after a restart counts against no budget unless the last
      * total was kept.  Beside the sessions whose threads they are, and for
      * as long: with persistence off a restart resumes no thread either.
+     * Not with ai.confine_tools: ai-glib would open it by name in a
+     * directory the agent writes, and codex refuses to run confined.
      */
     if (AI_IS_CODEX_CLI_CLIENT(client)) {
         const gchar *dir = lc_config_get_session_persist_dir(config);
         g_autofree gchar *path = NULL;
 
-        if (dir != NULL)
+        if (dir != NULL && !lc_config_get_ai_confine_tools(config))
             path = g_build_filename(dir, "codex-usage.json", NULL);
         g_object_set(client, "usage-file", path, NULL);
     }

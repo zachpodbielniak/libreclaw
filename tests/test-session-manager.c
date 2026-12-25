@@ -618,6 +618,81 @@ test_session_manager_remove_archived_active(void)
     g_assert_null(lc_session_get_ai_session_id(session));
 }
 
+/*
+ * A stored id goes on the CLI's command line, and the store may be a file
+ * the agent writes.  One that is no id is dropped from every store and the
+ * conversation starts fresh; the good ones beside it are kept.
+ */
+static void
+test_session_manager_stored_id_is_checked(gconstpointer data)
+{
+    gboolean use_db = GPOINTER_TO_INT(data);
+    g_autoptr(LcSessionManager) mgr = create_test_manager(10);
+    g_autoptr(LcSqliteDatabase) db = NULL;
+    g_autoptr(LcMessageTracker) tracker = NULL;
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *dir = create_temp_dir();
+    g_autofree gchar *sessions = g_build_filename(dir, "sessions.yaml", NULL);
+    g_autofree gchar *messages = g_build_filename(dir, "messages.yaml", NULL);
+    LcSession *session;
+    GList *tracked;
+    GLogLevelFlags fatal;
+
+    fatal = g_log_set_always_fatal(
+        (GLogLevelFlags)(G_LOG_FATAL_MASK | G_LOG_LEVEL_CRITICAL));
+    if (use_db) {
+        db = lc_sqlite_database_new();
+        g_assert_true(lc_database_open(LC_DATABASE(db), ":memory:", &error));
+        g_assert_true(lc_database_save_session(
+            LC_DATABASE(db), "bad", "--planted=x", "s", "c", "r", "p", 1,
+            &error));
+        g_assert_true(lc_database_save_session(
+            LC_DATABASE(db), "good", "sid-1", "s", "c", "r", "p", 1, &error));
+        g_assert_true(lc_database_save_archived_session(
+            LC_DATABASE(db), "old", "--planted=y", "p", 1, 2, &error));
+        g_assert_true(lc_database_save_message(
+            LC_DATABASE(db), "m", "k", "../planted", "c", "r", "s", "b", 1,
+            &error));
+        lc_session_manager_set_database(mgr, LC_DATABASE(db));
+    } else {
+        g_assert_true(g_file_set_contents(sessions,
+            "sessions:\n"
+            "  bad:\n    ai_session_id: \"--planted=x\"\n"
+            "  good:\n    ai_session_id: sid-1\n"
+            "session_archive:\n"
+            "  - key: old\n    ai_session_id: \"--planted=y\"\n",
+            -1, NULL));
+        g_assert_true(g_file_set_contents(messages,
+            "messages:\n"
+            "  - id: m\n    session_key: k\n"
+            "    ai_session_id: ../planted\n", -1, NULL));
+        lc_session_manager_set_persist_dir(mgr, dir);
+    }
+    g_assert_true(lc_session_manager_load_sessions(mgr, &error));
+    g_assert_no_error(error);
+
+    session = lc_session_manager_get_or_create(mgr, "good");
+    g_assert_cmpstr(lc_session_get_ai_session_id(session), ==, "sid-1");
+    session = lc_session_manager_get_or_create(mgr, "bad");
+    g_assert_null(lc_session_get_ai_session_id(session));
+    g_assert_false(lc_session_manager_restore_archived(mgr, "old",
+                                                     "--planted=y"));
+
+    tracker = lc_message_tracker_new(dir);
+    if (use_db)
+        lc_message_tracker_set_database(tracker, LC_DATABASE(db));
+    g_assert_true(lc_message_tracker_load(tracker, &error));
+    tracked = lc_message_tracker_list(tracker);
+    g_assert_cmpuint(g_list_length(tracked), ==, 1);
+    g_assert_null(lc_tracked_message_get_ai_session_id(tracked->data));
+    g_list_free(tracked);
+
+    g_unlink(sessions);
+    g_unlink(messages);
+    g_rmdir(dir);
+    g_log_set_always_fatal(fatal);
+}
+
 /**
  * test_session_manager_archive_persistence:
  *
@@ -4555,6 +4630,12 @@ main(int argc, char *argv[])
                     test_session_manager_cap_restart_idle_not_counted);
     g_test_add_func("/session-manager/cap/restart-idle-not-counted-file",
                     test_session_manager_cap_restart_idle_not_counted_file);
+    g_test_add_data_func("/session-manager/stored-id-is-checked/file",
+                         GINT_TO_POINTER(FALSE),
+                         test_session_manager_stored_id_is_checked);
+    g_test_add_data_func("/session-manager/stored-id-is-checked/database",
+                         GINT_TO_POINTER(TRUE),
+                         test_session_manager_stored_id_is_checked);
     g_test_add_func("/session-manager/cap/lru-evicted-persisted-resumes",
                     test_session_manager_cap_lru_evicted_persisted_resumes);
     g_test_add_func("/session-manager/cap/busy-cron-waits",

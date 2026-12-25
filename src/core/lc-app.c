@@ -8,6 +8,7 @@
  */
 
 #include "libreclaw.h"
+#include "util/lc-guarded-file.h"
 #include "util/lc-source.h"
 #include "util/lc-spawn.h"
 #include "channel/lc-webhook-channel-private.h"
@@ -389,6 +390,7 @@ struct _LcApp {
     GMainLoop        *main_loop;
     GFileMonitor     *config_monitor;
     guint             config_reload_timer; /* lc_ token: a reload pending */
+    gchar           **guarded_roots;       /* app_guard_agent_dirs() */
     LcGuardianManager *guardian_manager;   /* nullable: guardian middleware */
     LcPodomation     *podomation;         /* nullable: podomation integration */
     LcCostBudget     *cost_budget;        /* nullable: cost tracking */
@@ -640,6 +642,7 @@ static void on_resume_message_finish(GObject      *source,
                                      gpointer      user_data);
 
 static void on_config_reloaded(LcConfig *config, gpointer user_data);
+static void app_guard_agent_dirs(LcApp *self);
 static void on_config_file_changed(GFileMonitor      *monitor,
                                    GFile             *file,
                                    GFile             *other_file,
@@ -3235,6 +3238,8 @@ lc_app_dispose(GObject *object)
     g_clear_pointer(&self->stop_tasks, g_ptr_array_unref);
     g_clear_pointer(&self->main_loop, g_main_loop_unref);
     g_clear_pointer(&self->config_path, g_free);
+    /* Last: the sessions were saved under it.  No config, no roots. */
+    app_guard_agent_dirs(self);
 
     G_OBJECT_CLASS(lc_app_parent_class)->dispose(object);
 }
@@ -3821,7 +3826,7 @@ build_pg_connstr_from_credentials(const gchar *path, GError **error)
         YamlMapping *mapping;
 
         parser = yaml_parser_new();
-        if (!yaml_parser_load_from_file(parser, path, error))
+        if (!lc_guarded_yaml_load(parser, path, error))
             return NULL;
 
         document = yaml_parser_dup_document(parser, 0);
@@ -3878,14 +3883,13 @@ build_pg_connstr_from_credentials(const gchar *path, GError **error)
 
     /* JSON branch */
     {
-        g_autoptr(GFile)      file     = NULL;
         g_autofree gchar     *contents = NULL;
         g_autoptr(JsonParser) parser   = NULL;
         JsonNode   *root;
         JsonObject *obj;
 
-        file = g_file_new_for_path(path);
-        if (!g_file_load_contents(file, NULL, &contents, NULL, NULL, error))
+        if (!lc_guarded_get_contents(path, LC_GUARDED_TEXT_MAX, &contents,
+                                     NULL, error))
             return NULL;
 
         parser = json_parser_new();
@@ -4563,6 +4567,36 @@ apply_config_reload(LcApp *self)
  */
 #define CONFIG_RELOAD_QUIET_MS 500
 
+/*
+ * With ai.confine_tools the workspace and the sessions directory are the
+ * agent's to write, and this process is not confined: every file of theirs
+ * is opened without following a link (util/lc-guarded-file.h).  Called
+ * whenever the configuration has been read.  The new roots come before the
+ * old ones go, so a reload leaves no moment without them.
+ */
+static void
+app_guard_agent_dirs(LcApp *self)
+{
+    g_auto(GStrv) old = g_steal_pointer(&self->guarded_roots);
+    guint i;
+
+    if (self->config != NULL && lc_config_get_ai_confine_tools(self->config)) {
+        g_autoptr(GStrvBuilder) roots = g_strv_builder_new();
+        const gchar *workspace = lc_config_get_agent_workspace(self->config);
+        const gchar *sessions = lc_config_get_session_persist_dir(self->config);
+
+        if (workspace != NULL && *workspace != '\0')
+            g_strv_builder_add(roots, workspace);
+        if (sessions != NULL && *sessions != '\0')
+            g_strv_builder_add(roots, sessions);
+        self->guarded_roots = g_strv_builder_end(roots);
+        for (i = 0; self->guarded_roots[i] != NULL; i++)
+            lc_guarded_root_add(self->guarded_roots[i]);
+    }
+    for (i = 0; old != NULL && old[i] != NULL; i++)
+        lc_guarded_root_remove(old[i]);
+}
+
 /* The burst is over: read the file and apply it. */
 static gboolean
 on_config_reload_timer(gpointer user_data)
@@ -4595,6 +4629,7 @@ on_config_reloaded(LcConfig *config, gpointer user_data)
 
     (void)config;
 
+    app_guard_agent_dirs(LC_APP(user_data));
     apply_config_reload(LC_APP(user_data));
     lc_source_leave_dispatch_context(pushed);
 }
@@ -4702,6 +4737,9 @@ lc_app_run(LcApp *self)
     }
 
     g_info("Configuration loaded successfully");
+
+    /* Before the first file of the agent's is opened. */
+    app_guard_agent_dirs(self);
 
     /* ---- 1a. Purge stale attachment downloads from previous runs ----
      * Removes per-event subdirectories in the configured tmpdir whose
@@ -4903,7 +4941,7 @@ lc_app_run(LcApp *self)
                     g_autofree gchar *db_path = NULL;
                     LcSqliteDatabase *sqlite_db;
 
-                    if (g_mkdir_with_parents(persist_dir, 0755) != 0) {
+                    if (lc_guarded_mkdir(persist_dir, 0755) != 0) {
                         g_warning("Failed to create persist directory: %s",
                                   persist_dir);
                     } else {
@@ -5025,7 +5063,7 @@ lc_app_run(LcApp *self)
 
                 yaml_path = g_build_filename(persist_dir,
                     "messages.yaml", NULL);
-                if (g_file_test(yaml_path, G_FILE_TEST_EXISTS)) {
+                if (lc_guarded_exists(yaml_path)) {
                     GError *mt_error = NULL;
 
                     /* Load from YAML first */
@@ -5046,7 +5084,7 @@ lc_app_run(LcApp *self)
                                 g_autofree gchar *bak = NULL;
                                 bak = g_strconcat(yaml_path,
                                     ".not-needed", NULL);
-                                if (g_rename(yaml_path, bak) == 0)
+                                if (lc_guarded_rename(yaml_path, bak) == 0)
                                     g_warning("Renamed %s -> %s",
                                               yaml_path, bak);
                             }
@@ -7262,7 +7300,7 @@ write_restart_marker(
     gen = yaml_generator_new();
     yaml_generator_set_document(gen, doc);
 
-    if (!yaml_generator_to_file(gen, marker_path, &error)) {
+    if (!lc_guarded_yaml_save(gen, marker_path, &error)) {
         g_warning("RESTART: Failed to write marker to '%s': %s",
                   marker_path, error->message);
         g_error_free(error);
@@ -7307,7 +7345,7 @@ send_restart_notification(
               reply, channel_id,
               room_id != NULL ? room_id : "(none)");
 
-    g_unlink(marker_path);
+    lc_guarded_unlink(marker_path);
 }
 
 /**
@@ -7373,18 +7411,18 @@ check_restart_marker(LcApp *self)
     dir = g_path_get_dirname(self->config_path);
     marker_path = g_build_filename(dir, "restart-marker.yaml", NULL);
 
-    if (!g_file_test(marker_path, G_FILE_TEST_EXISTS)) {
+    if (!lc_guarded_exists(marker_path)) {
         g_message("RESTART: No marker file at '%s'", marker_path);
         return;
     }
 
     g_message("RESTART: Marker file found, parsing YAML");
     parser = yaml_parser_new();
-    if (!yaml_parser_load_from_file(parser, marker_path, &error)) {
+    if (!lc_guarded_yaml_load(parser, marker_path, &error)) {
         g_warning("RESTART: Failed to read restart marker: %s", error->message);
         g_error_free(error);
         g_object_unref(parser);
-        g_unlink(marker_path);
+        lc_guarded_unlink(marker_path);
         return;
     }
 
@@ -7394,7 +7432,7 @@ check_restart_marker(LcApp *self)
     {
         g_warning("RESTART: Invalid YAML structure (root is not mapping)");
         g_object_unref(parser);
-        g_unlink(marker_path);
+        lc_guarded_unlink(marker_path);
         return;
     }
 
@@ -7411,7 +7449,7 @@ check_restart_marker(LcApp *self)
     if (channel_id == NULL) {
         g_warning("RESTART: Missing channel_id in marker");
         g_object_unref(parser);
-        g_unlink(marker_path);
+        lc_guarded_unlink(marker_path);
         return;
     }
 
@@ -7419,7 +7457,7 @@ check_restart_marker(LcApp *self)
     if (chan == NULL) {
         g_warning("RESTART: Channel '%s' not found in manager", channel_id);
         g_object_unref(parser);
-        g_unlink(marker_path);
+        lc_guarded_unlink(marker_path);
         return;
     }
 
@@ -7722,7 +7760,8 @@ stt_transcribe_thread(
     (void)cancellable;
 
     /* 1. Read audio file */
-    if (!g_file_get_contents(d->att_path, &contents, &len, &ferr)) {
+    if (!lc_guarded_get_contents(d->att_path, LC_GUARDED_STORE_MAX, &contents,
+                                 &len, &ferr)) {
         g_warning("STT: failed to read %s: %s",
                   d->att_path, ferr->message);
         g_error_free(ferr);
@@ -13595,7 +13634,8 @@ heartbeat_read_file_thread(
     (void)source_obj;
     (void)cancellable;
 
-    if (!g_file_get_contents(d->hb_path, &contents, NULL, &err)) {
+    if (!lc_guarded_get_contents(d->hb_path, LC_GUARDED_TEXT_MAX, &contents,
+                                 NULL, &err)) {
         g_debug("Heartbeat: file '%s' not found, skipping (%s)",
                 d->hb_path, err->message);
         g_error_free(err);
@@ -14424,6 +14464,19 @@ on_cron_thread_dump_spawn_failed(
     dump = capture_thread_dump();
     cron_send_to_channel(data, dump);
     cron_finish_data_free(data);
+}
+
+/*
+ * lc_app_test_heartbeat:
+ *
+ * See lc-app-private.h.
+ */
+void
+lc_app_test_heartbeat(LcApp *self)
+{
+    g_return_if_fail(LC_IS_APP(self));
+
+    (void)on_heartbeat_timer(self);
 }
 
 /*

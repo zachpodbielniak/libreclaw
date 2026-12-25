@@ -6390,7 +6390,7 @@ lc_session_set_fork_seed(LcSession   *self,
 {
     g_return_if_fail(LC_IS_SESSION(self));
     g_return_if_fail(login != NULL);
-    g_return_if_fail(cli_session_id != NULL && *cli_session_id != '\0');
+    g_return_if_fail(ai_cli_session_id_is_valid(cli_session_id));
 
     g_free(self->fork_login);
     self->fork_login = g_strdup(login);

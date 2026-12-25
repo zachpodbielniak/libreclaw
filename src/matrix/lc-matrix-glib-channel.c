@@ -58,6 +58,7 @@
  */
 
 #include "matrix/lc-matrix-glib-channel.h"
+#include "util/lc-guarded-file.h"
 #include "matrix/lc-matrix-glib-channel-private.h"
 #include "channel/lc-mention-pill-private.h"
 #include "matrix/lc-matrix-crypto-state.h"
@@ -1510,7 +1511,7 @@ media_write_worker(
     (void)source;
     (void)cancellable;
 
-    if (g_mkdir_with_parents(job->dir, 0700) != 0) {
+    if (lc_guarded_mkdir(job->dir, 0700) != 0) {
         g_task_return_new_error(task, G_IO_ERROR,
                                 g_io_error_from_errno(errno),
                                 "cannot create %s: %s", job->dir,
@@ -1522,9 +1523,7 @@ media_write_worker(
     unique = g_strdup_printf("%.8s-%s", rand, job->name);
     path = g_build_filename(job->dir, unique, NULL);
     data = g_bytes_get_data(job->data, &len);
-    if (!g_file_set_contents_full(path, data, (gssize)len,
-                                  G_FILE_SET_CONTENTS_CONSISTENT, 0600,
-                                  &error)) {
+    if (!lc_guarded_set_contents(path, data, (gssize)len, 0600, &error)) {
         g_task_return_error(task, error);
         return;
     }
@@ -5048,7 +5047,7 @@ token_read_worker(
         g_autoptr(YamlDocument) doc = NULL;
         YamlNode *root;
 
-        if (yaml_parser_load_from_file(parser, path, &error) &&
+        if (lc_guarded_yaml_load(parser, path, &error) &&
             (doc = yaml_parser_dup_document(parser, 0)) != NULL &&
             (root = yaml_document_get_root(doc)) != NULL &&
             yaml_node_get_node_type(root) == YAML_NODE_MAPPING)
@@ -5059,7 +5058,8 @@ token_read_worker(
         g_autoptr(JsonParser) parser = json_parser_new();
         gsize len;
 
-        if (g_file_get_contents(path, &contents, &len, &error) &&
+        if (lc_guarded_get_contents(path, LC_GUARDED_TEXT_MAX, &contents,
+                                    &len, &error) &&
             json_parser_load_from_data(parser, contents, (gssize)len,
                                        &error) &&
             JSON_NODE_HOLDS_OBJECT(json_parser_get_root(parser)))
@@ -5194,7 +5194,8 @@ refused_load_thread(
     (void)source;
     (void)cancellable;
 
-    if (!g_file_get_contents(path, &contents, &length, &error)) {
+    if (!lc_guarded_get_contents(path, LC_GUARDED_TEXT_MAX, &contents, &length,
+                                 &error)) {
         if (!g_error_matches(error, G_FILE_ERROR, G_FILE_ERROR_NOENT))
             g_warning("matrix-glib: refused rooms not read from %s: %s",
                       path, error->message);
@@ -5320,9 +5321,7 @@ refused_write_thread(
     json_generator_set_root(generator, root);
     text = json_generator_to_data(generator, NULL);
 
-    if (!g_file_set_contents_full(w->path, text, -1,
-                                  G_FILE_SET_CONTENTS_CONSISTENT, 0600,
-                                  &error))
+    if (!lc_guarded_set_contents(w->path, text, -1, 0600, &error))
     {
         g_task_return_error(task, error);
         return;
@@ -7192,58 +7191,20 @@ boot_write_worker(
     GCancellable *cancellable
 ){
     BootData *bd = task_data;
-    g_autofree gchar *tmp = NULL;
     g_autofree gchar *path = NULL;
+    GError *error = NULL;
     gchar *line;
-    gsize length;
-    gsize done = 0;
-    gint fd;
-    gint saved;
+    gboolean saved;
 
     (void)source;
     (void)cancellable;
 
     path = g_build_filename(bd->directory, RECOVERY_KEY_FILE, NULL);
-    tmp = g_build_filename(bd->directory, "." RECOVERY_KEY_FILE ".XXXXXX",
-                           NULL);
-    fd = g_mkstemp_full(tmp, O_WRONLY | O_CLOEXEC | O_NOFOLLOW, 0600);
-    if (fd < 0) {
-        saved = errno;
-        g_task_return_new_error(task, G_IO_ERROR,
-                                g_io_error_from_errno(saved),
-                                "creating %s: %s", tmp, g_strerror(saved));
-        return;
-    }
-
     line = g_strconcat(bd->recovery_key, "\n", NULL);
-    length = strlen(line);
-    while (done < length) {
-        gssize n = write(fd, line + done, length - done);
-
-        if (n < 0 && errno == EINTR)
-            continue;
-        if (n <= 0)
-            break;
-        done += (gsize)n;
-    }
-    saved = errno;
+    saved = lc_guarded_set_contents(path, line, -1, 0600, &error);
     lc_verification_secret_free(line);
-
-    if (done != length || fsync(fd) != 0) {
-        saved = (done != length) ? saved : errno;
-        close(fd);
-        g_unlink(tmp);
-        g_task_return_new_error(task, G_IO_ERROR,
-                                g_io_error_from_errno(saved),
-                                "writing %s: %s", tmp, g_strerror(saved));
-        return;
-    }
-    if (close(fd) != 0 || g_rename(tmp, path) != 0) {
-        saved = errno;
-        g_unlink(tmp);
-        g_task_return_new_error(task, G_IO_ERROR,
-                                g_io_error_from_errno(saved),
-                                "saving %s: %s", path, g_strerror(saved));
+    if (!saved) {
+        g_task_return_error(task, error);
         return;
     }
     g_task_return_pointer(task, g_steal_pointer(&path), g_free);

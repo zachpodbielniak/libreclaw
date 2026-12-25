@@ -8,6 +8,8 @@
  */
 
 #include "libreclaw.h"
+#include "util/lc-guarded-file.h"
+#include "db/lc-database-private.h"
 #include <yaml-glib.h>
 #include <string.h>
 
@@ -46,7 +48,7 @@ lc_tracked_message_new(
     msg = g_slice_new0(LcTrackedMessage);
     msg->id             = g_strdup(id);
     msg->session_key    = g_strdup(session_key);
-    msg->ai_session_id  = g_strdup(ai_session_id);
+    msg->ai_session_id  = lc_stored_session_id(session_key, ai_session_id);
     msg->channel        = g_strdup(channel);
     msg->room           = g_strdup(room);
     msg->sender         = g_strdup(sender);
@@ -543,7 +545,7 @@ lc_message_tracker_save(
         return FALSE;
     }
 
-    if (g_mkdir_with_parents(self->persist_dir, 0755) != 0) {
+    if (lc_guarded_mkdir(self->persist_dir, 0755) != 0) {
         g_set_error(error, LC_ERROR, LC_ERROR_CONFIG_IO,
                     "Failed to create persist directory: %s",
                     self->persist_dir);
@@ -601,7 +603,7 @@ lc_message_tracker_save(
 
     filepath = g_build_filename(self->persist_dir,
                                 MESSAGE_PERSIST_FILENAME, NULL);
-    ret = yaml_generator_to_file(gen, filepath, error);
+    ret = lc_guarded_yaml_save(gen, filepath, error);
 
     g_object_unref(gen);
     g_object_unref(doc);
@@ -634,11 +636,11 @@ lc_message_tracker_load(
     filepath = g_build_filename(self->persist_dir,
                                 MESSAGE_PERSIST_FILENAME, NULL);
 
-    if (!g_file_test(filepath, G_FILE_TEST_EXISTS))
+    if (!lc_guarded_exists(filepath))
         return TRUE;
 
     parser = yaml_parser_new();
-    if (!yaml_parser_load_from_file(parser, filepath, &local_error)) {
+    if (!lc_guarded_yaml_load(parser, filepath, &local_error)) {
         g_object_unref(parser);
         g_propagate_error(error, local_error);
         return FALSE;

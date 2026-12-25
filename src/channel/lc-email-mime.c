@@ -14,6 +14,7 @@
  */
 
 #include "libreclaw.h"
+#include "util/lc-guarded-file.h"
 #include "channel/lc-email-mime.h"
 
 #include <errno.h>
@@ -663,7 +664,7 @@ save_file(
     gint saved;
     guint try;
 
-    if (g_mkdir_with_parents(dir, 0700) != 0)
+    if (lc_guarded_mkdir(dir, 0700) != 0)
         goto failed;
     for (try = 0; try < 10 && fd < 0; try++) {
         g_autofree gchar *unique = NULL;
@@ -676,8 +677,8 @@ save_file(
         }
         g_free(path);
         path = g_build_filename(dir, unique != NULL ? unique : name, NULL);
-        fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
-                  0600);
+        fd = lc_guarded_open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW,
+                             0600);
         if (fd < 0 && errno != EEXIST)
             goto failed;
     }
@@ -691,7 +692,7 @@ save_file(
         if (wrote < 0) {
             saved = errno;
             close(fd);
-            unlink(path);
+            lc_guarded_unlink(path);
             errno = saved;
             goto failed;
         }
@@ -700,7 +701,7 @@ save_file(
     }
     if (close(fd) != 0) {
         saved = errno;
-        unlink(path);
+        lc_guarded_unlink(path);
         errno = saved;
         goto failed;
     }

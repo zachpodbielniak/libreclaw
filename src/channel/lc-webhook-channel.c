@@ -8,6 +8,7 @@
  */
 
 #include "libreclaw.h"
+#include "util/lc-guarded-file.h"
 #include "channel/lc-webhook-channel-private.h"
 #include "util/lc-secret.h"
 
@@ -117,7 +118,7 @@ load_tokens_from_file(
     }
 
     parser = yaml_parser_new();
-    if (!yaml_parser_load_from_file(parser, path, error))
+    if (!lc_guarded_yaml_load(parser, path, error))
         return FALSE;
 
     document = yaml_parser_dup_document(parser, 0);

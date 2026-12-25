@@ -8,6 +8,7 @@
  */
 
 #include "libreclaw.h"
+#include "util/lc-guarded-file.h"
 #include "api/lc-api-key-private.h"
 #include "api/lc-api-server-private.h"
 #include "util/lc-source.h"
@@ -5070,7 +5071,7 @@ lc_api_server_load_credentials(LcApiServer *self,
     }
 
     parser = yaml_parser_new();
-    if (!yaml_parser_load_from_file(parser, path, error))
+    if (!lc_guarded_yaml_load(parser, path, error))
         return FALSE;
 
     document = yaml_parser_dup_document(parser, 0);

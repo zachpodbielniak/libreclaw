@@ -97,6 +97,15 @@ void lc_app_test_record_usage_total(LcApp       *self,
                                     const gchar *provider_session,
                                     gint64       provider_total_micros);
 
+/*
+ * lc_app_test_heartbeat:
+ * @self: a started #LcApp
+ *
+ * Test seam (VENTURE #1030): one heartbeat now, as its timer fires it.
+ * Main thread only.
+ */
+void lc_app_test_heartbeat(LcApp *self);
+
 #endif /* __GI_SCANNER__ */
 
 G_END_DECLS

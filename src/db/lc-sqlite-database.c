@@ -8,8 +8,10 @@
  */
 
 #include "libreclaw.h"
+#include "util/lc-guarded-file.h"
 #include "lc-sqlite-database-private.h"
 #include "lc-database-private.h"
+#include <errno.h>
 #include <sqlite3.h>
 #include <string.h>
 
@@ -430,6 +432,8 @@ sqlite_open(LcDatabase *base, const gchar *path, GError **error)
     LcSqliteDatabase *self = LC_SQLITE_DATABASE(base);
     gint              rc;
     gchar            *errmsg = NULL;
+    g_autofree gchar *name = NULL;
+    gboolean          guarded = FALSE;
 
     if (self->db != NULL) {
         g_set_error_literal(error, LC_ERROR, LC_ERROR_CONFIG_INVALID,
@@ -437,9 +441,25 @@ sqlite_open(LcDatabase *base, const gchar *path, GError **error)
         return FALSE;
     }
 
-    rc = sqlite3_open_v2(path, &self->db,
+    /*
+     * In a directory the agent writes, no link leads out of it: the name
+     * has none left, and SQLite refuses one that appears meanwhile.  Its
+     * journals are opened beside the file, with O_NOFOLLOW, by SQLite.
+     */
+    if (g_strcmp0(path, ":memory:") != 0) {
+        name = lc_guarded_name_for(path, &guarded);
+        if (name == NULL) {
+            g_set_error(error, LC_ERROR, LC_ERROR_CONFIG_IO,
+                        "Failed to open database '%s': it is not a regular "
+                        "file inside the agent's own directory: %s",
+                        path, g_strerror(errno));
+            return FALSE;
+        }
+    }
+    rc = sqlite3_open_v2(name != NULL ? name : path, &self->db,
                          SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE |
-                         SQLITE_OPEN_FULLMUTEX,
+                         SQLITE_OPEN_FULLMUTEX |
+                         (guarded ? SQLITE_OPEN_NOFOLLOW : 0),
                          NULL);
     if (rc != SQLITE_OK) {
         g_set_error(error, LC_ERROR, LC_ERROR_CONFIG_IO,

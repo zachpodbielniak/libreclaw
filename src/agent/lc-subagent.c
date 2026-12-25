@@ -29,6 +29,7 @@
  */
 
 #include "libreclaw.h"
+#include "util/lc-guarded-file.h"
 #include "util/lc-source.h"
 #include "agent/lc-subagent.h"
 
@@ -413,13 +414,13 @@ lc_subagent_status_to_string(LcSubagentStatus status)
 static gboolean
 ensure_dirs(LcSubagent *self, GError **error)
 {
-    if (g_mkdir_with_parents(self->state_dir, 0700) != 0) {
+    if (lc_guarded_mkdir(self->state_dir, 0700) != 0) {
         g_set_error(error, LC_SUBAGENT_ERROR, LC_SUBAGENT_ERROR_IO,
                     "Cannot create state_dir %s: %s",
                     self->state_dir, g_strerror(errno));
         return FALSE;
     }
-    if (g_mkdir_with_parents(self->jobs_dir, 0700) != 0) {
+    if (lc_guarded_mkdir(self->jobs_dir, 0700) != 0) {
         g_set_error(error, LC_SUBAGENT_ERROR, LC_SUBAGENT_ERROR_IO,
                     "Cannot create jobs_dir %s: %s",
                     self->jobs_dir, g_strerror(errno));
@@ -434,9 +435,7 @@ acquire_lock(LcSubagent *self, GError **error)
 {
     gint fd;
 
-    fd = g_open(self->lock_path,
-                O_RDWR | O_CREAT | O_CLOEXEC,
-                0600);
+    fd = lc_guarded_open(self->lock_path, O_RDWR | O_CREAT, 0600);
     if (fd < 0) {
         g_set_error(error, LC_SUBAGENT_ERROR, LC_SUBAGENT_ERROR_IO,
                     "Cannot open lock %s: %s",
@@ -681,7 +680,7 @@ write_state_file(const gchar     *path,
     json_generator_set_pretty(gen, FALSE);
     data = json_generator_to_data(gen, &len);
 
-    if (!g_file_set_contents(path, data, (gssize)len, error))
+    if (!lc_guarded_set_contents(path, data, (gssize)len, 0666, error))
         return FALSE;
     return TRUE;
 }
@@ -715,6 +714,18 @@ dup_optional_member(JsonObject  *obj,
     return g_strdup(val);
 }
 
+/* json_parser_load_from_file(), for a file a job can write. */
+static gboolean
+load_json(JsonParser *parser, const gchar *path, GError **error)
+{
+    g_autofree gchar *text = NULL;
+    gsize length = 0;
+
+    return lc_guarded_get_contents(path, LC_GUARDED_STORE_MAX, &text,
+                                   &length, error) &&
+           json_parser_load_from_data(parser, text, (gssize)length, error);
+}
+
 static gboolean
 read_state_file(const gchar  *path,
                 JobRecord    *out,
@@ -724,7 +735,7 @@ read_state_file(const gchar  *path,
     JsonObject *obj;
     JsonNode *root;
 
-    if (!json_parser_load_from_file(parser, path, error))
+    if (!load_json(parser, path, error))
         return FALSE;
 
     root = json_parser_get_root(parser);
@@ -785,10 +796,10 @@ count_running_jobs(LcSubagent *self, GError **error)
     const gchar *name;
     gint count = 0;
 
-    if (!g_file_test(self->jobs_dir, G_FILE_TEST_IS_DIR))
+    if (!lc_guarded_is_dir(self->jobs_dir))
         return 0;
 
-    dir = g_dir_open(self->jobs_dir, 0, error);
+    dir = lc_guarded_dir_open(self->jobs_dir, error);
     if (dir == NULL)
         return -1;
 
@@ -829,12 +840,12 @@ pid_is_alive(pid_t pid)
  * with the wrapper; the grandparent (us) collects the intermediate
  * child synchronously and returns the bash pid via @out_pid.
  *
- * The wrapped command writes its stdout+stderr to @out_path and its
+ * The wrapped command writes its stdout+stderr to @out_fd and its
  * exit code to @done_path on clean termination.
  */
 static gboolean
 spawn_detached_worker(const gchar  *command,
-                      const gchar  *out_path,
+                      gint          out_fd,
                       const gchar  *done_path,
                       const gchar  *workdir,
                       gboolean      ephemeral,
@@ -967,13 +978,13 @@ spawn_detached_worker(const gchar  *command,
              * from here to execvp — no allocation, no GLib calls.
              * `wrapped` was built by the parent before fork().
              */
-            int fd_out;
             int fd;
             char *argv[4];
 
             close(pipefd[1]);
 
-            /* Re-route stdin from /dev/null, stdout+stderr to out_path. */
+            /* Re-route stdin from /dev/null, stdout+stderr to out_fd,
+             * which the parent opened: no name is looked up here. */
             {
                 int devnull = open("/dev/null", O_RDONLY);
                 if (devnull >= 0) {
@@ -982,16 +993,10 @@ spawn_detached_worker(const gchar  *command,
                     close(devnull);
                 }
             }
-            fd_out = open(out_path,
-                          O_WRONLY | O_CREAT | O_TRUNC,
-                          0600);
-            if (fd_out < 0)
+            if (dup2(out_fd, STDOUT_FILENO) < 0)
                 _exit(127);
-            if (dup2(fd_out, STDOUT_FILENO) < 0)
+            if (dup2(out_fd, STDERR_FILENO) < 0)
                 _exit(127);
-            if (dup2(fd_out, STDERR_FILENO) < 0)
-                _exit(127);
-            close(fd_out);
 
             /*
              * Close every other inherited descriptor (sockets to the
@@ -1047,13 +1052,13 @@ static gboolean
 job_exists(LcSubagent *self, const gchar *job_id)
 {
     g_autofree gchar *p = job_state_path(self, job_id);
-    return g_file_test(p, G_FILE_TEST_EXISTS);
+    return lc_guarded_exists(p);
 }
 
 static gboolean
 delete_if_exists(const gchar *path, GError **error)
 {
-    if (g_unlink(path) == 0)
+    if (lc_guarded_unlink(path) == 0)
         return TRUE;
     if (errno == ENOENT)
         return TRUE;
@@ -1079,7 +1084,8 @@ done_sentinel_code(const gchar *path,
     gchar *end = NULL;
     gint64 parsed;
 
-    if (!g_file_get_contents(path, &contents, NULL, NULL))
+    if (!lc_guarded_get_contents(path, LC_GUARDED_TEXT_MAX, &contents, NULL,
+                                 NULL))
         return FALSE;
     parsed = g_ascii_strtoll(contents, &end, 10);
     if (end == contents)
@@ -1101,7 +1107,7 @@ status_internal(LcSubagent        *self,
     gboolean ok = FALSE;
 
     state_path = job_state_path(self, job_id);
-    if (!g_file_test(state_path, G_FILE_TEST_EXISTS)) {
+    if (!lc_guarded_exists(state_path)) {
         g_set_error(error, LC_SUBAGENT_ERROR, LC_SUBAGENT_ERROR_NOT_FOUND,
                     "Unknown job id: %s", job_id);
         return FALSE;
@@ -1233,6 +1239,8 @@ dispatch_internal(LcSubagent       *self,
     gchar *job_id = NULL;
     g_autofree gchar *state_path = NULL;
     g_autofree gchar *out_path = NULL;
+    gint out_fd;
+    gboolean spawned;
     g_autofree gchar *done_path = NULL;
     g_autofree gchar *usage_path = NULL;
     g_autofree gchar *built_command = NULL;
@@ -1313,12 +1321,10 @@ dispatch_internal(LcSubagent       *self,
     }
 
     /* Pre-create the out file so the test's result() succeeds even if
-     * the worker hasn't yet been scheduled.  The worker O_TRUNC's. */
+     * the worker hasn't yet been scheduled.  The worker inherits it. */
+    out_fd = lc_guarded_open(out_path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
     {
-        gint fd = g_open(out_path,
-                         O_WRONLY | O_CREAT | O_TRUNC,
-                         0600);
-        if (fd < 0) {
+        if (out_fd < 0) {
             g_set_error(error, LC_SUBAGENT_ERROR, LC_SUBAGENT_ERROR_IO,
                         "Cannot create out file %s: %s",
                         out_path, g_strerror(errno));
@@ -1326,17 +1332,14 @@ dispatch_internal(LcSubagent       *self,
             release_lock(lock_fd);
             return NULL;
         }
-        close(fd);
     }
 
-    if (!spawn_detached_worker(command,
-                               out_path,
-                               done_path,
-                               self->workspace,
-                               ephemeral,
-                               &worker_pid,
-                               error)) {
-        g_unlink(out_path);
+    spawned = spawn_detached_worker(command, out_fd, done_path,
+                                    self->workspace, ephemeral, &worker_pid,
+                                    error);
+    close(out_fd);
+    if (!spawned) {
+        lc_guarded_unlink(out_path);
         g_free(job_id);
         release_lock(lock_fd);
         return NULL;
@@ -1352,7 +1355,7 @@ dispatch_internal(LcSubagent       *self,
                           error)) {
         /* Best effort: kill the worker we just spawned. */
         kill(worker_pid, SIGTERM);
-        g_unlink(out_path);
+        lc_guarded_unlink(out_path);
         g_free(job_id);
         release_lock(lock_fd);
         return NULL;
@@ -1411,7 +1414,8 @@ lc_subagent_result(LcSubagent   *self,
         return NULL;
     }
     out_path = job_out_path(self, job_id);
-    if (!g_file_get_contents(out_path, &contents, &len, error))
+    if (!lc_guarded_get_contents(out_path, LC_GUARDED_STORE_MAX, &contents, &len,
+                                 error))
         return NULL;
     return contents;
 }
@@ -1577,10 +1581,10 @@ lc_subagent_list(LcSubagent  *self,
 
     out = g_ptr_array_new_with_free_func(g_free);
 
-    if (!g_file_test(self->jobs_dir, G_FILE_TEST_IS_DIR))
+    if (!lc_guarded_is_dir(self->jobs_dir))
         return out;
 
-    dir = g_dir_open(self->jobs_dir, 0, error);
+    dir = lc_guarded_dir_open(self->jobs_dir, error);
     if (dir == NULL) {
         g_ptr_array_unref(out);
         return NULL;
@@ -1616,7 +1620,7 @@ reap_locked(LcSubagent  *self,
     guint reaped = 0;
     GError *local = NULL;
 
-    dir = g_dir_open(self->jobs_dir, 0, &local);
+    dir = lc_guarded_dir_open(self->jobs_dir, &local);
     if (dir == NULL) {
         g_propagate_error(error, local);
         return FALSE;
@@ -1766,10 +1770,10 @@ lc_subagent_read_job_usage_full(LcSubagent   *self,
      * work but could not write it still did the work -- neither is worth
      * a warning, and neither may be allowed to look like job failure.
      */
-    if (!g_file_test(path, G_FILE_TEST_EXISTS))
+    if (!lc_guarded_exists(path))
         return FALSE;
 
-    if (!json_parser_load_from_file(parser, path, NULL))
+    if (!load_json(parser, path, NULL))
         return FALSE;
 
     root = json_parser_get_root(parser);
@@ -1954,7 +1958,7 @@ sweep(LcSubagent *self)
         /* announced by an earlier process: remember it, say nothing */
         announced_path = job_announced_path(self, job->id);
         g_hash_table_add(self->announced, g_strdup(job->id));
-        if (g_file_test(announced_path, G_FILE_TEST_EXISTS))
+        if (lc_guarded_exists(announced_path))
             continue;
 
         /*
@@ -1963,7 +1967,7 @@ sweep(LcSubagent *self)
          * cannot be written is logged and the job still announced: a
          * repeat after a restart is better than a result never posted.
          */
-        if (!g_file_set_contents(announced_path, "", 0, &local))
+        if (!lc_guarded_set_contents(announced_path, "", 0, 0666, &local))
             g_warning("Subagent: cannot record job %s as announced "
                       "(%s); a restart will announce it again",
                       job->id, local->message);

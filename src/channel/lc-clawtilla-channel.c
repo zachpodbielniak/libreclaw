@@ -8,6 +8,7 @@
  */
 
 #include "libreclaw.h"
+#include "util/lc-guarded-file.h"
 #include "util/lc-source.h"
 #include "channel/lc-clawtilla-channel.h"
 #include "channel/lc-clawtilla-channel-private.h"
@@ -2639,7 +2640,8 @@ token_read_thread(GTask        *task,
     (void)source_object;
     (void)cancellable;
 
-    if (!g_file_get_contents(path, &contents, NULL, &error)) {
+    if (!lc_guarded_get_contents(path, LC_GUARDED_TEXT_MAX, &contents, NULL,
+                                 &error)) {
         g_task_return_error(task, error);
         return;
     }

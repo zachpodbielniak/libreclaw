@@ -8,6 +8,7 @@
  */
 
 #include "libreclaw.h"
+#include "util/lc-guarded-file.h"
 #include "util/lc-source.h"
 #include "session/lc-session-manager-private.h"
 #include "session/lc-session-private.h"
@@ -1847,7 +1848,7 @@ lc_session_manager_fork(
         return FALSE;
     }
 
-    if (!found || cli_session_id == NULL || cli_session_id[0] == '\0') {
+    if (!found || !ai_cli_session_id_is_valid(cli_session_id)) {
         if (reason != NULL)
             *reason = LC_SESSION_FORK_NO_RECORD;
         return FALSE;
@@ -2726,7 +2727,7 @@ store_parse_yaml(const gchar *filepath,
     guint        count;
 
     parser = yaml_parser_new();
-    if (!yaml_parser_load_from_file(parser, filepath, &local_error)) {
+    if (!lc_guarded_yaml_load(parser, filepath, &local_error)) {
         g_object_unref(parser);
         g_propagate_error(error, local_error);
         return FALSE;
@@ -2894,7 +2895,7 @@ store_fill_load(LoadResult  *result,
 
         if (allow_yaml_migrate && rows->len == 0 &&
             yaml_path != NULL &&
-            g_file_test(yaml_path, G_FILE_TEST_EXISTS))
+            lc_guarded_exists(yaml_path))
         {
             gboolean parsed;
 
@@ -2932,7 +2933,7 @@ store_fill_load(LoadResult  *result,
 
     if (yaml_path == NULL)
         return TRUE;
-    if (!g_file_test(yaml_path, G_FILE_TEST_EXISTS))
+    if (!lc_guarded_exists(yaml_path))
         return TRUE;
 
     result->origin = g_strdup(yaml_path);
@@ -2991,6 +2992,9 @@ session_apply_load_result(LcSessionManager *self, LoadResult *result)
             LcDbArchivedSession *a;
 
             a = (LcDbArchivedSession *)g_ptr_array_index(result->archived, i);
+            /* An id that was refused leaves nothing to go back to. */
+            if (a->ai_session_id == NULL)
+                continue;
             g_ptr_array_add(self->session_archive,
                 lc_archived_session_new(
                     a->key, a->ai_session_id, a->prompt_preview,
@@ -3264,7 +3268,7 @@ write_sessions_yaml(const gchar *dir,
     g_autofree gchar *filepath = NULL;
     gboolean          ret;
 
-    if (g_mkdir_with_parents(dir, 0755) != 0) {
+    if (lc_guarded_mkdir(dir, 0755) != 0) {
         g_set_error(error, LC_ERROR, LC_ERROR_CONFIG_IO,
                     "Failed to create persist directory: %s", dir);
         return FALSE;
@@ -3359,7 +3363,7 @@ write_sessions_yaml(const gchar *dir,
     yaml_generator_set_document(gen, doc);
 
     filepath = g_build_filename(dir, SESSION_PERSIST_FILENAME, NULL);
-    ret = yaml_generator_to_file(gen, filepath, error);
+    ret = lc_guarded_yaml_save(gen, filepath, error);
 
     g_object_unref(gen);
     g_object_unref(doc);
@@ -3619,7 +3623,7 @@ store_do_rename(StoreJob *job)
     if (g_task_return_error_if_cancelled(job->task))
         return;
 
-    if (g_rename(job->rename_from, job->rename_to) == 0)
+    if (lc_guarded_rename(job->rename_from, job->rename_to) == 0)
         ok = TRUE;
     else
         g_set_error(&error, LC_ERROR, LC_ERROR_CONFIG_IO,

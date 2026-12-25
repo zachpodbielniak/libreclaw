@@ -567,8 +567,8 @@ load_conversation_history(const gchar         *workspace,
     gchar *result;
     guint i;
 
-    if (workspace == NULL || ai_session_id == NULL ||
-        ai_session_id[0] == '\0')
+    /* The id names a file here, so only one that is an id is looked up. */
+    if (workspace == NULL || !ai_cli_session_id_is_valid(ai_session_id))
     {
         return g_strdup("[]");
     }

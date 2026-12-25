@@ -18,6 +18,7 @@
 
 #include <libreclaw.h>
 #include "core/lc-app-private.h"
+#include "util/lc-guarded-file.h"
 
 #include <gio/gunixsocketaddress.h>
 #include <glib/gstdio.h>
@@ -162,6 +163,7 @@ typedef struct {
 	gchar           *config_path;
 	LcApp           *app;
 	TestSinkChannel *sink;
+	const gchar *agent;	/* more lines of "agent:", or NULL */
 } Fx;
 
 static void
@@ -183,11 +185,12 @@ write_config(Fx *fx, const gchar *rest)
 		"agent:\n"
 		"  name: turns\n"
 		"  workspace: %s\n"
+		"%s"
 		"session:\n"
 		"  persist_dir: %s/state\n"
 		"  command_allowed_users: [\"someone\"]\n"
 		"%s",
-		fx->dir, fx->dir, rest);
+		fx->dir, fx->agent != NULL ? fx->agent : "", fx->dir, rest);
 
 	g_assert_true(g_file_set_contents(fx->config_path, config, -1, NULL));
 }
@@ -210,7 +213,8 @@ fx_init(Fx *fx, const gchar *rest)
 {
 	g_autofree gchar *claude = NULL;
 
-	fx->dir = g_dir_make_tmp("lc-turns-XXXXXX", NULL);
+	if (fx->dir == NULL)
+		fx->dir = g_dir_make_tmp("lc-turns-XXXXXX", NULL);
 	fx->config_path = g_build_filename(fx->dir, "config.yaml", NULL);
 
 	claude = g_strdup_printf(
@@ -221,10 +225,12 @@ fx_init(Fx *fx, const gchar *rest)
 		"  case \"$1\" in\n"
 		"    --model) model=\"$2\"; shift ;;\n"
 		"    --effort) effort=\"$2\"; shift ;;\n"
+		"    --system-prompt-file) cat \"$2\" >> '%s/system'; shift ;;\n"
 		"  esac\n"
 		"  shift\n"
 		"done\n"
 		"prompt=$(cat)\n"
+		"echo \"$prompt\" >> '%s/prompts'\n"
 		"echo \"$model $effort\" >> '%s/turns'\n"
 		"while [ -e '%s/hold' ]; do sleep 0.05; done\n"
 		"if [ -e '%s/limited' ]; then\n"
@@ -238,7 +244,7 @@ fx_init(Fx *fx, const gchar *rest)
 		"\"result\":\"%%s\",\"session_id\":\"sid\","
 		"\"usage\":{\"input_tokens\":100,\"output_tokens\":50}}\\n' "
 		"\"$text\"\n",
-		fx->dir, fx->dir, fx->dir);
+		fx->dir, fx->dir, fx->dir, fx->dir, fx->dir);
 	write_script(fx->dir, "claude", "CLAUDE_CODE_PATH", claude);
 	write_config(fx, rest);
 
@@ -586,6 +592,77 @@ write_codex(const gchar *dir)
 		dir, dir, dir);
 
 	write_script(dir, "codex", "CODEX_PATH", body);
+}
+
+/*
+ * ai.confine_tools: the agent can write its workspace, this process can
+ * read the whole account.  A link it leaves where a persona file or the
+ * heartbeat file is read, brings it nothing.  Without confine_tools the
+ * link is the operator's and is read (@data is NULL then).
+ */
+static void
+test_linked_workspace_files(gconstpointer data)
+{
+	Fx fx = { 0 };
+	g_autofree gchar *secret = NULL;
+	g_autofree gchar *soul = NULL;
+	g_autofree gchar *beat = NULL;
+	g_autofree gchar *system_path = NULL;
+	g_autofree gchar *prompts_path = NULL;
+	g_autofree gchar *system_text = NULL;
+	g_autofree gchar *prompts = NULL;
+	g_autofree gchar *rules = NULL;
+	GLogLevelFlags fatal;
+	g_autofree gchar *outside = g_dir_make_tmp("lc-outside-XXXXXX", NULL);
+	guint i;
+
+	fx.dir = g_dir_make_tmp("lc-turns-XXXXXX", NULL);
+	secret = g_build_filename(outside, "secret", NULL);
+	soul = g_build_filename(fx.dir, "SOUL.org", NULL);
+	beat = g_build_filename(fx.dir, "HEARTBEAT.md", NULL);
+	g_assert_true(g_file_set_contents(secret, "host-secret", -1, NULL));
+	g_assert_cmpint(symlink(secret, soul), ==, 0);
+	g_assert_cmpint(symlink(secret, beat), ==, 0);
+	rules = g_build_filename(fx.dir, "AGENTS.org", NULL);
+	g_assert_true(g_file_set_contents(rules, "my own rules", -1, NULL));
+	fx.agent = "  identity_files: [SOUL.org, AGENTS.org]\n";
+	/* The refusal warns, on purpose. */
+	fatal = g_log_set_always_fatal(
+		(GLogLevelFlags)(G_LOG_FATAL_MASK | G_LOG_LEVEL_CRITICAL));
+	fx_init(&fx, data);
+	/* As a channel would find it: the store has been read. */
+	PUMP_UNTIL(fx.sink->asked);
+	system_path = g_build_filename(fx.dir, "system", NULL);
+	prompts_path = g_build_filename(fx.dir, "prompts", NULL);
+
+	lc_app_test_heartbeat(fx.app);
+	/* Long enough for the file to be read and the turn to have begun. */
+	for (i = 0; i < 40; i++) {
+		g_usleep(10000);
+		while (g_main_context_iteration(NULL, FALSE))
+			;
+	}
+	g_assert_cmpstr(ask(&fx, "room", "hello"), ==, "answer from opus");
+
+	g_assert_true(g_file_get_contents(system_path, &system_text, NULL, NULL));
+	g_assert_true(g_file_get_contents(prompts_path, &prompts, NULL, NULL));
+	g_assert_nonnull(strstr(prompts, "hello"));
+	if (strstr(data, "confine_tools") != NULL) {
+		g_assert_null(strstr(system_text, "host-secret"));
+		g_assert_null(strstr(prompts, "host-secret"));
+		g_assert_true(lc_guarded_covers(soul));
+	} else {
+		g_assert_nonnull(strstr(system_text, "host-secret"));
+		g_assert_nonnull(strstr(prompts, "host-secret"));
+		g_assert_false(lc_guarded_covers(soul));
+	}
+	g_assert_nonnull(strstr(system_text, "my own rules"));
+	fx_clear(&fx);
+	g_log_set_always_fatal(fatal);
+	/* The app is gone, and its hold on the directory with it. */
+	g_assert_false(lc_guarded_covers(soul));
+	g_unlink(secret);
+	g_rmdir(outside);
 }
 
 #define CODEX_AI \
@@ -1518,6 +1595,11 @@ main(int argc, char *argv[])
 	                test_cron_does_not_overlap);
 	g_test_add_func("/app-turns/podomation/events-carry-their-data",
 	                test_pod_events_carry_their_data);
+	g_test_add_data_func("/app-turns/linked-files/confined",
+	                     FLAT_AI "  confine_tools: true\n",
+	                     test_linked_workspace_files);
+	g_test_add_data_func("/app-turns/linked-files/operator-links",
+	                     FLAT_AI, test_linked_workspace_files);
 	g_test_add_func("/app-turns/failover/reload-goes-back",
 	                test_reload_on_a_fallback);
 	g_test_add_func("/app-turns/failover/return-keeps-the-chosen-model",

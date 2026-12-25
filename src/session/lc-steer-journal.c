@@ -8,6 +8,10 @@
  */
 
 #include "libreclaw.h"
+#include "util/lc-guarded-file.h"
+#include <unistd.h>
+#include <sys/stat.h>
+#include <fcntl.h>
 #include <yaml-glib.h>
 #include <json-glib/json-glib.h>
 #include <glib/gstdio.h>
@@ -163,9 +167,8 @@ journal_rewrite(
         g_string_append(out, lines);
     }
 
-    return g_file_set_contents_full(self->path, out->str, (gssize)out->len,
-                                    G_FILE_SET_CONTENTS_CONSISTENT, 0600,
-                                    error);
+    return lc_guarded_set_contents(self->path, out->str, (gssize)out->len,
+                                   0600, error);
 }
 
 /* Every entry of the sequence @parser read, into memory. */
@@ -264,10 +267,11 @@ lc_steer_journal_load(
     g_return_val_if_fail(LC_IS_STEER_JOURNAL(self), FALSE);
 
     if (self->path == NULL ||
-        !g_file_test(self->path, G_FILE_TEST_EXISTS))
+        !lc_guarded_exists(self->path))
         return TRUE;
 
-    if (!g_file_get_contents(self->path, &text, &length, error))
+    if (!lc_guarded_get_contents(self->path, LC_GUARDED_STORE_MAX, &text,
+                                 &length, error))
         return FALSE;
 
     parser = yaml_parser_new();
@@ -308,6 +312,7 @@ lc_steer_journal_record(
     g_autofree gchar *lines = NULL;
     SteerEntry *entry;
     FILE *file;
+    gint fd;
     gboolean ok;
 
     g_return_val_if_fail(LC_IS_STEER_JOURNAL(self), FALSE);
@@ -342,17 +347,20 @@ lc_steer_journal_record(
      * the file is untouched.  0600 because a session key names who was
      * talking to whom.
      */
-    file = g_fopen(self->path, "a");
+    fd = lc_guarded_open(self->path, O_WRONLY | O_CREAT | O_APPEND, 0600);
+    file = fd >= 0 ? fdopen(fd, "a") : NULL;
     if (file == NULL) {
         gint saved = errno;
 
+        if (fd >= 0)
+            close(fd);
         g_set_error(error, G_FILE_ERROR, g_file_error_from_errno(saved),
                     "could not open the steer journal %s: %s", self->path,
                     g_strerror(saved));
         return FALSE;
     }
 
-    (void)g_chmod(self->path, 0600);
+    (void)fchmod(fd, 0600);
 
     ok = fputs(lines, file) >= 0;
     ok = (fflush(file) == 0) && ok;

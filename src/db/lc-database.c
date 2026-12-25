@@ -717,6 +717,17 @@ lc_database_query_audit(
 /* Row type constructors / destructors                                */
 /* ================================================================= */
 
+gchar *
+lc_stored_session_id(const gchar *what, const gchar *id)
+{
+    if (id == NULL || id[0] == '\0' || ai_cli_session_id_is_valid(id))
+        return g_strdup(id);
+    g_warning("Session '%s': the stored AI session id is not one and was "
+              "dropped; the conversation starts fresh",
+              what != NULL ? what : "(none)");
+    return NULL;
+}
+
 LcDbSession *
 lc_db_session_new(
     const gchar *session_key,
@@ -731,7 +742,7 @@ lc_db_session_new(
 
     row = g_slice_new0(LcDbSession);
     row->session_key    = g_strdup(session_key);
-    row->ai_session_id  = g_strdup(ai_session_id);
+    row->ai_session_id  = lc_stored_session_id(session_key, ai_session_id);
     row->sender         = g_strdup(sender);
     row->channel        = g_strdup(channel);
     row->room           = g_strdup(room);
@@ -768,7 +779,7 @@ lc_db_archived_session_new(
 
     row = g_slice_new0(LcDbArchivedSession);
     row->key            = g_strdup(key);
-    row->ai_session_id  = g_strdup(ai_session_id);
+    row->ai_session_id  = lc_stored_session_id(key, ai_session_id);
     row->prompt_preview = g_strdup(prompt_preview);
     row->created_at     = created_at;
     row->closed_at      = closed_at;
@@ -804,7 +815,7 @@ lc_db_message_new(
     row = g_slice_new0(LcDbMessage);
     row->id             = g_strdup(id);
     row->session_key    = g_strdup(session_key);
-    row->ai_session_id  = g_strdup(ai_session_id);
+    row->ai_session_id  = lc_stored_session_id(session_key, ai_session_id);
     row->channel        = g_strdup(channel);
     row->room           = g_strdup(room);
     row->sender         = g_strdup(sender);

@@ -8,6 +8,7 @@
  */
 
 #include "libreclaw.h"
+#include "util/lc-guarded-file.h"
 #include "util/lc-source.h"
 #include "channel/lc-email-channel-private.h"
 #include "channel/lc-email-mime.h"
@@ -356,7 +357,7 @@ read_credentials_file(
         const gchar *u, *p;
 
         parser = yaml_parser_new();
-        if (!yaml_parser_load_from_file(parser, path, error))
+        if (!lc_guarded_yaml_load(parser, path, error))
             return FALSE;
 
         document = yaml_parser_dup_document(parser, 0);
@@ -391,15 +392,14 @@ read_credentials_file(
 
     /* JSON branch (legacy / default) */
     {
-        g_autoptr(GFile)      file     = NULL;
         g_autofree gchar     *contents = NULL;
         g_autoptr(JsonParser) parser   = NULL;
         JsonNode   *root;
         JsonObject *obj;
         const gchar *u, *p;
 
-        file = g_file_new_for_path(path);
-        if (!g_file_load_contents(file, NULL, &contents, NULL, NULL, error))
+        if (!lc_guarded_get_contents(path, LC_GUARDED_TEXT_MAX, &contents,
+                                     NULL, error))
             return FALSE;
 
         parser = json_parser_new();

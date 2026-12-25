@@ -8,6 +8,7 @@
  */
 
 #include "libreclaw.h"
+#include "util/lc-guarded-file.h"
 
 #include <string.h>
 
@@ -281,7 +282,8 @@ lc_skill_new_from_file(const gchar *filepath, GError **error)
 
     g_return_val_if_fail(filepath != NULL, NULL);
 
-    if (!g_file_get_contents(filepath, &contents, NULL, error))
+    if (!lc_guarded_get_contents(filepath, LC_GUARDED_TEXT_MAX, &contents, NULL,
+                                 error))
         return NULL;
 
     return lc_skill_new_from_string(contents, filepath, error);
