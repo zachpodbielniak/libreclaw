@@ -419,10 +419,11 @@ bind_text_or_null(sqlite3_stmt *stmt, gint idx, const gchar *value)
 /* Interface implementation: lifecycle                                */
 /* ================================================================= */
 
-static gboolean sqlite_add_text_column(sqlite3      *db,
-                                       const gchar  *table,
-                                       const gchar  *column,
-                                       GError      **error);
+static gboolean sqlite_add_column(sqlite3      *db,
+                                  const gchar  *table,
+                                  const gchar  *column,
+                                  const gchar  *definition,
+                                  GError      **error);
 static gboolean sqlite_table_has_column(sqlite3     *db,
                                         const gchar *table,
                                         const gchar *column);
@@ -474,6 +475,9 @@ sqlite_open(LcDatabase *base, const gchar *path, GError **error)
         return FALSE;
     }
 
+    /* Wait up to 5 seconds for another process, from the first statement */
+    sqlite3_busy_timeout(self->db, 5000);
+
     /* Enable WAL mode for concurrent readers */
     rc = sqlite3_exec(self->db, "PRAGMA journal_mode=WAL;", NULL, NULL, &errmsg);
     if (rc != SQLITE_OK) {
@@ -487,9 +491,6 @@ sqlite_open(LcDatabase *base, const gchar *path, GError **error)
         g_warning("Failed to set synchronous=NORMAL: %s", errmsg);
         sqlite3_free(errmsg);
     }
-
-    /* Set busy timeout to 5 seconds */
-    sqlite3_busy_timeout(self->db, 5000);
 
     /* Create schema */
     rc = sqlite3_exec(self->db, SCHEMA_SQL, NULL, NULL, &errmsg);
@@ -508,20 +509,9 @@ sqlite_open(LcDatabase *base, const gchar *path, GError **error)
      * has the table, so an old file is altered here.  NULL loads as
      * "now", not as the epoch.
      */
-    if (!sqlite_table_has_column(self->db, "sessions", "last_activity")) {
-        rc = sqlite3_exec(self->db,
-            "ALTER TABLE sessions ADD COLUMN last_activity INTEGER",
-            NULL, NULL, &errmsg);
-        if (rc != SQLITE_OK) {
-            g_set_error(error, LC_ERROR, LC_ERROR_CONFIG_IO,
-                        "Failed to add sessions.last_activity: %s",
-                        errmsg);
-            sqlite3_free(errmsg);
-            sqlite3_close(self->db);
-            self->db = NULL;
-            return FALSE;
-        }
-    }
+    if (!sqlite_add_column(self->db, "sessions", "last_activity", "INTEGER",
+                           error))
+        goto fail;
 
     /*
      * generation is the persist counter a save or a deactivation
@@ -529,38 +519,20 @@ sqlite_open(LcDatabase *base, const gchar *path, GError **error)
      * NULL is not a generation: the column is NOT NULL so a missing
      * value compares as 0, which is older than every real write.
      */
-    if (!sqlite_table_has_column(self->db, "sessions", "generation")) {
-        rc = sqlite3_exec(self->db,
-            "ALTER TABLE sessions ADD COLUMN generation "
-            "INTEGER NOT NULL DEFAULT 0",
-            NULL, NULL, &errmsg);
-        if (rc != SQLITE_OK) {
-            g_set_error(error, LC_ERROR, LC_ERROR_CONFIG_IO,
-                        "Failed to add sessions.generation: %s",
-                        errmsg);
-            sqlite3_free(errmsg);
-            sqlite3_close(self->db);
-            self->db = NULL;
-            return FALSE;
-        }
-    }
+    if (!sqlite_add_column(self->db, "sessions", "generation",
+                           "INTEGER NOT NULL DEFAULT 0", error))
+        goto fail;
 
     /* Whose the ids are: NULL in a row stored before 0.48.0. */
-    if (!sqlite_add_text_column(self->db, "sessions", "ai_logins", error) ||
-        !sqlite_add_text_column(self->db, "archived_sessions", "ai_logins",
-                                error)) {
-        sqlite3_close(self->db);
-        self->db = NULL;
-        return FALSE;
-    }
+    if (!sqlite_add_column(self->db, "sessions", "ai_logins", "TEXT", error) ||
+        !sqlite_add_column(self->db, "archived_sessions", "ai_logins", "TEXT",
+                           error))
+        goto fail;
 
     if (!sqlite_table_has_column(self->db, "token_usage",
                                  "provider_total_micros") &&
-        !sqlite_restate_token_usage_totals(self->db, error)) {
-        sqlite3_close(self->db);
-        self->db = NULL;
-        return FALSE;
-    }
+        !sqlite_restate_token_usage_totals(self->db, error))
+        goto fail;
 
     rc = sqlite3_exec(self->db,
         "CREATE INDEX IF NOT EXISTS idx_token_usage_provider_session "
@@ -578,6 +550,11 @@ sqlite_open(LcDatabase *base, const gchar *path, GError **error)
 
     g_info("SQLite database opened: %s", path);
     return TRUE;
+
+fail:
+    sqlite3_close(self->db);
+    self->db = NULL;
+    return FALSE;
 }
 
 static gboolean
@@ -630,12 +607,17 @@ sqlite_read_cli_sessions(sqlite3 *db)
     return cli_sessions;
 }
 
-/* A nullable text column a file made by an older version has not got. */
+/*
+ * A column a file made by an older version has not got.  Another process
+ * may be opening the same file and add it first: then it is there, and
+ * that is all that was wanted.
+ */
 static gboolean
-sqlite_add_text_column(
+sqlite_add_column(
     sqlite3     *db,
     const gchar *table,
     const gchar *column,
+    const gchar *definition,
     GError     **error
 ){
     g_autofree gchar *sql = NULL;
@@ -644,9 +626,15 @@ sqlite_add_text_column(
     if (sqlite_table_has_column(db, table, column))
         return TRUE;
 
-    sql = g_strdup_printf("ALTER TABLE %s ADD COLUMN %s TEXT", table, column);
+    sql = g_strdup_printf("ALTER TABLE %s ADD COLUMN %s %s", table, column,
+                          definition);
     if (sqlite3_exec(db, sql, NULL, NULL, &errmsg) == SQLITE_OK)
         return TRUE;
+
+    if (sqlite_table_has_column(db, table, column)) {
+        sqlite3_free(errmsg);
+        return TRUE;
+    }
 
     g_set_error(error, LC_ERROR, LC_ERROR_CONFIG_IO,
                 "Failed to add %s.%s: %s", table, column, errmsg);

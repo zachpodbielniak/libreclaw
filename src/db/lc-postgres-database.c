@@ -622,7 +622,8 @@ postgres_open(LcDatabase *base, const gchar *connstr, GError **error)
     if (PQntuples(res) == 0) {
         PQclear(res);
         res = PQexec(self->conn,
-            "ALTER TABLE sessions ADD COLUMN last_activity BIGINT");
+            "ALTER TABLE sessions ADD COLUMN IF NOT EXISTS "
+            "last_activity BIGINT");
         if (PQresultStatus(res) != PGRES_COMMAND_OK) {
             g_set_error(error, LC_ERROR, LC_ERROR_DATABASE,
                         "Failed to add sessions.last_activity: %s",
@@ -660,7 +661,7 @@ postgres_open(LcDatabase *base, const gchar *connstr, GError **error)
     if (PQntuples(res) == 0) {
         PQclear(res);
         res = PQexec(self->conn,
-            "ALTER TABLE sessions ADD COLUMN generation "
+            "ALTER TABLE sessions ADD COLUMN IF NOT EXISTS generation "
             "BIGINT NOT NULL DEFAULT 0");
         if (PQresultStatus(res) != PGRES_COMMAND_OK) {
             g_set_error(error, LC_ERROR, LC_ERROR_DATABASE,
