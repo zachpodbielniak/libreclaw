@@ -741,7 +741,7 @@ lc_database_query_audit(
 gchar *
 lc_stored_session_id(const gchar *what, const gchar *id)
 {
-    if (id == NULL || id[0] == '\0' || ai_cli_session_id_is_valid(id))
+    if (id == NULL || id[0] == '\0' || ai_cli_session_id_is_text(id))
         return g_strdup(id);
     g_warning("Session '%s': the stored AI session id is not one and was "
               "dropped; the conversation starts fresh",

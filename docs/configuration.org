@@ -648,14 +648,20 @@ Without =ai.confine_tools= the files are opened as before, links included, so a 
 
 *** Stored AI Session Ids
 
-(Since 0.48.0) The id a conversation resumes by is letters, digits, =-= and =_=, does not begin with =-=, and is at most 128 characters. An id in the session store that is anything else is dropped with a warning and that conversation starts fresh. The same names are asked of a model and an effort level before a CLI is started.
+(Since 0.48.0) The id a conversation resumes by is letters, digits, =-= and =_=, does not begin with =-=, and is at most 128 characters. An id in the session store that is anything else is dropped with a warning and that conversation starts fresh. An =acp= agent names its sessions as it likes and is given the name as JSON, so its ids are any text without control characters, up to 1024 bytes. The first rule is also asked of a model and an effort level before a CLI is started.
 
-An id is only ever given to the CLI type and login directory that issued it (since 0.48.0). Both are stored with it (=ai_logins=, a line per CLI: the id, the type, the directory), so:
+An id is only ever given to the CLI type and login directory that issued it (since 0.48.0). Both are stored with it (=ai_logins=, a line per CLI: the id, the type, the directory, and =?= when no turn has shown yet that the id is that login's, parted by tabs), so:
 
 - an agent moved to another =ai.provider= starts a new conversation there, and finds its old one again when it is moved back;
-- a message that asks for another CLI (=$OVERRIDE=, =!swap_model=, routing, a fallback) does not take the agent's own conversation away, also when it is the first one after a restart.
+- a message that asks for another CLI (=$OVERRIDE=, =!swap_model=, routing, a fallback) does not take the agent's own conversation away, also when it is the first one after a restart;
+- the CLI's own directory is one login, unnamed or spelled out (=ai.config_dir: ~/.claude=);
+- when the directory a stored id belongs to is no longer configured, it may have been renamed: the id is offered once to the login of the same CLI that is configured now. A CLI that knows it goes on with the conversation, one that does not starts a new one.
 
-An id stored by an older version has no type and is taken to be the configured =ai.provider='s. When the first turn on a stored id fails before the CLI has said anything, and not for a limit, a login or the network, the turn is run once more without the id, with a warning that names it. If that fails too the id is kept. Closing a conversation (=!new=) closes it for every CLI.
+A CLI that says it does not know the id is run once more without it, and the conversation starts fresh. The CLI must say so in words ai-glib knows. Any other failure is the turn's own: the turn fails and the id is kept, because the CLI may have acted before it failed.
+
+An id stored by an older version has no type and is taken to be the configured =ai.provider='s. Only for such an id is there a second guess: when its first turn is streamed (=ai.steps= or steering), shows no output and no tool, and ends with a plain error exit that names no other cause (an HTTP status, the API, the network, a limit, a login, a model), the turn is run once more without the id, with a warning that names it.
+
+When the second run fails too, the id is kept. Closing a conversation (=!new=) closes it for every CLI.
 
 *** Late turns (Since 0.30.15)
 Claude Code can end a turn -- write its =result= -- while a sub-agent or
@@ -1293,7 +1299,7 @@ sessions:
     created_at: 1740000000
     last_activity: 1740001000
     ai_logins: |            # since 0.48.0: whose the ids are
-      session-uuid-here claude-code
+      session-uuid-here	claude-code
   "cron::heartbeat":
     ai_session_id: "cron-session-uuid"
 

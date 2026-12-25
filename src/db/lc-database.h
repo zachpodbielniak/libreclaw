@@ -992,7 +992,8 @@ typedef struct {
     gint64  created_at;
     gint64  last_activity; /* unix seconds; 0 means the row has no clock */
     gchar  *ai_logins;     /* nullable: which CLI and login has which id of
-                            * the conversation, "ID CLI [DIRECTORY]" a line
+                            * the conversation, a line each: ID, CLI,
+                            * DIRECTORY and "?" for a guess, parted by tabs
                             * (Since 0.48.0) */
 } LcDbSession;
 

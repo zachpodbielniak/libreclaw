@@ -289,12 +289,17 @@ struct _LcSession
      */
     gchar               *unclaimed_id;
     gchar               *unclaimed_login;
-    GHashTable          *restored_ids;       /* set: out of the store, and no
-                                              * turn has been answered on it */
-    gboolean             turn_restored;      /* this turn resumes one of them */
-    gchar               *restored_id;        /* which; both are written before
+    gchar               *stored_login;       /* the login the store's own id
+                                              * was filed under */
+    GHashTable          *guessed_ids;        /* set: ids nobody has said are the
+                                              * login's they are tried on, and no
+                                              * turn has been answered on yet */
+    gboolean             turn_guessed;       /* this turn resumes one of them */
+    gchar               *guessed_id;         /* which; both are written before
                                               * the worker runs */
     gint                 turn_spoke;         /* atomic: the CLI said something */
+    gboolean             turn_streamed;      /* the worker's: its last run was
+                                              * one that shows what it does */
     gboolean             login_overridden;   /* a fallback's own login applies */
     gchar               *login_override;     /* its directory; NULL = CLI default */
     gchar               *login_override_type; /* the CLI type it is for */
@@ -949,12 +954,95 @@ session_config_dir_for(LcSession *self, const gchar *cli_type)
     return g_hash_table_lookup(self->config_dirs, cli_type);
 }
 
+/*
+ * @config_dir in its one spelling, and "" when it is where a CLI of
+ * @cli_type looks by itself: "ai.config_dir: ~/.claude" names the login an
+ * agent without one already has.  Links are not looked through.
+ */
+static gchar *
+session_canonical_config_dir(const gchar *cli_type, const gchar *config_dir)
+{
+    static const struct {
+        const gchar *cli_type;
+        const gchar *variable;
+        const gchar *directory;    /* in the home directory */
+    } defaults[] = {
+        { "claude-code", "CLAUDE_CONFIG_DIR", ".claude" },
+        { "claude-tmux", "CLAUDE_CONFIG_DIR", ".claude" },
+        { "codex-cli",   "CODEX_HOME",        ".codex" },
+        { "grok-build",  "GROK_HOME",         ".grok" }
+    };
+    g_autofree gchar *expanded = NULL;
+    g_autofree gchar *path = NULL;
+    guint i;
+
+    if (config_dir == NULL || *config_dir == '\0')
+        return g_strdup("");
+
+    if (config_dir[0] == '~' && (config_dir[1] == '/' || config_dir[1] == '\0'))
+        expanded = g_build_filename(g_get_home_dir(), config_dir + 1, NULL);
+    path = g_canonicalize_filename(expanded != NULL ? expanded : config_dir,
+                                   NULL);
+
+    for (i = 0; i < G_N_ELEMENTS(defaults); i++) {
+        g_autofree gchar *home = NULL;
+        g_autofree gchar *own = NULL;
+        const gchar *set;
+
+        if (g_strcmp0(cli_type, defaults[i].cli_type) != 0)
+            continue;
+        set = g_getenv(defaults[i].variable);
+        home = g_build_filename(g_get_home_dir(), defaults[i].directory, NULL);
+        own = g_canonicalize_filename((set != NULL && *set != '\0') ? set : home,
+                                      NULL);
+        if (g_str_equal(path, own))
+            return g_strdup("");
+    }
+
+    return g_steal_pointer(&path);
+}
+
 static gchar *
 session_login_key(const gchar *cli_type, const gchar *config_dir)
 {
-    return g_strdup_printf("%s\x1f%s",
-                           cli_type != NULL ? cli_type : "claude-code",
-                           config_dir != NULL ? config_dir : "");
+    const gchar *type = cli_type != NULL ? cli_type : "claude-code";
+    g_autofree gchar *dir = session_canonical_config_dir(type, config_dir);
+
+    return g_strdup_printf("%s\x1f%s", type, dir);
+}
+
+/* The CLI type of a login key. */
+static gchar *
+session_login_type(const gchar *login)
+{
+    return g_strndup(login, strcspn(login, "\x1f"));
+}
+
+gchar *
+lc_session_login_normalize(const gchar *login)
+{
+    g_autofree gchar *type = NULL;
+    const gchar *dir;
+
+    g_return_val_if_fail(login != NULL, NULL);
+
+    dir = strchr(login, '\x1f');
+    if (dir == NULL)
+        return g_strdup(login);
+    type = session_login_type(login);
+    return session_login_key(type, dir + 1);
+}
+
+/*
+ * Whether a CLI of @cli_type can have issued @id.  All but ACP take it as a
+ * word of their command line, and have ids that can be one; an ACP agent
+ * names its sessions as it likes and is given the name as JSON.
+ */
+static gboolean
+session_id_fits(const gchar *cli_type, const gchar *id)
+{
+    return g_strcmp0(cli_type, "acp") == 0 ? ai_cli_session_id_is_text(id)
+                                           : ai_cli_session_id_is_valid(id);
 }
 
 /*
@@ -1388,9 +1476,10 @@ lc_session_finalize(GObject *object)
     g_free(self->cli_type);
     g_free(self->client_login);
     g_clear_pointer(&self->session_ids, g_hash_table_unref);
-    g_clear_pointer(&self->restored_ids, g_hash_table_unref);
+    g_clear_pointer(&self->guessed_ids, g_hash_table_unref);
+    g_free(self->stored_login);
     g_free(self->unclaimed_id);
-    g_free(self->restored_id);
+    g_free(self->guessed_id);
     g_free(self->unclaimed_login);
     g_free(self->pending_logins);
     g_free(self->login_override);
@@ -1686,7 +1775,7 @@ lc_session_init(LcSession *self)
     self->last_provider_total_micros = -1;
     self->failover_index        = -1;
     self->cli_type              = g_strdup("claude-code");
-    self->restored_ids          = g_hash_table_new_full(g_str_hash,
+    self->guessed_ids          = g_hash_table_new_full(g_str_hash,
                                                         g_str_equal,
                                                         g_free, NULL);
     self->session_ids           = g_hash_table_new_full(g_str_hash,
@@ -2008,18 +2097,90 @@ session_steal_id(LcSession *self, const gchar *login)
     return id;
 }
 
+/* Whether a client of @login can still be built from the configuration. */
+static gboolean
+session_login_is_configured(LcSession *self, const gchar *login)
+{
+    g_autofree gchar *type = session_login_type(login);
+    g_autofree gchar *own = NULL;
+    g_autofree gchar *override = NULL;
+    guint n;
+    guint i;
+
+    own = session_login_key(type, self->config_dirs != NULL
+                                ? g_hash_table_lookup(self->config_dirs, type)
+                                : NULL);
+    if (g_str_equal(login, own))
+        return TRUE;
+
+    if (self->login_overridden) {
+        override = session_login_key(self->login_override_type,
+                                     self->login_override);
+        if (g_str_equal(login, override))
+            return TRUE;
+    }
+
+    n = self->failover != NULL ? lc_failover_get_n_entries(self->failover) : 0;
+    for (i = 0; i < n; i++) {
+        const LcFailoverEntry *entry = lc_failover_get_entry(self->failover, i);
+        g_autofree gchar *key = session_login_key(
+            lc_failover_entry_get_provider(entry),
+            lc_failover_entry_get_config_dir(entry));
+
+        if (g_str_equal(login, key))
+            return TRUE;
+    }
+    return FALSE;
+}
+
+/*
+ * The client's login has no part of the conversation.  One of the same CLI
+ * that nothing configures any more may be this one before its directory was
+ * renamed, and then the CLI knows the id: it is asked, by being given it.
+ * The one the store's own id was filed under, else the only one.  It stays
+ * filed there: a CLI that does not know it starts afresh, has an id of its
+ * own from then on, and is not asked again.
+ */
+static const gchar *
+session_renamed_id(LcSession *self)
+{
+    g_autofree gchar *type = NULL;
+    const gchar *found = NULL;
+    GHashTableIter iter;
+    gpointer key;
+    gpointer id;
+    guint n = 0;
+
+    if (self->client_login == NULL)
+        return NULL;
+    type = session_login_type(self->client_login);
+
+    g_hash_table_iter_init(&iter, self->session_ids);
+    while (g_hash_table_iter_next(&iter, &key, &id)) {
+        g_autofree gchar *of = session_login_type(key);
+
+        if (!g_str_equal(of, type) || session_login_is_configured(self, key))
+            continue;
+        if (g_strcmp0(key, self->stored_login) == 0)
+            return id;
+        found = id;
+        n++;
+    }
+    return n == 1 ? found : NULL;
+}
+
 /*
  * The turn about to start has its client: what the session has of the
- * conversation on that login goes on it, and whether it comes out of the
- * store is noted for the worker.  A fork's seed goes over it later.
+ * conversation on that login goes on it, and whether that is a guess is
+ * noted for the worker.  A fork's seed goes over it later.
  */
 static void
 session_claim_id(LcSession *self)
 {
     const gchar *id;
 
-    g_clear_pointer(&self->restored_id, g_free);
-    self->turn_restored = FALSE;
+    g_clear_pointer(&self->guessed_id, g_free);
+    self->turn_guessed = FALSE;
     g_atomic_int_set(&self->turn_spoke, 0);
     if (self->ai_client == NULL)
         return;
@@ -2028,14 +2189,19 @@ session_claim_id(LcSession *self)
     if ((id == NULL || *id == '\0') && !self->fork_in_flight) {
         g_autofree gchar *own = session_steal_id(self, self->client_login);
 
+        if (own == NULL && self->fork_login == NULL) {
+            own = g_strdup(session_renamed_id(self));
+            if (own != NULL)
+                g_hash_table_add(self->guessed_ids, g_strdup(own));
+        }
         if (own != NULL)
             ai_cli_client_set_session_id(self->ai_client, own);
         id = ai_cli_client_get_session_id(self->ai_client);
     }
 
-    if (id != NULL && g_hash_table_contains(self->restored_ids, id)) {
-        self->turn_restored = TRUE;
-        self->restored_id = g_strdup(id);
+    if (id != NULL && g_hash_table_contains(self->guessed_ids, id)) {
+        self->turn_guessed = TRUE;
+        self->guessed_id = g_strdup(id);
     }
 }
 
@@ -2217,18 +2383,36 @@ lc_session_swap_cli_client(
 
 /*
  * Whether a CLI that failed so may have refused the session it was told to
- * resume.  Not what names another cause: a limit, a login, a missing
- * program, a model, the network, a stop.
+ * resume, in words nobody knows.  A refusal is the CLI's own plain exit; a
+ * signal, a shell's 126 and up, and words that name another cause -- an
+ * HTTP status, the API, the network, a limit, a login, a model -- are not
+ * one.  When in doubt it is not: a wrong yes ends a conversation, a wrong
+ * no fails a turn.
  */
 static gboolean
 error_may_be_the_id(const GError *error)
 {
-    return g_error_matches(error, AI_ERROR, AI_ERROR_CLI_EXECUTION) ||
-           g_error_matches(error, AI_ERROR, AI_ERROR_CLI_PARSE_ERROR) ||
-           g_error_matches(error, AI_ERROR, AI_ERROR_INVALID_REQUEST) ||
-           g_error_matches(error, AI_ERROR, AI_ERROR_INVALID_RESPONSE) ||
-           g_error_matches(error, AI_ERROR, AI_ERROR_SESSION_NOT_FOUND) ||
-           g_error_matches(error, AI_ERROR, AI_ERROR_UNKNOWN);
+    static const gchar other[] =
+        "\\b[45][0-9][0-9]\\b|\\bapi\\b|server|service|network|connect|socket|"
+        "tim(ed|e)[ -]?out|\\bdns\\b|\\btls\\b|\\bssl\\b|certificate|proxy|"
+        "limit|quota|credit|billing|overload|unavailable|capacity|"
+        "auth|log(ged)? ?(in|out)|sign ?in|credential|permission|forbidden|"
+        "denied|token|model|kill|signal|crash|abort|panic|segmentation|"
+        "dumped|memory";
+    const gchar *at;
+    gint64 status;
+
+    if (!g_error_matches(error, AI_ERROR, AI_ERROR_CLI_EXECUTION))
+        return FALSE;
+
+    at = strstr(error->message, "(exit ");
+    if (at == NULL)
+        return FALSE;
+    status = g_ascii_strtoll(at + strlen("(exit "), NULL, 10);
+    if (status < 1 || status > 125)
+        return FALSE;
+
+    return !g_regex_match_simple(other, error->message, G_REGEX_CASELESS, 0);
 }
 
 /*
@@ -2597,9 +2781,10 @@ on_ai_event(AiEventSource *source, AiEvent *event, gpointer user_data)
     if (event == NULL)
         return;
 
+    /* All but the frame a run comes in: a kind added later counts. */
     kind = ai_event_get_kind(event);
-    if (kind == AI_EVENT_TEXT_DELTA || kind == AI_EVENT_THINKING_DELTA ||
-        kind == AI_EVENT_TOOL_STARTED)
+    if (kind != AI_EVENT_STREAM_START && kind != AI_EVENT_STREAM_END &&
+        kind != AI_EVENT_ERROR)
         g_atomic_int_set(&self->turn_spoke, 1);
     if (!self->steps_enabled)
         return;
@@ -2881,7 +3066,8 @@ session_run_client(
     }
     g_mutex_unlock(&self->step_lock);
 
-    if (!streaming || !AI_IS_STREAMABLE(client))
+    self->turn_streamed = streaming && AI_IS_STREAMABLE(client);
+    if (!self->turn_streamed)
         return ai_cli_client_chat_sync(client, messages, cancellable, error);
 
     context = g_main_context_new();
@@ -3758,6 +3944,9 @@ process_message_thread_func(
     if (response == NULL &&
         g_error_matches(error, AI_ERROR, AI_ERROR_SESSION_NOT_FOUND))
     {
+        g_autofree gchar *id = g_strdup(
+            ai_cli_client_get_session_id(cli_client));
+
         g_warning("Session '%s': stale session ID, retrying as new session "
                   "(%s)", self->session_key, error->message);
         g_clear_error(&error);
@@ -3777,16 +3966,22 @@ process_message_thread_func(
             cancellable,
             &error
         );
+        /* Nothing has taken its place, and a directory that is not there
+         * now may be there again. */
+        if (response == NULL && id != NULL)
+            ai_cli_client_set_session_id(cli_client, id);
     }
 
     /*
-     * The first turn on an id out of the store, ended before the CLI said
-     * anything: the id may be another CLI's (a store older than the logins
-     * names none), and no list of phrases covers every way of saying so.
-     * Once more without it.  When that fails too the id was not what is
+     * An id tried on a login nobody has said it is of -- a store older than
+     * the logins names none -- and refused in words that are on no list.
+     * Once more without it, and only when the run is known to have done
+     * nothing: it was streamed and showed nothing.  A run that is not
+     * streamed may have acted and then failed, and a second one would do
+     * the same work again.  When that fails too the id was not what is
      * wrong, and it is put back.
      */
-    if (response == NULL && self->turn_restored &&
+    else if (response == NULL && self->turn_guessed && self->turn_streamed &&
         !g_atomic_int_get(&self->turn_spoke) &&
         error_may_be_the_id(error) &&
         ai_cli_client_get_session_id(cli_client) != NULL)
@@ -4985,8 +5180,8 @@ session_end_turn(LcSession *self, TurnEnd *end)
     session_note_refusal(self, result, FALSE);
 
     /* Answered on the id out of the store, or on the one begun instead. */
-    if (self->turn_restored && self->last_turn_answered)
-        g_hash_table_remove(self->restored_ids, self->restored_id);
+    if (self->turn_guessed && self->last_turn_answered)
+        g_hash_table_remove(self->guessed_ids, self->guessed_id);
 
     /*
      * The per-turn record (Since 0.31.0): an answered turn, for a
@@ -6083,21 +6278,30 @@ lc_session_get_persistent_session_id(LcSession *self)
     return session_stored_id(self, &login);
 }
 
-/* One line of LcDbSession.ai_logins: "ID CLI [DIRECTORY]" */
+/*
+ * One line of LcDbSession.ai_logins, its fields parted by tabs, which no id
+ * has: ID, CLI, DIRECTORY (empty for the CLI's own), and "?" when no turn
+ * has shown that the id is that login's.
+ */
 static void
-session_append_login(GString *out, const gchar *id, const gchar *login)
+session_append_login(LcSession *self, GString *out, const gchar *id,
+                     const gchar *login)
 {
+    gboolean guessed;
     const gchar *dir;
 
     if (id == NULL || *id == '\0' || login == NULL ||
-        strchr(login, '\n') != NULL)
+        strpbrk(login, "\n\t") != NULL)
         return;
 
     dir = strchr(login, '\x1f');
     g_return_if_fail(dir != NULL);
-    g_string_append_printf(out, "%s %.*s", id, (gint)(dir - login), login);
-    if (dir[1] != '\0')
-        g_string_append_printf(out, " %s", dir + 1);
+    guessed = g_hash_table_contains(self->guessed_ids, id);
+    g_string_append_printf(out, "%s\t%.*s", id, (gint)(dir - login), login);
+    if (dir[1] != '\0' || guessed)
+        g_string_append_printf(out, "\t%s", dir + 1);
+    if (guessed)
+        g_string_append(out, "\t?");
     g_string_append_c(out, '\n');
 }
 
@@ -6114,10 +6318,10 @@ lc_session_dup_logins(LcSession *self)
     g_return_val_if_fail(LC_IS_SESSION(self), NULL);
 
     id = session_stored_id(self, &login);
-    session_append_login(out, id, login);
+    session_append_login(self, out, id, login);
     if (g_strcmp0(login, self->client_login) != 0 &&
         self->unclaimed_id == NULL)
-        session_append_login(out, lc_session_get_ai_session_id(self),
+        session_append_login(self, out, lc_session_get_ai_session_id(self),
                              self->client_login);
 
     g_hash_table_iter_init(&iter, self->session_ids);
@@ -6125,7 +6329,7 @@ lc_session_dup_logins(LcSession *self)
         if (g_strcmp0(key, login) != 0 &&
             (g_strcmp0(key, self->client_login) != 0 ||
              self->unclaimed_id != NULL))
-            session_append_login(out, value, key);
+            session_append_login(self, out, value, key);
     }
 
     if (out->len == 0)
@@ -6162,7 +6366,8 @@ lc_session_set_ai_session_id(
     /* None: the conversation is over, on every CLI that has a part of it. */
     if (session_id == NULL || *session_id == '\0') {
         g_hash_table_remove_all(self->session_ids);
-        g_hash_table_remove_all(self->restored_ids);
+        g_hash_table_remove_all(self->guessed_ids);
+        g_clear_pointer(&self->stored_login, g_free);
     }
     if (self->ai_client == NULL)
         return;
@@ -6170,7 +6375,10 @@ lc_session_set_ai_session_id(
     ai_cli_client_set_session_id(self->ai_client, session_id);
 }
 
-/* What the store says of whose @logins are: every line that can be read. */
+/*
+ * What the store says of whose @logins are: every line that can be read.
+ * An @id of no line, or of one that says so, is tried as a guess.
+ */
 static void
 session_take_logins(LcSession *self, const gchar *id, const gchar *logins)
 {
@@ -6178,7 +6386,7 @@ session_take_logins(LcSession *self, const gchar *id, const gchar *logins)
     guint i;
 
     for (i = 0; lines[i] != NULL; i++) {
-        g_auto(GStrv) word = g_strsplit(lines[i], " ", 3);
+        g_auto(GStrv) word = g_strsplit(lines[i], "\t", 4);
         g_autofree gchar *login = NULL;
         g_autofree gchar *sid = NULL;
 
@@ -6186,17 +6394,21 @@ session_take_logins(LcSession *self, const gchar *id, const gchar *logins)
             continue;
         /* The store may be a file the agent writes: as any stored id. */
         sid = lc_stored_session_id(self->session_key, word[0]);
-        if (sid == NULL || *sid == '\0')
+        if (sid == NULL || !session_id_fits(word[1], sid))
             continue;
 
         login = session_login_key(word[1], word[2]);
-        g_hash_table_add(self->restored_ids, g_strdup(sid));
+        if (word[2] != NULL && g_strcmp0(word[3], "?") == 0)
+            g_hash_table_add(self->guessed_ids, g_strdup(sid));
         if (g_strcmp0(sid, id) == 0 && self->unclaimed_login == NULL)
             self->unclaimed_login = g_steal_pointer(&login);
         else
             g_hash_table_replace(self->session_ids, g_steal_pointer(&login),
                                  g_steal_pointer(&sid));
     }
+
+    if (self->unclaimed_login == NULL)
+        g_hash_table_add(self->guessed_ids, g_strdup(id));
 }
 
 void
@@ -6220,7 +6432,6 @@ lc_session_restore_ai_session_id(
         return;
 
     self->unclaimed_id = g_strdup(session_id);
-    g_hash_table_add(self->restored_ids, g_strdup(session_id));
     session_take_logins(self, session_id, logins);
 }
 
@@ -6248,7 +6459,7 @@ lc_session_resume_ai_session_id(LcSession *self, const gchar *session_id)
     if (self->ai_client != NULL)
         ai_cli_client_set_session_id(self->ai_client, NULL);
     self->unclaimed_id = g_strdup(session_id);
-    g_hash_table_add(self->restored_ids, g_strdup(session_id));
+    g_hash_table_add(self->guessed_ids, g_strdup(session_id));
 }
 
 /*
@@ -6263,8 +6474,21 @@ lc_session_settle_restored(LcSession *self)
     if (self->unclaimed_id == NULL || self->turn_running)
         return;
 
-    if (self->unclaimed_login == NULL)
+    if (self->unclaimed_login == NULL) {
+        g_autofree gchar *type = NULL;
+
         self->unclaimed_login = g_strdup(self->client_login);
+        type = session_login_type(self->client_login);
+        if (!session_id_fits(type, self->unclaimed_id)) {
+            g_warning("Session '%s': the stored AI session id is not one of "
+                      "%s and was dropped; the conversation starts fresh",
+                      self->session_key, type);
+            g_clear_pointer(&self->unclaimed_id, g_free);
+            g_clear_pointer(&self->unclaimed_login, g_free);
+            return;
+        }
+    }
+    g_set_str(&self->stored_login, self->unclaimed_login);
     g_hash_table_replace(self->session_ids,
                          g_steal_pointer(&self->unclaimed_login),
                          g_steal_pointer(&self->unclaimed_id));
@@ -6693,8 +6917,9 @@ lc_session_set_fork_seed(LcSession   *self,
     g_return_if_fail(login != NULL);
     g_return_if_fail(ai_cli_session_id_is_valid(cli_session_id));
 
+    /* A record older than the one spelling may have another. */
     g_free(self->fork_login);
-    self->fork_login = g_strdup(login);
+    self->fork_login = lc_session_login_normalize(login);
     g_free(self->fork_session_id);
     self->fork_session_id = g_strdup(cli_session_id);
 }

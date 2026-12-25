@@ -8,7 +8,8 @@
  * CLI took the first turn: an agent moved to another provider failed every
  * turn on it, and one message to another CLI took it away from the agent's
  * own.  Each CLI here is a stand-in that logs its argv, refuses an id that
- * is not its own in words nobody knows, and answers as itself.
+ * is not its own in words nobody knows, and answers as itself.  A line of
+ * its log is a run, and with that whatever a run does.
  */
 
 #include "libreclaw.h"
@@ -18,8 +19,9 @@
 #include <string.h>
 
 /* %1: the directory, %2: the CLI's name, %3 and %4: its answer around the
- * id.  A run with $d/broken fails whatever it is given; "$d/late" makes a
- * refused run say something first. */
+ * id.  A run with $d/broken does that first, whatever it is given; "$d/late"
+ * makes a refused run say something first.  An id "gone" is refused as claude
+ * refuses one it does not have. */
 #define FAKE_CLI \
     "#!/bin/sh\n" \
     "d='%s'; me=%s\n" \
@@ -27,7 +29,9 @@
     "cat > /dev/null\n" \
     "id=\n" \
     "for a in \"$@\"; do case \"$a\" in --resume=*) id=\"${a#--resume=}\" ;; esac; done\n" \
-    "[ -e \"$d/broken\" ] && { echo 'the disk is on fire' >&2; exit 1; }\n" \
+    "[ -e \"$d/broken\" ] && . \"$d/broken\"\n" \
+    "[ \"$id\" = gone ] && {\n" \
+    "  echo 'No conversation found with session ID: gone' >&2; exit 1; }\n" \
     "case \"$id\" in ''|$me-*) ;; *)\n" \
     "  [ -e \"$d/late\" ] && echo '{\"type\":\"assistant\",\"message\":" \
         "{\"content\":[{\"type\":\"text\",\"text\":\"working\"}]}}'\n" \
@@ -96,13 +100,16 @@ fx_close(Fx *fx, gconstpointer data)
     g_free(fx->dir);
 }
 
+#define ON_FIRE "echo 'the disk is on fire' >&2; exit 1\n"
+
+/* @text: what the file has, or NULL for no file. */
 static void
-fx_touch(Fx *fx, const gchar *name, gboolean there)
+fx_put(Fx *fx, const gchar *name, const gchar *text)
 {
     g_autofree gchar *path = g_build_filename(fx->dir, name, NULL);
 
-    if (there)
-        g_assert_true(g_file_set_contents(path, "", 0, NULL));
+    if (text != NULL)
+        g_assert_true(g_file_set_contents(path, text, -1, NULL));
     else
         g_assert_cmpint(g_unlink(path), ==, 0);
 }
@@ -190,7 +197,7 @@ test_provider_change(Fx *fx, gconstpointer data)
 
     (void)data;
     lc_session_restore_ai_session_id(fx->session, "claude-1",
-                                     "claude-1 claude-code\n");
+                                     "claude-1\tclaude-code\n");
     g_assert_cmpstr(lc_session_get_ai_session_id(fx->session), ==, "claude-1");
     first = turn(fx, GROK, NULL, "grok", TRUE);
     g_assert_cmpuint(runs(first), ==, 1);
@@ -200,7 +207,7 @@ test_provider_change(Fx *fx, gconstpointer data)
 
     /* What the first provider has is still there, and stored. */
     logins = lc_session_dup_logins(fx->session);
-    g_assert_cmpstr(logins, ==, "grok-new grok-build\nclaude-1 claude-code\n");
+    g_assert_cmpstr(logins, ==, "grok-new\tgrok-build\nclaude-1\tclaude-code\n");
     back = turn(fx, CLAUDE, NULL, "claude", TRUE);
     g_assert_nonnull(strstr(back, "--resume=claude-1 "));
 }
@@ -243,6 +250,7 @@ test_wrong_guess(Fx *fx, gconstpointer data)
     g_autofree gchar *second = NULL;
 
     (void)data;
+    lc_session_set_steps_enabled(fx->session, TRUE);
     lc_session_restore_ai_session_id(fx->session, "claude-1", NULL);
     first = turn(fx, GROK, NULL, "grok", TRUE);
     g_assert_cmpuint(runs(first), ==, 2);
@@ -258,23 +266,210 @@ test_not_the_id(Fx *fx, gconstpointer data)
 {
     g_autofree gchar *failed = NULL;
     g_autofree gchar *after = NULL;
+    g_autofree gchar *logins = NULL;
 
     (void)data;
+    lc_session_set_steps_enabled(fx->session, TRUE);
     lc_session_restore_ai_session_id(fx->session, "claude-1", NULL);
-    fx_touch(fx, "broken", TRUE);
+    fx_put(fx, "broken", ON_FIRE);
     failed = turn(fx, CLAUDE, NULL, "claude", FALSE);
     g_assert_cmpuint(runs(failed), ==, 2);
     g_assert_cmpstr(lc_session_get_ai_session_id(fx->session), ==, "claude-1");
 
-    fx_touch(fx, "broken", FALSE);
+    /* Stored as the guess it still is. */
+    logins = lc_session_dup_logins(fx->session);
+    g_assert_cmpstr(logins, ==, "claude-1\tclaude-code\t\t?\n");
+    g_object_unref(fx->session);
+    fx->session = fx_session(fx);
+    lc_session_set_steps_enabled(fx->session, TRUE);
+    lc_session_restore_ai_session_id(fx->session, "claude-1", logins);
+    g_free(failed);
+    failed = turn(fx, CLAUDE, NULL, "claude", FALSE);
+    g_assert_cmpuint(runs(failed), ==, 2);
+
+    fx_put(fx, "broken", NULL);
     after = turn(fx, CLAUDE, NULL, "claude", TRUE);
     g_assert_nonnull(strstr(after, "--resume=claude-1 "));
 
     /* It answered on it: from here on a failure is a failure. */
-    fx_touch(fx, "broken", TRUE);
+    g_free(logins);
+    logins = lc_session_dup_logins(fx->session);
+    g_assert_cmpstr(logins, ==, "claude-1\tclaude-code\n");
+    fx_put(fx, "broken", ON_FIRE);
     g_free(failed);
     failed = turn(fx, CLAUDE, NULL, "claude", FALSE);
     g_assert_cmpuint(runs(failed), ==, 1);
+}
+
+/*
+ * Every other way to fail is the turn's and not the id's: it runs once --
+ * it may have acted -- and the conversation goes on in the next one.
+ */
+static const struct {
+    const gchar *name;
+    const gchar *cli;         /* the type */
+    gboolean     steps;       /* streamed */
+    const gchar *logins;      /* NULL: an older store */
+    const gchar *how;
+} failures[] = {
+    { "plain/exit", "claude-code", FALSE, NULL, ON_FIRE },
+    { "plain/killed", "claude-code", FALSE, NULL, "kill -9 $$\n" },
+    { "plain/500", "claude-code", FALSE, NULL,
+      "echo 'API Error: 500 internal' >&2; exit 1\n" },
+    { "plain/grok-400", "grok-build", FALSE, NULL,
+      "echo 'status 400 Bad Request' >&2; exit 1\n" },
+    { "streamed/killed", "claude-code", TRUE, NULL, "kill -9 $$\n" },
+    { "streamed/shell-status", "claude-code", TRUE, NULL,
+      "echo 'words' >&2; exit 137\n" },
+    { "streamed/500", "claude-code", TRUE, NULL,
+      "echo 'API Error: 500 internal' >&2; exit 1\n" },
+    { "streamed/grok-400", "grok-build", TRUE, NULL,
+      "echo 'status 400 Bad Request' >&2; exit 1\n" },
+    { "streamed/network", "claude-code", TRUE, NULL,
+      "echo 'Connection refused' >&2; exit 1\n" },
+    { "streamed/login", "claude-code", TRUE, NULL,
+      "echo 'Please log in again' >&2; exit 1\n" },
+    { "streamed/known-login", "claude-code", TRUE, "own-1\tclaude-code\n",
+      ON_FIRE },
+    { "plain/known-login", "claude-code", FALSE, "own-1\tclaude-code\n",
+      ON_FIRE }
+};
+
+static void
+test_failure(Fx *fx, gconstpointer data)
+{
+    guint i = GPOINTER_TO_UINT(data);
+    const gchar *cli = g_str_equal(failures[i].cli, "claude-code") ? "claude"
+                                                                   : "grok";
+    g_autofree gchar *id = g_strconcat(cli, "-1", NULL);
+    g_autofree gchar *resume = g_strdup_printf("--resume=%s ", id);
+    g_autofree gchar *logins = NULL;
+    g_autofree gchar *failed = NULL;
+    g_autofree gchar *after = NULL;
+
+    if (failures[i].logins != NULL)
+        logins = g_strdup_printf("%s\t%s\n", id, failures[i].cli);
+    lc_session_set_steps_enabled(fx->session, failures[i].steps);
+    lc_session_restore_ai_session_id(fx->session, id, logins);
+    fx_put(fx, "broken", failures[i].how);
+    failed = turn(fx, failures[i].cli, NULL, cli, FALSE);
+    g_assert_cmpuint(runs(failed), ==, 1);
+    g_assert_cmpstr(lc_session_get_ai_session_id(fx->session), ==, id);
+
+    fx_put(fx, "broken", NULL);
+    after = turn(fx, failures[i].cli, NULL, cli, TRUE);
+    g_assert_cmpuint(runs(after), ==, 1);
+    g_assert_nonnull(strstr(after, resume));
+}
+
+/* A refusal in words that are known starts afresh, streamed or not, and an
+ * id nothing has replaced stays. */
+static void
+test_known_refusal(Fx *fx, gconstpointer data)
+{
+    g_autofree gchar *failed = NULL;
+    g_autofree gchar *after = NULL;
+
+    lc_session_set_steps_enabled(fx->session, data != NULL);
+    lc_session_restore_ai_session_id(fx->session, "gone",
+                                     "gone\tclaude-code\n");
+    fx_put(fx, "broken", "[ -n \"$id\" ] || { echo 'API Error: 500' >&2; exit 1; }\n");
+    failed = turn(fx, CLAUDE, NULL, "claude", FALSE);
+    g_assert_cmpuint(runs(failed), ==, 2);
+    g_assert_cmpstr(lc_session_get_ai_session_id(fx->session), ==, "gone");
+
+    fx_put(fx, "broken", NULL);
+    after = turn(fx, CLAUDE, NULL, "claude", TRUE);
+    g_assert_cmpuint(runs(after), ==, 2);
+    g_assert_cmpstr(lc_session_get_ai_session_id(fx->session), ==, "claude-new");
+}
+
+/* The CLI's own directory, unnamed and spelled out, is one login. */
+static void
+test_default_dir(Fx *fx, gconstpointer data)
+{
+    static const gchar * const spelled[] = {
+        "~/.claude", "~/.claude/", "~/x/../.claude" };
+    g_autofree gchar *plain = lc_session_login_key(CLAUDE, NULL);
+    g_autofree gchar *grok = lc_session_login_key(GROK, "~/.grok");
+    g_autofree gchar *grok_plain = lc_session_login_key(GROK, NULL);
+    g_autofree gchar *other = lc_session_login_key(CLAUDE, "/acct/a/");
+    g_autofree gchar *own = NULL;
+    g_autofree gchar *full = g_build_filename(g_get_home_dir(), ".claude", NULL);
+    g_autofree gchar *raw = g_strdup_printf("claude-code\x1f%s", full);
+    g_autofree gchar *normal = lc_session_login_normalize(raw);
+    guint i;
+
+    (void)data;
+    for (i = 0; i < G_N_ELEMENTS(spelled); i++) {
+        g_autofree gchar *key = lc_session_login_key(CLAUDE, spelled[i]);
+
+        g_assert_cmpstr(key, ==, plain);
+    }
+    g_assert_cmpstr(normal, ==, plain);
+    g_assert_cmpstr(grok, ==, grok_plain);
+    g_assert_cmpstr(other, ==, "claude-code\x1f/acct/a");
+
+    lc_session_restore_ai_session_id(fx->session, "claude-1",
+                                     "claude-1\tclaude-code\n");
+    lc_session_set_config_dir(fx->session, CLAUDE, full);
+    own = turn(fx, CLAUDE, NULL, "claude", TRUE);
+    g_assert_cmpuint(runs(own), ==, 1);
+    g_assert_nonnull(strstr(own, "--resume=claude-1 "));
+}
+
+/*
+ * The directory of the stored login is no longer configured: the CLI is
+ * asked about the id once.  It knows it, or it does not (@data).
+ */
+static void
+test_renamed_dir(Fx *fx, gconstpointer data)
+{
+    const gchar *id = data;
+    gboolean known = g_str_equal(id, "claude-1");
+    g_autofree gchar *line = g_strdup_printf("%s\tclaude-code\t/acct/old\n", id);
+    g_autofree gchar *resume = g_strdup_printf("--resume=%s ", id);
+    g_autofree gchar *first = NULL;
+    g_autofree gchar *second = NULL;
+    g_autofree gchar *logins = NULL;
+
+    lc_session_restore_ai_session_id(fx->session, id, line);
+    lc_session_set_config_dir(fx->session, CLAUDE, fx->dir);
+    first = turn(fx, CLAUDE, NULL, "claude", TRUE);
+    g_assert_cmpuint(runs(first), ==, known ? 1 : 2);
+    g_assert_nonnull(strstr(first, resume));
+
+    second = turn(fx, CLAUDE, NULL, "claude", TRUE);
+    g_assert_cmpuint(runs(second), ==, 1);
+    g_assert_nonnull(strstr(second, known ? resume : "--resume=claude-new "));
+
+    /* What the old one has is still filed there. */
+    logins = lc_session_dup_logins(fx->session);
+    g_assert_nonnull(strstr(logins, "claude-code\t/acct/old"));
+}
+
+/* A login that is still somebody's is no renamed one: another CLI's, or a
+ * fallback's. */
+static void
+test_other_login(Fx *fx, gconstpointer data)
+{
+    LcFailoverEntry *own = lc_failover_entry_new(CLAUDE, "sonnet", NULL, FALSE);
+    LcFailoverEntry *other = lc_failover_entry_new(GROK, "m", "/acct/g", FALSE);
+    g_autoptr(LcFailover) failover = lc_failover_new(own);
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *log = NULL;
+
+    (void)data;
+    g_assert_true(lc_failover_add_fallback(failover, other, &error));
+    g_assert_no_error(error);
+    lc_failover_entry_free(own);
+    lc_failover_entry_free(other);
+    lc_session_set_failover(fx->session, failover);
+    lc_session_restore_ai_session_id(fx->session, "x",
+        "x\topencode\t/acct/o\ngrok-1\tgrok-build\t/acct/g\n");
+    log = turn(fx, GROK, NULL, "grok", TRUE);
+    g_assert_cmpuint(runs(log), ==, 1);
+    g_assert_null(strstr(log, "--resume"));
 }
 
 /* It had begun its work: a second run would do that work twice. */
@@ -286,7 +481,7 @@ test_after_output(Fx *fx, gconstpointer data)
     (void)data;
     lc_session_set_steps_enabled(fx->session, TRUE);
     lc_session_restore_ai_session_id(fx->session, "grok-1", NULL);
-    fx_touch(fx, "late", TRUE);
+    fx_put(fx, "late", "");
     log = turn(fx, CLAUDE, NULL, "claude", FALSE);
     g_assert_cmpuint(runs(log), ==, 1);
 }
@@ -315,14 +510,14 @@ test_resume(Fx *fx, gconstpointer data)
 
     (void)data;
     lc_session_restore_ai_session_id(fx->session, "claude-1",
-        "claude-1 claude-code /a dir\ngrok-1 grok-build\n");
+        "claude-1\tclaude-code\t/a dir\ngrok-1\tgrok-build\n");
     lc_session_resume_ai_session_id(fx->session, "grok-1");
     g_assert_cmpstr(lc_session_get_ai_session_id(fx->session), ==, "claude-1");
     lc_session_resume_ai_session_id(fx->session, "claude-2");
     g_assert_cmpstr(lc_session_get_ai_session_id(fx->session), ==, "claude-2");
     logins = lc_session_dup_logins(fx->session);
-    g_assert_nonnull(strstr(logins, "claude-1 claude-code /a dir\n"));
-    g_assert_nonnull(strstr(logins, "grok-1 grok-build\n"));
+    g_assert_nonnull(strstr(logins, "claude-1\tclaude-code\t/a dir\n"));
+    g_assert_nonnull(strstr(logins, "grok-1\tgrok-build\n"));
 }
 
 /* What each store keeps, the archive and an old database included. */
@@ -330,7 +525,7 @@ static void
 test_stores(Fx *fx, gconstpointer data)
 {
     gboolean use_db = data != NULL;
-    const gchar *logins = "grok-1 grok-build /a dir\nclaude-1 claude-code\n";
+    const gchar *logins = "grok-1\tgrok-build\t/a dir\nclaude-1\tclaude-code\n";
     g_autofree gchar *path = g_build_filename(fx->dir, "s.db", NULL);
     g_autoptr(GError) error = NULL;
     guint round;
@@ -396,19 +591,57 @@ test_stores(Fx *fx, gconstpointer data)
     }
 }
 
+/* An ACP agent's id is any text; the same one is no other CLI's. */
+static void
+test_acp_id(Fx *fx, gconstpointer data)
+{
+    g_autofree gchar *kept = NULL;
+    g_autofree gchar *dropped = NULL;
+
+    (void)data;
+    lc_session_restore_ai_session_id(fx->session, "one/two three",
+                                     "one/two three\tacp\n");
+    lc_session_settle_restored(fx->session);
+    kept = lc_session_dup_logins(fx->session);
+    g_assert_cmpstr(kept, ==, "one/two three\tacp\n");
+
+    lc_session_restore_ai_session_id(fx->session, "--planted x",
+                                     "--planted x\tclaude-code\n");
+    lc_session_settle_restored(fx->session);
+    dropped = lc_session_dup_logins(fx->session);
+    g_assert_null(dropped);
+    g_assert_null(lc_session_get_ai_session_id(fx->session));
+}
+
 gint
 main(gint argc, gchar *argv[])
 {
+    guint i;
+
     g_test_init(&argc, &argv, NULL);
 #define ADD(name, data, func) \
     g_test_add("/session-login/" name, Fx, data, fx_open, func, fx_close)
     ADD("provider-change", NULL, test_provider_change);
-    ADD("first-message-elsewhere/known", "claude-1 claude-code\n",
+    ADD("first-message-elsewhere/known", "claude-1\tclaude-code\n",
         test_first_message_elsewhere);
     ADD("first-message-elsewhere/older-store", NULL,
         test_first_message_elsewhere);
     ADD("wrong-guess", NULL, test_wrong_guess);
     ADD("not-the-id", NULL, test_not_the_id);
+    for (i = 0; i < G_N_ELEMENTS(failures); i++) {
+        g_autofree gchar *name = g_strconcat("/session-login/failure/",
+                                             failures[i].name, NULL);
+
+        g_test_add(name, Fx, GUINT_TO_POINTER(i), fx_open, test_failure,
+                   fx_close);
+    }
+    ADD("known-refusal/plain", NULL, test_known_refusal);
+    ADD("known-refusal/streamed", GINT_TO_POINTER(1), test_known_refusal);
+    ADD("default-dir", NULL, test_default_dir);
+    ADD("renamed-dir/known", "claude-1", test_renamed_dir);
+    ADD("renamed-dir/not-known", "gone", test_renamed_dir);
+    ADD("other-login", NULL, test_other_login);
+    ADD("acp-id", NULL, test_acp_id);
     ADD("after-output", NULL, test_after_output);
     ADD("closed", NULL, test_closed);
     ADD("resume", NULL, test_resume);

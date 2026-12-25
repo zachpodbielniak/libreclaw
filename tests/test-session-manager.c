@@ -9,6 +9,7 @@
  */
 
 #include "libreclaw.h"
+#include "session/lc-session-private.h"
 #include "session/lc-session-manager-private.h"
 #include "db/lc-sqlite-database-private.h"
 #include <glib/gstdio.h>
@@ -649,9 +650,9 @@ test_session_manager_stored_id_is_checked(gconstpointer data)
         g_assert_true(lc_database_save_session(
             LC_DATABASE(db), "good", "sid-1", "s", "c", "r", "p", 1, &error));
         g_assert_true(lc_database_save_archived_session(
-            LC_DATABASE(db), "old", "--planted=y", "p", 1, 2, &error));
+            LC_DATABASE(db), "old", "a\nb", "p", 1, 2, &error));
         g_assert_true(lc_database_save_message(
-            LC_DATABASE(db), "m", "k", "../planted", "c", "r", "s", "b", 1,
+            LC_DATABASE(db), "m", "k", "a\x1b[2J", "c", "r", "s", "b", 1,
             &error));
         lc_session_manager_set_database(mgr, LC_DATABASE(db));
     } else {
@@ -660,12 +661,12 @@ test_session_manager_stored_id_is_checked(gconstpointer data)
             "  bad:\n    ai_session_id: \"--planted=x\"\n"
             "  good:\n    ai_session_id: sid-1\n"
             "session_archive:\n"
-            "  - key: old\n    ai_session_id: \"--planted=y\"\n",
+            "  - key: old\n    ai_session_id: \"a\\nb\"\n",
             -1, NULL));
         g_assert_true(g_file_set_contents(messages,
             "messages:\n"
             "  - id: m\n    session_key: k\n"
-            "    ai_session_id: ../planted\n", -1, NULL));
+            "    ai_session_id: \"a\\e[2J\"\n", -1, NULL));
         lc_session_manager_set_persist_dir(mgr, dir);
     }
     g_assert_true(lc_session_manager_load_sessions(mgr, &error));
@@ -673,10 +674,12 @@ test_session_manager_stored_id_is_checked(gconstpointer data)
 
     session = lc_session_manager_get_or_create(mgr, "good");
     g_assert_cmpstr(lc_session_get_ai_session_id(session), ==, "sid-1");
+    /* Which CLI it is of, and so whether it can be, is known by a turn. */
     session = lc_session_manager_get_or_create(mgr, "bad");
+    lc_session_settle_restored(session);
     g_assert_null(lc_session_get_ai_session_id(session));
     g_assert_false(lc_session_manager_restore_archived(mgr, "old",
-                                                     "--planted=y"));
+                                                     "a\nb"));
 
     tracker = lc_message_tracker_new(dir);
     if (use_db)

@@ -96,6 +96,17 @@ void lc_session_resume_ai_session_id(LcSession   *self,
 void lc_session_settle_restored(LcSession *self);
 
 /*
+ * lc_session_login_normalize:
+ * @login: a login key as it was recorded
+ *
+ * A record from before 0.48.0 may spell a directory another way, the CLI's
+ * own one included: lc_session_login_key() has one spelling for each.
+ *
+ * Returns: (transfer full): @login as lc_session_login_key() has it now
+ */
+gchar *lc_session_login_normalize(const gchar *login);
+
+/*
  * LcSessionTurnGate:
  * @session: the session about to run a turn
  * @msg: the message of the turn

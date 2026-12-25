@@ -2267,9 +2267,12 @@ app_fork_login_check(LcSessionManager *manager,
     LcApp            *self = LC_APP(user_data);
     GPtrArray        *providers;
     g_autofree gchar *matched_type = NULL;
+    /* As it was recorded, which may be an older spelling of the key. */
+    g_autofree gchar *normal = lc_session_login_normalize(login);
     guint             i;
 
     (void)manager;
+    login = normal;
 
     /* ---- Which configured login is it? ---- */
     providers = lc_config_get_ai_providers(self->config);
