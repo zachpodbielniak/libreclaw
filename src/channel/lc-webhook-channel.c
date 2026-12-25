@@ -174,6 +174,15 @@ load_tokens_from_file(
             continue;
         }
 
+        /* Nothing expands it in this file, so it is a secret anybody can
+         * read in the documentation the entry was copied from. */
+        if (g_regex_match_simple("\\$\\{[^}]*\\}", value, 0, 0)) {
+            g_warning("Webhook token entry %u ('%s'): the value is a "
+                      "placeholder that was never filled in, skipping",
+                      i, name);
+            continue;
+        }
+
         te = g_slice_new0(TokenEntry);
         te->name  = g_strdup(name);
         te->value = g_strdup(value);

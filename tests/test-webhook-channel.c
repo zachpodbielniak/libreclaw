@@ -397,9 +397,14 @@ test_empty_token(void)
 
     g_assert_true(g_file_set_contents(h->ep_creds,
         "tokens:\n  - name: blank\n    value: \"\"\n"
+        "  - name: copied\n    value: \"${HOOK_TOKEN}\"\n"
+        "  - name: half\n    value: \"pre-${HOOK_TOKEN}\"\n"
         "  - name: own\n    value: own-token\n", -1, NULL));
     g_assert_cmpuint(post(h, "/own", NULL, 100, FALSE), ==, 401);
     g_assert_cmpuint(post(h, "/own?token=", NULL, 100, FALSE), ==, 401);
+    /* Nor does the text of a placeholder nobody filled in */
+    g_assert_cmpuint(post(h, "/own", "${HOOK_TOKEN}", 100, FALSE), ==, 401);
+    g_assert_cmpuint(post(h, "/own", "pre-${HOOK_TOKEN}", 100, FALSE), ==, 401);
     g_assert_cmpuint(h->received, ==, 0);
     g_assert_cmpuint(post(h, "/own?token=own-token", NULL, 100, FALSE), ==, 200);
     g_assert_cmpstr(h->last_token_name, ==, "own");
