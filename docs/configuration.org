@@ -1516,7 +1516,7 @@ Controls in-flight message tracking. When a channel has =track_messages: true=, 
 *** How It Works
 1. When a message arrives on a channel with =track_messages: true=, it is registered in the message tracker with a unique ID (e.g., =msg-1-1740000000=).
 2. The tracker persists to =messages.yaml= in the =persist_dir=.
-3. When the AI response is delivered (or fails), the message is removed from the tracker.
+3. When the AI response is delivered (or fails, or is stopped with =!stop=), the message is removed from the tracker. A message that LibreClaw's own stop cut off, or that was still waiting, stays (Since 0.48.0).
 4. On restart, any messages still in the tracker are resumed: LibreClaw sets the AI session ID, sends ="continue"= to the session, and routes the response back to the original channel/room. A message that came to a session with no AI conversation yet has nothing to continue, and only its first words were kept: its room is told that it went unanswered and asked to send it again (Since 0.47.0).
 
 *** Tracked Message State
@@ -1614,7 +1614,7 @@ Lifecycle hooks execute shell commands at key points in the message pipeline. Se
 | =post_receive=  | list of strings | no       | ---     | Commands run after plugin filters, before routing. stdout prepended to message body.          |
 | =pre_prompt=    | list of strings | no       | ---     | Commands run before the AI chat call. stdout prepended to user message.                       |
 | =post_prompt=   | list of strings | no       | ---     | Commands run after AI response. stdout appended to response.                                  |
-| =timeout_seconds= | integer       | no       | =60=    | How long one hook command may run before it is killed with its process group and counted as failed. =0= means no limit. Since 0.43.1 (VENTURE #712). |
+| =timeout_seconds= | integer       | no       | =60=    | How long one hook command may run before it is killed with its process group and counted as failed. =0= means no limit. Since 0.43.1 (VENTURE #712). Stopping a turn (=!stop=, or the app stopping) kills the hook it is in the same way, whatever this says (Since 0.48.0). |
 
 All hook commands receive =LC_HOOK_*= environment variables with message context. See [[file:hooks.org#environment-variables][Hooks - Environment Variables]].
 

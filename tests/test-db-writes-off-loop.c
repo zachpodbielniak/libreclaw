@@ -20,10 +20,13 @@
 #include <libreclaw.h>
 #include "core/lc-app-private.h"
 #include "db/lc-sqlite-database-private.h"
+#include "session/lc-session-private.h"
 
 #include <glib/gstdio.h>
+#include <signal.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "fake-cli.h"
 
@@ -37,6 +40,11 @@ static gint     hits_at_send = -1; /* hook_hits as the first reply went out */
  * writes one of its own as <dir>/claude. */
 static const gchar *claude_script;
 
+/* More of the configuration, when a test has any. */
+static const gchar *extra_config = "";
+
+static gint write_begun;          /* atomic: slow_write() has been entered */
+
 static void
 slow_write(const gchar *what)
 {
@@ -44,6 +52,7 @@ slow_write(const gchar *what)
 		return;
 	if (g_thread_self() == main_thread)
 		g_atomic_int_set(&hook_on_main, 1);
+	g_atomic_int_set(&write_begun, 1);
 	g_usleep(1500 * 1000);
 	g_atomic_int_inc(&hook_hits);
 }
@@ -82,6 +91,8 @@ struct _TestSinkChannel
 {
 	GObject    parent_instance;
 	GPtrArray *sent;
+	gboolean   opened;
+	gboolean   closed;     /* disconnected: nothing goes out any more */
 };
 
 static void test_sink_channel_iface_init(LcChannelInterface *iface);
@@ -121,11 +132,36 @@ sink_connect_async(
 	g_autoptr(GTask) task = g_task_new(channel, cancellable, callback,
 	                                   user_data);
 
+	TEST_SINK_CHANNEL(channel)->opened = TRUE;
 	g_task_return_boolean(task, TRUE);
 }
 
 static gboolean
 sink_connect_finish(
+	LcChannel     *channel,
+	GAsyncResult  *result,
+	GError       **error
+){
+	(void)channel;
+	return g_task_propagate_boolean(G_TASK(result), error);
+}
+
+static void
+sink_disconnect_async(
+	LcChannel          *channel,
+	GCancellable       *cancellable,
+	GAsyncReadyCallback callback,
+	gpointer            user_data
+){
+	g_autoptr(GTask) task = g_task_new(channel, cancellable, callback,
+	                                   user_data);
+
+	TEST_SINK_CHANNEL(channel)->closed = TRUE;
+	g_task_return_boolean(task, TRUE);
+}
+
+static gboolean
+sink_disconnect_finish(
 	LcChannel     *channel,
 	GAsyncResult  *result,
 	GError       **error
@@ -146,6 +182,11 @@ sink_send_message_async(
 	g_autoptr(GTask) task = g_task_new(self, cancellable, callback,
 	                                   user_data);
 
+	if (self->closed) {
+		g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_CLOSED,
+		                        "closed");
+		return;
+	}
 	if (hits_at_send < 0)
 		hits_at_send = g_atomic_int_get(&hook_hits);
 	g_ptr_array_add(self->sent,
@@ -171,6 +212,8 @@ test_sink_channel_iface_init(LcChannelInterface *iface)
 	iface->is_connected        = sink_is_connected;
 	iface->connect_async       = sink_connect_async;
 	iface->connect_finish      = sink_connect_finish;
+	iface->disconnect_async    = sink_disconnect_async;
+	iface->disconnect_finish   = sink_disconnect_finish;
 	iface->send_message_async  = sink_send_message_async;
 	iface->send_message_finish = sink_send_message_finish;
 }
@@ -200,15 +243,14 @@ typedef struct {
 	TestSinkChannel *sink;
 } AppFx;
 
-/* An embedded app on SQLite with one skill triggered by "deploy". */
+/* An app on SQLite with one skill triggered by "deploy", not started. */
 static void
-app_fx_init(AppFx *fx)
+app_fx_make(AppFx *fx, gboolean embedded)
 {
 	g_autofree gchar *config_path = NULL;
 	g_autofree gchar *config = NULL;
 	g_autofree gchar *skills = NULL;
 	g_autofree gchar *skill = NULL;
-	g_autoptr(GError) error = NULL;
 
 	fx->dir = g_dir_make_tmp("lc-dbwrite-XXXXXX", NULL);
 	skills = g_build_filename(fx->dir, "skills", NULL);
@@ -236,17 +278,26 @@ app_fx_init(AppFx *fx)
 		"  provider: %s\n"
 		"  model: %s\n"
 		"session:\n"
-		"  persist_dir: %s/state\n",
+		"  persist_dir: %s/state\n%s",
 		fx->dir, skills,
 		claude_script != NULL ? "claude-code" : "grok-build",
-		claude_script != NULL ? "sonnet" : "grok-4.7", fx->dir);
+		claude_script != NULL ? "sonnet" : "grok-4.7", fx->dir, extra_config);
 	g_assert_true(g_file_set_contents(config_path, config, -1, NULL));
 
-	fx->app = lc_app_new_embedded(config_path, NULL, NULL);
+	fx->app = embedded ? lc_app_new_embedded(config_path, NULL, NULL)
+	                   : lc_app_new(config_path);
+	fx->sink = g_object_new(TEST_TYPE_SINK_CHANNEL, NULL);
+}
+
+/* The same, embedded and started. */
+static void
+app_fx_init(AppFx *fx)
+{
+	g_autoptr(GError) error = NULL;
+
+	app_fx_make(fx, TRUE);
 	g_assert_true(lc_app_start_embedded(fx->app, &error));
 	g_assert_no_error(error);
-
-	fx->sink = g_object_new(TEST_TYPE_SINK_CHANNEL, NULL);
 	g_assert_true(lc_channel_manager_register(
 		lc_app_get_channel_manager(fx->app), LC_CHANNEL(fx->sink)));
 }
@@ -629,6 +680,478 @@ test_stop_ends_the_turn(void)
 	claude_script = NULL;
 }
 
+/* What a turn answers "done" with, usage and all. */
+#define ANSWERING_CLI \
+	"#!/bin/sh\ncat > /dev/null\n" \
+	"echo '{\"type\":\"result\",\"subtype\":\"success\"," \
+	"\"is_error\":false,\"result\":\"done\",\"session_id\":\"s-1\"," \
+	"\"total_cost_usd\":0.01," \
+	"\"usage\":{\"input_tokens\":10,\"output_tokens\":5}}'\n"
+
+/* One that says it is there and stays. */
+#define STAYING_CLI \
+	"#!/bin/sh\nd=$(dirname \"$0\")\necho run >> \"$d/runs\"\n" \
+	"echo $$ > \"$d/cli.tmp\"\nmv \"$d/cli.tmp\" \"$d/cli\"\n" \
+	"exec sleep 120\n"
+
+static gboolean
+flag_is_up(gpointer data)
+{
+	return g_atomic_int_get((gint *)data) != 0;
+}
+
+/* Runs the loop for @ms. */
+static void
+run_for(guint ms)
+{
+	gint64 end = g_get_monotonic_time() + (gint64)ms * 1000;
+
+	while (g_get_monotonic_time() < end) {
+		g_main_context_iteration(NULL, FALSE);
+		g_usleep(2000);
+	}
+}
+
+/* The fixture's directory and what is left of the fixture. */
+static void
+app_fx_remove(AppFx *fx)
+{
+	g_autofree gchar *cmd = g_strdup_printf("rm -rf '%s'", fx->dir);
+
+	g_clear_object(&fx->app);
+	g_clear_object(&fx->sink);
+	g_assert_cmpint(system(cmd), ==, 0);
+	g_free(fx->dir);
+	claude_script = NULL;
+	extra_config = "";
+}
+
+static void
+stall_usage(gboolean on)
+{
+	g_atomic_int_set(&write_begun, 0);
+	g_atomic_int_set(&hook_hits, 0);
+	g_clear_pointer(&hook_what, g_free);
+	if (on)
+		hook_what = g_strdup("token_usage");
+	lc_sqlite_database_test_set_write_hook(on ? slow_write : NULL);
+}
+
+/* The one row of the turn is in the file after the app has gone. */
+static void
+assert_one_usage_row(AppFx *fx)
+{
+	g_autoptr(LcDatabase) db = reopen_database(fx->dir);
+	g_autoptr(GPtrArray) rows = NULL;
+
+	rows = lc_database_query_token_usage(db, NULL, NULL, 0, 100, NULL);
+	g_assert_nonnull(rows);
+	g_assert_cmpuint(rows->len, ==, 1);
+	lc_database_close(db);
+}
+
+/*
+ * A turn that has its answer and waits for its usage row is answered by a
+ * stop, before the channels close.  The stop cancelled it like a turn
+ * that was running, and the answer was lost.  Also when somebody
+ * reset its session meanwhile (@data).
+ */
+static void
+test_stop_answers_held_turn(gconstpointer data)
+{
+	AppFx fx = { NULL, NULL, NULL };
+	LcSessionManager *manager;
+
+	claude_script = ANSWERING_CLI;
+	app_fx_init(&fx);
+	stall_usage(TRUE);
+
+	say(&fx, "one");
+	run_until(flag_is_up, &write_begun);
+	g_assert_cmpuint(fx.sink->sent->len, ==, 0);
+	manager = lc_app_get_session_manager(fx.app);
+	if (GPOINTER_TO_INT(data))
+		lc_session_manager_remove(manager, "sink:room:someone");
+	lc_app_stop_embedded(fx.app);
+	g_assert_cmpuint(fx.sink->sent->len, ==, 1);
+	g_assert_cmpstr(g_ptr_array_index(fx.sink->sent, 0), ==, "done");
+	run_for(100);
+	g_assert_true(fx.sink->closed);
+	g_assert_cmpuint(fx.sink->sent->len, ==, 1);
+
+	g_clear_object(&fx.app);
+	stall_usage(FALSE);
+	assert_one_usage_row(&fx);
+	app_fx_remove(&fx);
+}
+
+typedef struct {
+	AppFx *fx;
+	guint  step;
+} QuitRun;
+
+/* From inside lc_app_run(): a message, and SIGTERM once its row is being
+ * written. */
+static gboolean
+quit_run_step(gpointer data)
+{
+	QuitRun *run = data;
+
+	if (run->step == 0) {
+		g_assert_true(lc_channel_manager_register(
+			lc_app_get_channel_manager(run->fx->app),
+			LC_CHANNEL(run->fx->sink)));
+		say(run->fx, "one");
+		run->step = 1;
+	} else if (g_atomic_int_get(&write_begun)) {
+		g_assert_cmpuint(run->fx->sink->sent->len, ==, 0);
+		kill(getpid(), SIGTERM);
+		return G_SOURCE_REMOVE;
+	}
+	return G_SOURCE_CONTINUE;
+}
+
+/* The same for a libreclaw of its own that gets SIGTERM. */
+static void
+test_sigterm_answers_held_turn(void)
+{
+	AppFx fx = { NULL, NULL, NULL };
+	QuitRun run = { &fx, 0 };
+
+	claude_script = ANSWERING_CLI;
+	app_fx_make(&fx, FALSE);
+	stall_usage(TRUE);
+
+	g_timeout_add(10, quit_run_step, &run);
+	g_assert_cmpint(lc_app_run(fx.app), ==, 0);
+	g_assert_cmpuint(fx.sink->sent->len, ==, 1);
+	g_assert_cmpstr(g_ptr_array_index(fx.sink->sent, 0), ==, "done");
+	g_assert_true(fx.sink->closed);
+
+	g_clear_object(&fx.app);
+	stall_usage(FALSE);
+	assert_one_usage_row(&fx);
+	app_fx_remove(&fx);
+}
+
+/*
+ * A turn that is still in a hook ends with the stop: the hook and what it
+ * started are killed, and no CLI is started after it.  The hook ran on for
+ * its two minutes, and the stop gave up on it after five seconds.
+ */
+static void
+test_stop_ends_a_hook(gconstpointer data)
+{
+	AppFx fx = { NULL, NULL, NULL };
+	g_autofree gchar *config = NULL;
+	g_autofree gchar *at_hook = NULL;
+	g_autofree gchar *child = NULL;
+	g_autofree gchar *runs = NULL;
+	gint64 t0;
+	guint i;
+
+	config = g_strdup_printf(
+		"hooks:\n  enabled: true\n  %s:\n"
+		"    - 'cd \"$(dirname \"$CLAUDE_CODE_PATH\")\"; sleep 120 & "
+		"echo $! > c; mv c child; echo $$ > h; mv h hook; wait'\n"
+		"    - 'cd \"$(dirname \"$CLAUDE_CODE_PATH\")\"; echo > runs'\n",
+		(const gchar *)data);
+	extra_config = config;
+	claude_script = STAYING_CLI;
+	app_fx_init(&fx);
+	at_hook = g_build_filename(fx.dir, "hook", NULL);
+	child = g_build_filename(fx.dir, "child", NULL);
+	runs = g_build_filename(fx.dir, "runs", NULL);
+
+	say(&fx, "one");
+	run_until(file_is_there, at_hook);
+	t0 = g_get_monotonic_time();
+	lc_app_stop_embedded(fx.app);
+	g_assert_cmpint(g_get_monotonic_time() - t0, <, 4 * G_USEC_PER_SEC);
+	g_assert_true(pid_in_file_is_gone(at_hook));
+	for (i = 0; i < 300 && !pid_in_file_is_gone(child); i++)
+		g_usleep(10 * 1000);
+	g_assert_true(pid_in_file_is_gone(child));
+	run_for(200);
+	g_assert_false(g_file_test(runs, G_FILE_TEST_EXISTS));
+	app_fx_remove(&fx);
+}
+
+/* ---- lc_app_stop_embedded_async() ---- */
+
+static GMutex   gate_lock;
+static GCond    gate_cond;
+static gboolean gate_open;
+
+/* On a turn's worker, as it ends. */
+static void
+gate_wait(void)
+{
+	g_mutex_lock(&gate_lock);
+	while (!gate_open)
+		g_cond_wait(&gate_cond, &gate_lock);
+	g_mutex_unlock(&gate_lock);
+}
+
+/* No turn's worker ends until the gate opens: a stop has something to
+ * wait for. */
+static void
+gate_set(gboolean open)
+{
+	g_mutex_lock(&gate_lock);
+	gate_open = open;
+	g_cond_broadcast(&gate_cond);
+	g_mutex_unlock(&gate_lock);
+	lc_session_test_set_worker_hook(open ? NULL : gate_wait);
+}
+
+typedef struct {
+	guint    calls;
+	gboolean ok;
+	GError  *error;
+} Stopped;
+
+static void
+on_stopped(GObject *source, GAsyncResult *result, gpointer data)
+{
+	Stopped *stopped = data;
+
+	stopped->calls++;
+	stopped->ok = lc_app_stop_embedded_finish(LC_APP(source), result,
+	                                          &stopped->error);
+}
+
+static gboolean
+is_stopped(gpointer data)
+{
+	return ((Stopped *)data)->calls > 0;
+}
+
+/*
+ * The stop that does not wait: the host's loop goes on while a turn is
+ * still ending, a second stop joins the first, the app is not started
+ * again meanwhile or afterwards, and it completes when the turn is gone.
+ */
+static void
+test_stop_async(void)
+{
+	AppFx fx = { NULL, NULL, NULL };
+	Stopped one = { 0, FALSE, NULL };
+	Stopped two = { 0, FALSE, NULL };
+	Stopped three = { 0, FALSE, NULL };
+	Heartbeat hb = { 0, 0 };
+	g_autofree gchar *cli = NULL;
+	g_autoptr(GError) error = NULL;
+	guint beat;
+
+	claude_script = STAYING_CLI;
+	app_fx_init(&fx);
+	cli = g_build_filename(fx.dir, "cli", NULL);
+	gate_set(FALSE);
+	say(&fx, "one");
+	run_until(file_is_there, cli);
+
+	hb.last = g_get_monotonic_time();
+	beat = g_timeout_add(20, heartbeat_tick, &hb);
+	lc_app_stop_embedded_async(fx.app, on_stopped, &one);
+	lc_app_stop_embedded_async(fx.app, on_stopped, &two);
+	run_for(1500);
+	g_assert_cmpuint(one.calls, ==, 0);
+	g_assert_cmpint(hb.max_gap, <, 1000 * 1000);
+	g_assert_false(fx.sink->closed);
+	g_assert_false(lc_app_start_embedded(fx.app, &error));
+	g_assert_error(error, G_IO_ERROR, G_IO_ERROR_PENDING);
+	g_clear_error(&error);
+
+	gate_set(TRUE);
+	run_until(is_stopped, &one);
+	run_until(is_stopped, &two);
+	g_source_remove(beat);
+	g_assert_no_error(one.error);
+	g_assert_true(one.ok);
+	g_assert_true(two.ok);
+	g_assert_true(fx.sink->closed);
+	g_assert_false(lc_app_start_embedded(fx.app, &error));
+	g_assert_error(error, G_IO_ERROR, G_IO_ERROR_CLOSED);
+
+	/* Stopped is stopped: at once, whichever is asked. */
+	lc_app_stop_embedded(fx.app);
+	lc_app_stop_embedded_async(fx.app, on_stopped, &three);
+	run_until(is_stopped, &three);
+	g_assert_true(three.ok);
+	run_for(50);
+	g_assert_cmpuint(one.calls + two.calls + three.calls, ==, 3);
+	app_fx_remove(&fx);
+}
+
+/*
+ * A turn that does not end costs the stop its five seconds and no more,
+ * and the caller is told.  The app lives until then without the host.
+ */
+static void
+test_stop_async_deadline(void)
+{
+	AppFx fx = { NULL, NULL, NULL };
+	Stopped one = { 0, FALSE, NULL };
+	g_autofree gchar *cli = NULL;
+	gint64 t0;
+
+	claude_script = STAYING_CLI;
+	app_fx_init(&fx);
+	cli = g_build_filename(fx.dir, "cli", NULL);
+	gate_set(FALSE);
+	say(&fx, "one");
+	run_until(file_is_there, cli);
+
+	t0 = g_get_monotonic_time();
+	lc_app_stop_embedded_async(fx.app, on_stopped, &one);
+	g_clear_object(&fx.app);
+	run_until(is_stopped, &one);
+	g_assert_cmpint(g_get_monotonic_time() - t0, >=, 4900 * 1000);
+	g_assert_cmpint(g_get_monotonic_time() - t0, <, 15 * G_USEC_PER_SEC);
+	g_assert_false(one.ok);
+	g_assert_error(one.error, G_IO_ERROR, G_IO_ERROR_TIMED_OUT);
+	g_assert_true(fx.sink->closed);
+	g_clear_error(&one.error);
+
+	gate_set(TRUE);
+	run_for(200);
+	app_fx_remove(&fx);
+}
+
+/* The blocking form while the other is pending finishes that one. */
+static void
+test_stop_sync_during_async(void)
+{
+	AppFx fx = { NULL, NULL, NULL };
+	Stopped one = { 0, FALSE, NULL };
+	g_autofree gchar *cli = NULL;
+
+	claude_script = STAYING_CLI;
+	app_fx_init(&fx);
+	cli = g_build_filename(fx.dir, "cli", NULL);
+	say(&fx, "one");
+	run_until(file_is_there, cli);
+	lc_app_stop_embedded_async(fx.app, on_stopped, &one);
+	lc_app_stop_embedded(fx.app);
+	g_assert_true(pid_in_file_is_gone(cli));
+	g_assert_cmpuint(one.calls, ==, 0);
+	run_until(is_stopped, &one);
+	g_assert_true(one.ok);
+	run_for(100);
+	g_assert_cmpuint(one.calls, ==, 1);
+	app_fx_remove(&fx);
+}
+
+static gboolean
+sink_is_open(gpointer data)
+{
+	return TEST_SINK_CHANNEL(data)->opened;
+}
+
+/* How many messages the next run would take up again. */
+static guint
+messages_left(AppFx *fx)
+{
+	g_autoptr(LcDatabase) db = reopen_database(fx->dir);
+	g_autoptr(LcMessageTracker) tracker = NULL;
+	g_autofree gchar *state = g_build_filename(fx->dir, "state", NULL);
+	g_autoptr(GError) error = NULL;
+	guint count;
+
+	tracker = lc_message_tracker_new(state);
+	lc_message_tracker_set_database(tracker, db);
+	g_assert_true(lc_message_tracker_load(tracker, &error));
+	g_assert_no_error(error);
+	count = lc_message_tracker_get_count(tracker);
+	g_clear_object(&tracker);
+	lc_database_close(db);
+	return count;
+}
+
+/*
+ * A stop leaves the message it cut off, and the one that waited, for the
+ * next run (track_messages).  A message a person stopped with !stop is
+ * done with, even when the app stops before that turn has ended.
+ */
+static void
+test_stop_keeps_tracked(gconstpointer data)
+{
+	AppFx fx = { NULL, NULL, NULL };
+	gboolean person = GPOINTER_TO_INT(data);
+	g_autofree gchar *cli = NULL;
+
+	extra_config =
+		"  command_allowed_users:\n    - someone\n"
+		"channels:\n  sink:\n    track_messages: true\n";
+	claude_script = STAYING_CLI;
+	app_fx_init(&fx);
+	cli = g_build_filename(fx.dir, "cli", NULL);
+	/* Connecting takes up what the run before left, once. */
+	run_until(sink_is_open, fx.sink);
+	run_for(200);
+	say(&fx, "one");
+	say(&fx, "two");
+	run_until(file_is_there, cli);
+	if (person) {
+		say(&fx, "!stop");
+		g_assert_cmpuint(fx.sink->sent->len, ==, 1);
+		g_assert_cmpstr(g_ptr_array_index(fx.sink->sent, 0), ==,
+		                "Stopped.");
+	}
+	lc_app_stop_embedded(fx.app);
+	run_for(300);
+	g_clear_object(&fx.app);
+	g_assert_cmpuint(messages_left(&fx), ==, person ? 1 : 2);
+	app_fx_remove(&fx);
+}
+
+/* A turn that takes a message up again is no different: stopped too, it
+ * is taken up a third time. */
+static void
+test_stop_keeps_resumed(void)
+{
+	AppFx fx = { NULL, NULL, NULL };
+	g_autoptr(LcMessageTracker) tracker = NULL;
+	g_autofree gchar *config = NULL;
+	g_autofree gchar *state = NULL;
+	g_autofree gchar *cli = NULL;
+	g_autoptr(GError) error = NULL;
+
+	extra_config = "channels:\n  sink:\n    track_messages: true\n";
+	claude_script = STAYING_CLI;
+	app_fx_make(&fx, TRUE);
+	cli = g_build_filename(fx.dir, "cli", NULL);
+	state = g_build_filename(fx.dir, "state", NULL);
+	g_assert_cmpint(g_mkdir_with_parents(state, 0700), ==, 0);
+	{
+		g_autofree gchar *path =
+			g_build_filename(state, "libreclaw.db", NULL);
+		g_autoptr(LcDatabase) db =
+			LC_DATABASE(lc_sqlite_database_new());
+
+		g_assert_true(lc_database_open(db, path, &error));
+		tracker = lc_message_tracker_new(state);
+		lc_message_tracker_set_database(tracker, db);
+		g_assert_nonnull(lc_message_tracker_add(tracker,
+			"sink:room:someone", "s-1", "sink", "room", "someone",
+			"one"));
+		g_clear_object(&tracker);
+		lc_database_close(db);
+	}
+	g_assert_true(lc_app_start_embedded(fx.app, &error));
+	g_assert_no_error(error);
+	g_assert_true(lc_channel_manager_register(
+		lc_app_get_channel_manager(fx.app), LC_CHANNEL(fx.sink)));
+
+	run_until(file_is_there, cli);
+	lc_app_stop_embedded(fx.app);
+	run_for(300);
+	g_clear_object(&fx.app);
+	g_assert_cmpuint(messages_left(&fx), ==, 1);
+	app_fx_remove(&fx);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -650,6 +1173,29 @@ main(int argc, char *argv[])
 	                test_reply_waits_for_usage);
 	g_test_add_func("/app/embedded/stop-ends-the-turn",
 	                test_stop_ends_the_turn);
+	g_test_add_data_func("/app/embedded/stop-answers-a-held-turn",
+	                     GINT_TO_POINTER(FALSE),
+	                     test_stop_answers_held_turn);
+	g_test_add_data_func("/app/embedded/stop-answers-a-reset-session",
+	                     GINT_TO_POINTER(TRUE),
+	                     test_stop_answers_held_turn);
+	g_test_add_func("/app/sigterm-answers-a-held-turn",
+	                test_sigterm_answers_held_turn);
+	g_test_add_data_func("/app/embedded/stop-ends-a-session-start-hook",
+	                     "session_start", test_stop_ends_a_hook);
+	g_test_add_data_func("/app/embedded/stop-ends-a-pre-prompt-hook",
+	                     "pre_prompt", test_stop_ends_a_hook);
+	g_test_add_func("/app/embedded/stop-async", test_stop_async);
+	g_test_add_func("/app/embedded/stop-async-deadline",
+	                test_stop_async_deadline);
+	g_test_add_func("/app/embedded/stop-during-async-stop",
+	                test_stop_sync_during_async);
+	g_test_add_data_func("/app/embedded/stop-keeps-tracked-messages",
+	                     GINT_TO_POINTER(FALSE), test_stop_keeps_tracked);
+	g_test_add_data_func("/app/embedded/a-person's-stop-drops-one",
+	                     GINT_TO_POINTER(TRUE), test_stop_keeps_tracked);
+	g_test_add_func("/app/embedded/stop-keeps-resumed-message",
+	                test_stop_keeps_resumed);
 
 	return g_test_run();
 }

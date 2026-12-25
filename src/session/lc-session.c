@@ -9,6 +9,7 @@
 
 #include "libreclaw.h"
 #include "ai-glib.h"
+#include "hooks/lc-hooks-private.h"
 #include "session/lc-session-private.h"
 #include "util/lc-source.h"
 
@@ -351,7 +352,7 @@ struct _LcSession
      * the moment in which an ended one unwinds. */
     guint                workers;
     GCond                worker_cond;
-    gboolean             stopped;            /* lc_session_stop_turns() */
+    gboolean             closed;             /* lc_session_close(): no more turns */
 
     /*
      * The end of the turn a ::turn-usage handler holds (see
@@ -2754,6 +2755,10 @@ session_chat_blocking(
     StreamWait wait = { NULL, NULL, NULL };
     gboolean streaming;
 
+    /* Stopped in a hook: no CLI is started only to be killed. */
+    if (g_cancellable_set_error_if_cancelled(cancellable, error))
+        return NULL;
+
     g_mutex_lock(&self->step_lock);
     /*
      * A session that may steer streams every turn: only a streamed
@@ -2874,6 +2879,7 @@ static GPtrArray *lc_session_split_text_blocks(AiResponse *response,
  * run_session_start_hooks:
  * @self: an #LcSession
  * @msg: the inbound message (for env var context)
+ * @cancellable: (nullable): the turn's; ends the hook that is running
  *
  * Executes session_start hooks and appends their stdout to the
  * system prompt. Uses the original self->system_prompt as the base
@@ -2886,14 +2892,15 @@ static void
 run_session_start_hooks(
     LcSession              *self,
     const LcInboundMessage *msg,
-    AiCliClient            *cli_client
+    AiCliClient            *cli_client,
+    GCancellable           *cancellable
 ){
     g_autofree gchar *output = NULL;
 
     if (self->hooks == NULL)
         return;
 
-    output = lc_hooks_run(
+    output = lc_hooks_run_cancellable(
         self->hooks,
         LC_HOOK_SESSION_START,
         lc_inbound_message_get_channel_id(msg),
@@ -2901,7 +2908,7 @@ run_session_start_hooks(
         lc_inbound_message_get_sender_id(msg),
         self->session_key,
         lc_inbound_message_get_body(msg),
-        NULL, NULL, NULL, NULL
+        NULL, NULL, NULL, NULL, cancellable
     );
 
     if (output == NULL)
@@ -3442,7 +3449,7 @@ process_message_thread_func(
         }
 
         if (is_new_session)
-            run_session_start_hooks(self, msg, cli_client);
+            run_session_start_hooks(self, msg, cli_client, cancellable);
     }
 
     /*
@@ -3456,7 +3463,7 @@ process_message_thread_func(
         body = lc_inbound_message_get_body(msg);
 
         if (self->hooks != NULL) {
-            pre_output = lc_hooks_run(
+            pre_output = lc_hooks_run_cancellable(
                 self->hooks,
                 LC_HOOK_PRE_PROMPT,
                 lc_inbound_message_get_channel_id(msg),
@@ -3464,7 +3471,7 @@ process_message_thread_func(
                 lc_inbound_message_get_sender_id(msg),
                 self->session_key,
                 body,
-                NULL, NULL, NULL, NULL
+                NULL, NULL, NULL, NULL, cancellable
             );
         }
 
@@ -3623,7 +3630,7 @@ process_message_thread_func(
         self->compaction_prev = -1;  /* reset for fresh session */
 
         /* Re-run session_start hooks for fresh bootstrap context */
-        run_session_start_hooks(self, msg, cli_client);
+        run_session_start_hooks(self, msg, cli_client, cancellable);
 
         g_list_free_full(messages, g_object_unref);
         messages = session_turn_messages(self, final_body);
@@ -3977,13 +3984,13 @@ process_message_thread_func(
                self->session_key,
                self->compaction_prev, self->compaction_curr);
 
-        g_free(lc_hooks_run(
+        g_free(lc_hooks_run_cancellable(
             self->hooks, LC_HOOK_COMPACTION,
             lc_inbound_message_get_channel_id(msg),
             lc_inbound_message_get_room_id(msg),
             lc_inbound_message_get_sender_id(msg),
             self->session_key, comp_body,
-            prev_str, curr_str, NULL, NULL));
+            prev_str, curr_str, NULL, NULL, cancellable));
 
         self->compaction_prev = -1;
     }
@@ -3996,7 +4003,7 @@ process_message_thread_func(
         g_autofree gchar *post_output = NULL;
 
         if (self->hooks != NULL) {
-            post_output = lc_hooks_run(
+            post_output = lc_hooks_run_cancellable(
                 self->hooks,
                 LC_HOOK_POST_PROMPT,
                 lc_inbound_message_get_channel_id(msg),
@@ -4004,7 +4011,7 @@ process_message_thread_func(
                 lc_inbound_message_get_sender_id(msg),
                 self->session_key,
                 response_text,
-                NULL, NULL, NULL, NULL
+                NULL, NULL, NULL, NULL, cancellable
             );
         }
 
@@ -4171,6 +4178,14 @@ clear_turn_watchdog(LcSession *self)
     g_clear_object(&self->turn_cancellable);
 }
 
+static void (*test_worker_hook)(void);
+
+void
+lc_session_test_set_worker_hook(void (*hook)(void))
+{
+    test_worker_hook = hook;
+}
+
 /* The worker of one turn, counted for lc_session_wait_worker(). */
 static void
 turn_worker(GTask *task, gpointer source_object, gpointer task_data,
@@ -4186,6 +4201,8 @@ turn_worker(GTask *task, gpointer source_object, gpointer task_data,
         process_message_thread_func(task, source_object, task_data,
                                     cancellable);
     }
+    if (test_worker_hook != NULL)
+        test_worker_hook();
 
     g_mutex_lock(&self->step_lock);
     self->workers--;
@@ -4209,7 +4226,7 @@ lc_session_stop_turns(LcSession *self)
 
     g_return_if_fail(LC_IS_SESSION(self));
 
-    self->stopped = TRUE;
+    lc_session_close(self);
     while ((qm = g_queue_pop_head(self->message_queue)) != NULL)
         queued_message_cancel(self, qm);
     if (self->turn_cancellable != NULL)
@@ -4508,7 +4525,7 @@ session_failover_settle(LcSession     *self,
     turn_error = g_steal_pointer(&self->turn_error);
     g_mutex_unlock(&self->step_lock);
 
-    if (self->failover == NULL || self->failover_index < 0 || self->stopped)
+    if (self->failover == NULL || self->failover_index < 0 || self->closed)
         return FALSE;
 
     index = (guint)self->failover_index;
@@ -4645,6 +4662,15 @@ on_turn_hold_expired(gpointer user_data)
     return G_SOURCE_REMOVE;
 }
 
+void
+lc_session_close(LcSession *self)
+{
+    g_return_if_fail(LC_IS_SESSION(self));
+
+    self->closed = TRUE;
+    session_unhold(self, self->hold_id);
+}
+
 LcTurnHold *
 lc_session_hold_turn(LcSession *self)
 {
@@ -4652,7 +4678,8 @@ lc_session_hold_turn(LcSession *self)
 
     g_return_val_if_fail(LC_IS_SESSION(self), NULL);
 
-    if (!self->hold_offered || self->hold_taken)
+    /* Closed: the host may not run the loop that would release it. */
+    if (!self->hold_offered || self->hold_taken || self->closed)
         return NULL;
 
     self->hold_taken = TRUE;
@@ -4979,7 +5006,8 @@ drain_next_message(LcSession *self)
     GError        *turn_error = NULL;   /* why it must not run */
     gboolean       back;                /* on the primary, from a fallback */
 
-    if (self->processing)
+    /* Closed: what waits is the stop's to answer, or the next run's. */
+    if (self->processing || self->closed)
         return;
 
     qm = (QueuedMessage *)g_queue_pop_head(self->message_queue);
@@ -5237,7 +5265,7 @@ drain_next_message(LcSession *self)
 static void
 session_enqueue(LcSession *self, QueuedMessage *qm)
 {
-    if (self->stopped) {
+    if (self->closed) {
         queued_message_cancel(self, qm);
         return;
     }

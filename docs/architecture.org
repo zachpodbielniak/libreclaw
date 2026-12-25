@@ -513,11 +513,28 @@ build/
 the supported in-process route: the host drives its own =GMainContext=
 and =lc_app_run()= returns after setup rather than blocking.
 
-=lc_app_stop_embedded()= ends the running turns first (since 0.48.0): each
-is cancelled, which kills its CLI and what that started, the messages
-queued behind it are answered as cancelled, and the call waits up to 5
-seconds for the workers to return. The host's process goes on after a
-stop, so a CLI left to itself went on too.
+A stop goes in this order (since 0.48.0):
+
+1. A turn that has its answer and waits only for its usage row is answered, and no other turn starts. The row is still written.
+2. Sessions are saved; plugins, cron, the dashboard, the API and the bridge stop.
+3. The running turns are cancelled, which kills the CLI or the hook they are in and what it started. Messages queued behind them are answered as cancelled.
+4. When the turns' workers have returned, or after 5 seconds, the channels disconnect.
+
+=lc_app_stop_embedded()= blocks for step 3. A host with other work on its loop uses =lc_app_stop_embedded_async()= / =_finish()=, which wait on a thread of their own and complete when the channels have closed too, all within the same 5 seconds. =_finish()= fails with =G_IO_ERROR_TIMED_OUT= when a turn was still running at the limit; the app is stopped then as well.
+
+While an asynchronous stop is pending:
+
+| Call | What it does |
+|------+--------------|
+| =lc_app_stop_embedded_async()= again | joins the pending stop |
+| =lc_app_stop_embedded()= | finishes the pending stop now, blocking; the callbacks then run from the loop |
+| =g_object_unref()=, getters | allowed; the stop holds its own reference until it completes |
+| =lc_app_start_embedded()= on the same app | refused, =G_IO_ERROR_PENDING=; =G_IO_ERROR_CLOSED= once it is stopped. An app is started once |
+| Starting another app on the same configuration | not allowed before the callback: the old one still has the database, the session files and perhaps a CLI in the workspace |
+
+The host must go on iterating the app's main context until the callback has run. A libreclaw of its own (=lc_app_quit()=, SIGTERM) does step 1 as well before anything else, and then lets the process end the rest.
+
+With =track_messages=, a message that a stop cut off, or that had not had its turn, stays in the tracker for the next run. One stopped by =!stop= does not.
 
 A turn's =token_usage= row is written before the turn is answered (since
 0.48.0), so a host that reads the usage as the reply arrives finds that

@@ -4864,27 +4864,63 @@ lc_session_manager_hold_to_json(LcSessionManager *self)
                                     self->held_message);
 }
 
+GPtrArray *
+lc_session_manager_dup_sessions(LcSessionManager *self)
+{
+    GPtrArray *sessions = g_ptr_array_new_with_free_func(g_object_unref);
+    GHashTableIter iter;
+    gpointer value;
+
+    g_return_val_if_fail(LC_IS_SESSION_MANAGER(self), sessions);
+
+    g_hash_table_iter_init(&iter, self->sessions);
+    while (g_hash_table_iter_next(&iter, NULL, &value))
+        g_ptr_array_add(sessions, g_object_ref(value));
+    return sessions;
+}
+
+void
+lc_session_manager_close(LcSessionManager *self)
+{
+    g_autoptr(GPtrArray) sessions = NULL;
+    guint i;
+
+    g_return_if_fail(LC_IS_SESSION_MANAGER(self));
+
+    /* A copy: an answer given here may add or remove a session. */
+    self->stopped = TRUE;
+    sessions = lc_session_manager_dup_sessions(self);
+    for (i = 0; i < sessions->len; i++)
+        lc_session_close(g_ptr_array_index(sessions, i));
+}
+
+gboolean
+lc_session_manager_wait_turns(GPtrArray *sessions, gint64 end_time)
+{
+    gboolean ended = TRUE;
+    guint i;
+
+    for (i = 0; i < sessions->len; i++)
+        ended = lc_session_wait_worker(g_ptr_array_index(sessions, i),
+                                       end_time) && ended;
+    return ended;
+}
+
 gboolean
 lc_session_manager_stop_turns(LcSessionManager *self, guint timeout_ms)
 {
-    GHashTableIter iter;
-    gpointer value;
-    gint64 end_time;
-    gboolean ended = TRUE;
+    g_autoptr(GPtrArray) sessions = NULL;
+    guint i;
 
     g_return_val_if_fail(LC_IS_SESSION_MANAGER(self), FALSE);
 
-    self->stopped = TRUE;
-
     /* All of them first, so they end side by side and not in a row. */
-    g_hash_table_iter_init(&iter, self->sessions);
-    while (g_hash_table_iter_next(&iter, NULL, &value))
-        lc_session_stop_turns(LC_SESSION(value));
+    self->stopped = TRUE;
+    sessions = lc_session_manager_dup_sessions(self);
+    for (i = 0; i < sessions->len; i++)
+        lc_session_stop_turns(g_ptr_array_index(sessions, i));
 
-    end_time = g_get_monotonic_time() +
-               (gint64)timeout_ms * G_TIME_SPAN_MILLISECOND;
-    g_hash_table_iter_init(&iter, self->sessions);
-    while (g_hash_table_iter_next(&iter, NULL, &value))
-        ended = lc_session_wait_worker(LC_SESSION(value), end_time) && ended;
-    return ended;
+    return lc_session_manager_wait_turns(sessions,
+        g_get_monotonic_time() +
+        (gint64)timeout_ms * G_TIME_SPAN_MILLISECOND);
 }

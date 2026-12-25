@@ -147,7 +147,7 @@ typedef struct _LcTurnHold LcTurnHold;
  * spend with the next turn's.  Main thread.
  *
  * Returns: (transfer full) (nullable): the hold, or %NULL when there is no
- *   turn to hold or it is held already
+ *   turn to hold, it is held already or the session is closed
  */
 LcTurnHold *lc_session_hold_turn(LcSession *self);
 
@@ -160,9 +160,29 @@ LcTurnHold *lc_session_hold_turn(LcSession *self);
 void lc_turn_hold_release(LcTurnHold *hold);
 
 /*
+ * lc_session_test_set_worker_hook:
+ * @hook: (nullable): run by every turn's worker as the last thing it does
+ *
+ * Test seam: a worker that takes its time to end.
+ */
+void lc_session_test_set_worker_hook(void (*hook)(void));
+
+/*
+ * lc_session_close:
+ *
+ * For a host that is stopping, before it cancels anything: a held turn is
+ * finished here and now, so its answer goes out while the channels are
+ * still up, and no other turn starts.  A turn that is running goes on; a
+ * message that waited stays where it is, and one that comes later is
+ * answered with %G_IO_ERROR_CANCELLED.  For good.  Main thread, with the
+ * turns' main context pushed or default.
+ */
+void lc_session_close(LcSession *self);
+
+/*
  * lc_session_stop_turns:
  *
- * For a host that is stopping: cancels the running turn, which kills its
+ * lc_session_close(), and then cancels the running turn, which kills its
  * CLI and what that started, and answers every queued message, and any
  * that comes later, with %G_IO_ERROR_CANCELLED.  For good.  Main thread;
  * does not wait.

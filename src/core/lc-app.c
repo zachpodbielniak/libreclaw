@@ -342,6 +342,17 @@ static guint app_signals[APP_N_SIGNALS];
 
 static void app_drain_channels(LcApp *self, guint timeout_ms);
 
+/* Set on a message's cancellable by !stop / !kill. */
+#define USER_STOP_KEY "lc-user-stop"
+
+/* How far down an embedded app is. */
+typedef enum {
+    APP_STOP_NONE,
+    APP_STOP_TURNS,       /* its turns are cancelled and not all gone */
+    APP_STOP_CHANNELS,    /* its channels are closing */
+    APP_STOP_DONE
+} AppStopState;
+
 struct _LcApp {
     GObject           parent_instance;
 
@@ -421,6 +432,17 @@ struct _LcApp {
     gboolean          channel_connect_ready;
     gboolean          channels_connect_started;
     gboolean          channels_stopped;   /* the app is quitting or stopped */
+
+    /*
+     * The way down.  stopping is set first of all, before the held turns
+     * are answered; the rest is lc_app_stop_embedded_async()'s.
+     */
+    gboolean          stopping;
+    AppStopState      stop_state;
+    GPtrArray        *stop_tasks;         /* (element-type GTask) waiting */
+    gboolean          stop_timed_out;     /* a turn outlived the bound */
+    gint64            stop_deadline;      /* monotonic */
+    guint             stop_timer;
 };
 
 G_DEFINE_FINAL_TYPE(LcApp, lc_app, G_TYPE_OBJECT)
@@ -1325,7 +1347,7 @@ resume_refused(
 /* queued, losing the last turn's usage with a CRITICAL.               */
 /* ------------------------------------------------------------------ */
 
-/* How long lc_app_stop_embedded() waits for cancelled turns to end. */
+/* How long an embedded stop waits for its turns and channels to end. */
 #define APP_STOP_TURNS_MS (5 * 1000)
 
 /* How long dispose waits for queued rows before leaving them. */
@@ -2869,6 +2891,16 @@ app_weak_ref_new(LcApp *self)
     return ref;
 }
 
+/* Frees what app_weak_ref_new() made. */
+static void
+app_weak_ref_free(gpointer data)
+{
+    GWeakRef *ref = data;
+
+    g_weak_ref_clear(ref);
+    g_free(ref);
+}
+
 /*
  * Channels connect once, after startup load has settled and after
  * step 10.  Whichever happens second connects.
@@ -3076,6 +3108,29 @@ lc_app_save_sessions_for_shutdown(LcApp *self)
     g_clear_error(&error);
 }
 
+/*
+ * app_answer_held_turns:
+ *
+ * The first step of every way down: a turn that has its answer and waits
+ * only for its usage row (lc_session_hold_turn()) is finished now, and no
+ * other starts.  Before anything is cancelled and while the channels are
+ * up and the plugins there -- a cancelled one lost its answer, and one
+ * left to the loop had no channel to go to.  The row is written all the
+ * same: dispose waits for it.  The manager has every one of them: a
+ * session in use is not removed.
+ */
+static void
+app_answer_held_turns(LcApp *self)
+{
+    self->stopping = TRUE;
+    if (self->session_manager == NULL)
+        return;
+
+    g_main_context_push_thread_default(self->main_context);
+    lc_session_manager_close(self->session_manager);
+    g_main_context_pop_thread_default(self->main_context);
+}
+
 static void
 lc_app_dispose(GObject *object)
 {
@@ -3177,6 +3232,7 @@ lc_app_dispose(GObject *object)
         g_signal_handlers_disconnect_by_data(self->failover, self);
     g_clear_object(&self->failover);
     g_clear_pointer(&self->session_cancellables, g_hash_table_unref);
+    g_clear_pointer(&self->stop_tasks, g_ptr_array_unref);
     g_clear_pointer(&self->main_loop, g_main_loop_unref);
     g_clear_pointer(&self->config_path, g_free);
 
@@ -3244,6 +3300,7 @@ lc_app_init(LcApp *self)
     self->sessions_loaded        = TRUE;
     self->channel_connect_ready  = FALSE;
     self->channels_connect_started = FALSE;
+    self->stop_tasks = g_ptr_array_new_with_free_func(g_object_unref);
 }
 
 /* ------------------------------------------------------------------ */
@@ -3342,6 +3399,18 @@ lc_app_start_embedded(LcApp *self, GError **error)
     g_return_val_if_fail(LC_IS_APP(self), FALSE);
     g_return_val_if_fail(self->embedded_mode, FALSE);
 
+    /* Its sessions are closed for good, and its channels may still be
+     * going down. */
+    if (self->stopping) {
+        g_set_error(error, G_IO_ERROR,
+                    self->stop_state == APP_STOP_DONE ? G_IO_ERROR_CLOSED
+                                                      : G_IO_ERROR_PENDING,
+                    self->stop_state == APP_STOP_DONE
+                        ? "This app was stopped; start a new one"
+                        : "This app is still being stopped");
+        return FALSE;
+    }
+
     /*
      * Pushed so the *_async() family and g_task_new() report onto the
      * caller's loop.
@@ -3381,29 +3450,37 @@ lc_app_start_embedded(LcApp *self, GError **error)
     return TRUE;
 }
 
-/*
- * lc_app_stop_embedded:
- * @self: an #LcApp created via lc_app_new_embedded()
- *
- * Tears down components brought up by lc_app_start_embedded().
- * Ends the running turns and waits for their CLIs to go, up to
- * APP_STOP_TURNS_MS.  Disconnects channels, stops the cron scheduler,
- * deactivates plugins, and unrefs the podomation integration.  Does NOT unref
- * the shared_pod_engine — the host owns that.  Sessions are saved
- * synchronously first, while the manager is still alive.
- *
- * The channels are told to disconnect and not waited for: the host
- * keeps iterating the context, which is where the last of them finish.
- *
- * Since: 0.18.0
- */
-void
-lc_app_stop_embedded(LcApp *self)
-{
-    g_return_if_fail(LC_IS_APP(self));
-    g_return_if_fail(self->embedded_mode);
+/* The app's turns, waited for on a thread of their own. */
+typedef struct {
+    LcApp        *app;          /* owned ref, dropped on the app's context */
+    GMainContext *context;      /* owned ref */
+    GPtrArray    *sessions;     /* (element-type LcSession) owned */
+    gint64        end_time;
+    gboolean      ended;
+} StopWait;
 
-    g_info("lc_app_stop_embedded: shutting down components");
+static void
+stop_wait_free(gpointer data)
+{
+    StopWait *wait = data;
+
+    g_ptr_array_unref(wait->sessions);
+    g_object_unref(wait->app);
+    g_main_context_unref(wait->context);
+    g_free(wait);
+}
+
+/*
+ * The first half of an embedded stop: everything that is told rather than
+ * waited for.  Leaves the app in APP_STOP_TURNS.
+ */
+static void
+app_stop_begin(LcApp *self)
+{
+    self->stop_state = APP_STOP_TURNS;
+
+    g_info("Embedded app: shutting down components");
+    app_answer_held_turns(self);
     lc_app_save_sessions_for_shutdown(self);
 
     /* Same cleanup sequence lc_app_quit() performs, minus the main
@@ -3448,30 +3525,240 @@ lc_app_stop_embedded(LcApp *self)
             for (i = 0; i < pending->len; i++)
                 g_cancellable_cancel(g_ptr_array_index(pending, i));
         }
-        if (!lc_session_manager_stop_turns(self->session_manager,
-                                           APP_STOP_TURNS_MS))
-            g_warning("A turn was still running %d ms after it was told to "
-                      "stop", APP_STOP_TURNS_MS);
+        (void)lc_session_manager_stop_turns(self->session_manager, 0);
         g_main_context_pop_thread_default(self->main_context);
     }
+}
+
+/* Every lc_app_stop_embedded_async() waiting for this stop is answered. */
+static void
+app_stop_complete(LcApp *self)
+{
+    g_autoptr(GPtrArray) tasks = NULL;
+    guint i;
+
+    if (self->stop_state == APP_STOP_DONE)
+        return;
+
+    self->stop_state = APP_STOP_DONE;
+    lc_source_remove(self->stop_timer);
+    self->stop_timer = 0;
+
+    tasks = g_steal_pointer(&self->stop_tasks);
+    self->stop_tasks = g_ptr_array_new_with_free_func(g_object_unref);
+    for (i = 0; i < tasks->len; i++) {
+        GTask *task = g_ptr_array_index(tasks, i);
+
+        if (self->stop_timed_out)
+            g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_TIMED_OUT,
+                                    "A turn was still running %d ms after "
+                                    "it was told to stop",
+                                    APP_STOP_TURNS_MS);
+        else
+            g_task_return_boolean(task, TRUE);
+    }
+}
+
+static void
+on_stop_channels_closed(
+    GObject      *source,
+    GAsyncResult *result,
+    gpointer      user_data
+){
+    GWeakRef        *ref = user_data;
+    g_autoptr(LcApp) self = g_weak_ref_get(ref);
+    g_autoptr(GError) error = NULL;
+
+    app_weak_ref_free(ref);
+    if (!lc_channel_manager_disconnect_all_finish(LC_CHANNEL_MANAGER(source),
+                                                  result, &error))
+        g_message("Shutdown: a channel did not close cleanly: %s",
+                  error->message);
+    if (self != NULL)
+        app_stop_complete(self);
+}
+
+static gboolean
+on_stop_channels_deadline(gpointer user_data)
+{
+    LcApp *self = LC_APP(user_data);
+
+    g_message("Shutdown: channels still closing after %d ms",
+              APP_STOP_TURNS_MS);
+    self->stop_timer = 0;
+    app_stop_complete(self);
+    return G_SOURCE_REMOVE;
+}
+
+/*
+ * The second half: the turns are gone, or as gone as the bound lets them
+ * be.  The channels are told to close; on_stop_channels_closed() or the
+ * deadline finishes the stop for whoever waits for it on the loop.
+ */
+static void
+app_stop_end(LcApp *self, gboolean turns_ended)
+{
+    if (self->stop_state != APP_STOP_TURNS)
+        return;
+
+    self->stop_state = APP_STOP_CHANNELS;
+    self->stop_timed_out = !turns_ended;
+    if (!turns_ended)
+        g_warning("A turn was still running %d ms after it was told to "
+                  "stop", APP_STOP_TURNS_MS);
 
     if (self->podomation != NULL) {
         lc_podomation_stop(self->podomation);
         g_clear_object(&self->podomation);
     }
 
-    /* Said above, and not done: a stopped agent's channels went on
-     * polling and receiving for as long as the host held the app. */
-    self->channels_stopped = TRUE;
-    if (self->channel_manager != NULL) {
-        g_main_context_push_thread_default(self->main_context);
-        lc_channel_manager_disconnect_all_async(self->channel_manager, NULL,
-                                                NULL, NULL);
-        g_main_context_pop_thread_default(self->main_context);
-    }
-
     /* The shared_pod_engine is borrowed — do not unref. */
     self->shared_pod_engine = NULL;
+
+    /* A stopped agent's channels went on polling and receiving for as
+     * long as the host held the app. */
+    self->channels_stopped = TRUE;
+    if (self->channel_manager == NULL) {
+        app_stop_complete(self);
+        return;
+    }
+
+    g_main_context_push_thread_default(self->main_context);
+    if (self->stop_tasks->len > 0) {
+        gint64 left = (self->stop_deadline - g_get_monotonic_time()) /
+                      G_TIME_SPAN_MILLISECOND;
+
+        self->stop_timer = lc_timeout_add((guint)MAX(left, 0),
+                                          on_stop_channels_deadline, self);
+    }
+    lc_channel_manager_disconnect_all_async(self->channel_manager, NULL,
+                                            on_stop_channels_closed,
+                                            app_weak_ref_new(self));
+    g_main_context_pop_thread_default(self->main_context);
+}
+
+static gboolean
+on_stop_turns_ended(gpointer user_data)
+{
+    StopWait *wait = user_data;
+
+    app_stop_end(wait->app, wait->ended);
+    return G_SOURCE_REMOVE;
+}
+
+static gpointer
+stop_wait_main(gpointer data)
+{
+    StopWait *wait = data;
+    GSource *source = g_idle_source_new();
+
+    wait->ended = lc_session_manager_wait_turns(wait->sessions,
+                                                wait->end_time);
+
+    g_source_set_priority(source, G_PRIORITY_DEFAULT);
+    g_source_set_callback(source, on_stop_turns_ended, wait,
+                          stop_wait_free);
+    g_source_attach(source, wait->context);
+    g_source_unref(source);
+    return NULL;
+}
+
+/*
+ * lc_app_stop_embedded_async: see the header for what may be called when.
+ *
+ * The wait for the workers is on a thread of its own and not one of the
+ * GTask pool's: that is where the turns run, and a pool full of turns
+ * that will not end would keep the wait -- and its deadline -- queued
+ * behind them.
+ */
+void
+lc_app_stop_embedded_async(
+    LcApp               *self,
+    GAsyncReadyCallback  callback,
+    gpointer             user_data
+){
+    g_autoptr(GTask) task = NULL;
+    StopWait *wait;
+
+    g_return_if_fail(LC_IS_APP(self));
+    g_return_if_fail(self->embedded_mode);
+
+    task = g_task_new(self, NULL, callback, user_data);
+    g_task_set_source_tag(task, lc_app_stop_embedded_async);
+
+    if (self->stop_state == APP_STOP_DONE) {
+        g_task_return_boolean(task, TRUE);
+        return;
+    }
+
+    g_ptr_array_add(self->stop_tasks, g_steal_pointer(&task));
+    if (self->stop_state != APP_STOP_NONE)
+        return;
+
+    self->stop_deadline = g_get_monotonic_time() +
+                          (gint64)APP_STOP_TURNS_MS * G_TIME_SPAN_MILLISECOND;
+    app_stop_begin(self);
+
+    wait = g_new0(StopWait, 1);
+    wait->app = g_object_ref(self);
+    wait->context = g_main_context_ref(self->main_context != NULL
+                                           ? self->main_context
+                                           : g_main_context_default());
+    wait->sessions = self->session_manager != NULL
+        ? lc_session_manager_dup_sessions(self->session_manager)
+        : g_ptr_array_new_with_free_func(g_object_unref);
+    wait->end_time = self->stop_deadline;
+    g_thread_unref(g_thread_new("lc-stop-wait", stop_wait_main, wait));
+}
+
+gboolean
+lc_app_stop_embedded_finish(
+    LcApp         *self,
+    GAsyncResult  *result,
+    GError       **error
+){
+    g_return_val_if_fail(LC_IS_APP(self), FALSE);
+    g_return_val_if_fail(g_task_is_valid(result, self), FALSE);
+
+    return g_task_propagate_boolean(G_TASK(result), error);
+}
+
+/*
+ * lc_app_stop_embedded:
+ * @self: an #LcApp created via lc_app_new_embedded()
+ *
+ * lc_app_stop_embedded_async() for a caller with no loop to go on with:
+ * blocks until the turns are gone, up to APP_STOP_TURNS_MS.  The channels
+ * are told to disconnect and not waited for: the host keeps iterating the
+ * context, which is where the last of them finish.
+ *
+ * Since: 0.18.0
+ */
+void
+lc_app_stop_embedded(LcApp *self)
+{
+    gboolean ended = TRUE;
+
+    g_return_if_fail(LC_IS_APP(self));
+    g_return_if_fail(self->embedded_mode);
+
+    if (self->stop_state == APP_STOP_DONE)
+        return;
+
+    if (self->stop_state == APP_STOP_NONE)
+        app_stop_begin(self);
+    if (self->stop_state == APP_STOP_TURNS) {
+        if (self->session_manager != NULL) {
+            g_autoptr(GPtrArray) sessions =
+                lc_session_manager_dup_sessions(self->session_manager);
+
+            ended = lc_session_manager_wait_turns(sessions,
+                g_get_monotonic_time() +
+                (gint64)APP_STOP_TURNS_MS * G_TIME_SPAN_MILLISECOND);
+        }
+        app_stop_end(self, ended);
+    }
+    app_stop_complete(self);
 }
 
 /* ------------------------------------------------------------------ */
@@ -5914,7 +6201,9 @@ lc_app_run(LcApp *self)
         g_main_loop_run(self->main_loop);
         g_info("Main loop exited");
 
-        /* quit() already saved.  A loop that left another way still flushes. */
+        /* quit() already did both.  A loop that left another way still
+         * answers and saves. */
+        app_answer_held_turns(self);
         lc_app_save_sessions_for_shutdown(self);
 
         /* Channels down, their last writes on disk, before the process
@@ -6027,6 +6316,7 @@ lc_app_quit(LcApp *self)
     g_return_if_fail(LC_IS_APP(self));
 
     g_info("Shutdown requested");
+    app_answer_held_turns(self);
     self->channels_stopped = TRUE;
     lc_app_save_sessions_for_shutdown(self);
 
@@ -9392,6 +9682,9 @@ process_msg_after_hooks(
                     pending = session_cancellable_running(self, s_key);
 
                     if (pending != NULL) {
+                        /* Not to be taken up again by the next run. */
+                        g_object_set_data(G_OBJECT(pending), USER_STOP_KEY,
+                                          GINT_TO_POINTER(1));
                         g_cancellable_cancel(pending);
                         reply_text = "Stopped.";
                     } else {
@@ -11316,7 +11609,8 @@ app_start_tts(
     GTask         *task;
     gboolean       tts_active;
 
-    if (app->audio_manager == NULL
+    /* On the way down the text goes out while it can, without audio. */
+    if (app->audio_manager == NULL || app->stopping
         || g_strcmp0(data->tts_override, "off") == 0)
         return FALSE;
 
@@ -11524,6 +11818,20 @@ session_cancellable_running(
     return g_ptr_array_index(pending, 0);
 }
 
+/* Whether @error is the app's own stop, and not a person's !stop, which
+ * marks the message's @cancellable. */
+static gboolean
+app_stop_cut_off(
+    LcApp        *app,
+    const GError *error,
+    GCancellable *cancellable
+){
+    return app->stopping &&
+           g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED) &&
+           (cancellable == NULL ||
+            g_object_get_data(G_OBJECT(cancellable), USER_STOP_KEY) == NULL);
+}
+
 static void
 on_process_message_finish(
     GObject      *source,
@@ -11606,8 +11914,14 @@ on_process_message_finish(
     /* Stop progress timer */
     stop_progress_timer(data);
 
-    /* Remove from in-flight message tracker (regardless of outcome) */
-    if (data->tracked_message_id != NULL) {
+    /*
+     * Out of the in-flight tracker, however it ended -- but for a message
+     * our own stop cut off or never got to.  That one is what the tracker
+     * is for: the next run takes it up again.  One a person stopped is
+     * done with.
+     */
+    if (data->tracked_message_id != NULL &&
+        !app_stop_cut_off(app, error, data->cancellable)) {
         lc_message_tracker_remove(app->message_tracker,
                                    data->tracked_message_id);
     }
@@ -13944,11 +14258,18 @@ on_resume_message_finish(
     if (app == NULL)
         goto out;
 
+    outbound = lc_session_process_message_finish(session, result, &error);
+
+    /* Cut off again, by our own stop: the next run has another go. */
+    if (app_stop_cut_off(app, error, NULL)) {
+        g_clear_error(&error);
+        goto out;
+    }
+
     /* Remove from tracker regardless of success/failure */
     lc_message_tracker_remove(app->message_tracker,
                                data->tracked_message_id);
 
-    outbound = lc_session_process_message_finish(session, result, &error);
     if (outbound == NULL && error != NULL) {
         g_warning("Resume '%s': AI processing failed: %s",
                   data->tracked_message_id, error->message);
