@@ -496,6 +496,26 @@ job_id_is_valid(const gchar *job_id)
     return TRUE;
 }
 
+/*
+ * job_id_of_state_file:
+ *
+ * The id of the job whose state file is called @name, or %NULL when it is
+ * some other file.  The jobs directory also holds <id>.usage.json, what a
+ * prompt job used, and taking every ".json" for a state made each finished
+ * one a job "<id>.usage" with no state to read -- which counted as running,
+ * so four of them filled the default limit.
+ */
+static gchar *
+job_id_of_state_file(const gchar *name)
+{
+    g_autofree gchar *id = NULL;
+
+    if (!g_str_has_suffix(name, ".json"))
+        return NULL;
+    id = g_strndup(name, strlen(name) - strlen(".json"));
+    return job_id_is_valid(id) ? g_steal_pointer(&id) : NULL;
+}
+
 static gchar *
 job_state_path(LcSubagent *self, const gchar *job_id)
 {
@@ -776,13 +796,10 @@ count_running_jobs(LcSubagent *self, GError **error)
         g_autofree gchar  *id = NULL;
         g_autoptr(GError)  local = NULL;
         LcSubagentStatus   status = LC_SUBAGENT_STATUS_RUNNING;
-        gsize              n;
 
-        if (!g_str_has_suffix(name, ".json"))
+        id = job_id_of_state_file(name);
+        if (id == NULL)
             continue;
-
-        n  = strlen(name);
-        id = g_strndup(name, n - 5);
 
         /* An unreadable state file is counted as running: refusing a
          * dispatch is recoverable, exceeding the cap is not. */
@@ -1570,10 +1587,10 @@ lc_subagent_list(LcSubagent  *self,
     }
 
     while ((name = g_dir_read_name(dir)) != NULL) {
-        if (g_str_has_suffix(name, ".json")) {
-            gsize n = strlen(name);
-            g_ptr_array_add(out, g_strndup(name, n - 5));
-        }
+        gchar *id = job_id_of_state_file(name);
+
+        if (id != NULL)
+            g_ptr_array_add(out, id);
     }
     return out;
 }
@@ -1616,12 +1633,10 @@ reap_locked(LcSubagent  *self,
         g_autofree gchar *announced_path = NULL;
         JobRecord rec = { 0 };
         LcSubagentStatus status = LC_SUBAGENT_STATUS_RUNNING;
-        gsize n;
 
-        if (!g_str_has_suffix(name, ".json"))
+        id = job_id_of_state_file(name);
+        if (id == NULL)
             continue;
-        n = strlen(name);
-        id = g_strndup(name, n - 5);
 
         if (!status_internal(self, id, &status, &local)) {
             g_clear_error(&local);

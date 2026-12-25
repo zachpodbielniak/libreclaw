@@ -886,6 +886,53 @@ test_max_concurrent_jobs(Fixture       *f,
     g_assert_error(err, LC_SUBAGENT_ERROR, LC_SUBAGENT_ERROR_LIMIT);
 }
 
+/*
+ * A finished prompt job leaves <id>.usage.json beside its state, and that
+ * is not a job: with a limit of 2, one after another may run for ever, and
+ * the list names each once.
+ */
+static void
+test_finished_prompt_jobs_free_the_limit(Fixture       *f,
+                                         gconstpointer  user_data)
+{
+    g_autoptr(LcSubagent) agent = NULL;
+    g_autoptr(GError) err = NULL;
+    g_autoptr(GPtrArray) ids = NULL;
+    g_autofree gchar *worker = g_build_filename(f->state_dir, "worker", NULL);
+    guint i;
+
+    (void)user_data;
+
+    /* Writes the usage file it was told to, as the real worker does. */
+    g_assert_true(g_file_set_contents(worker,
+        "#!/bin/sh\n"
+        "while [ $# -gt 0 ]; do\n"
+        "  case $1 in --usage-file) echo '{}' > \"$2\"; shift;; esac\n"
+        "  shift\n"
+        "done\n", -1, NULL));
+    g_assert_cmpint(g_chmod(worker, 0700), ==, 0);
+    g_setenv("LIBRECLAW_SUBAGENT_WORKER", worker, TRUE);
+
+    agent = lc_subagent_new(TRUE, f->state_dir, 2);
+    for (i = 0; i < 4; i++) {
+        g_autofree gchar *id = lc_subagent_dispatch_prompt(
+            agent, "hi", "m", NULL, NULL, NULL, NULL, NULL, FALSE, &err);
+        g_autofree gchar *usage = NULL;
+
+        g_assert_no_error(err);
+        wait_terminal(agent, id, 5000);
+        usage = g_strdup_printf("%s/jobs/%s.usage.json", f->state_dir, id);
+        g_assert_true(g_file_test(usage, G_FILE_TEST_EXISTS));
+    }
+
+    ids = lc_subagent_list(agent, &err);
+    g_assert_no_error(err);
+    g_assert_cmpuint(ids->len, ==, 4);
+    for (i = 0; i < ids->len; i++)
+        g_assert_null(strchr(g_ptr_array_index(ids, i), '.'));
+    g_unsetenv("LIBRECLAW_SUBAGENT_WORKER");
+}
+
 static void
 test_dispatch_rejects_empty_command(Fixture       *f,
                                     gconstpointer  user_data)
@@ -2859,6 +2906,8 @@ main(int argc, char *argv[])
                fixture_setup, test_reap_respects_ttl, fixture_teardown);
     g_test_add("/subagent/max-concurrent-jobs", Fixture, NULL,
                fixture_setup, test_max_concurrent_jobs, fixture_teardown);
+    g_test_add("/subagent/finished-prompt-jobs-free-the-limit", Fixture, NULL,
+               fixture_setup, test_finished_prompt_jobs_free_the_limit, fixture_teardown);
     g_test_add("/subagent/dispatch-rejects-empty-command", Fixture, NULL,
                fixture_setup, test_dispatch_rejects_empty_command,
                fixture_teardown);
