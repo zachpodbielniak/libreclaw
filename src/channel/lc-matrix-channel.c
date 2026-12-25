@@ -13,6 +13,7 @@
 #include "channel/lc-mention-pill-private.h"
 #include "util/lc-source.h"
 #include "util/lc-http.h"
+#include "util/lc-text-split.h"
 #include "util/lc-text-transform.h"
 
 #include <fcntl.h>
@@ -20,8 +21,10 @@
 #include <libsoup/soup.h>
 #include <json-glib/json-glib.h>
 #include <yaml-glib.h>
+#include <cmark.h>
 
 #include <errno.h>
+#include <stdlib.h>
 #include <string.h>
 #include <glib/gstdio.h>
 
@@ -50,6 +53,32 @@
  */
 #define PENDING_TEXT_MAX           (32)
 #define PENDING_TEXT_MAX_AGE_US    (G_USEC_PER_SEC * 300)
+
+/*
+ * A text event (VENTURE #1034).  The spec's limit is 64 KiB for the whole
+ * event as the server stores it: ids, hashes and signatures come on top
+ * of our content, so that gets 60 KiB.  A server with a lower limit of
+ * its own is met by halving, this often, and never below the minimum.
+ */
+#define TEXT_CONTENT_MAX           (60 * 1024)
+#define TEXT_MAX_SHRINKS           (3)
+#define TEXT_MIN_CONTENT           (4096)
+
+/* No answer, a 429 or a 5xx is tried again: 1, 2, 4 and 8 seconds. */
+#define TEXT_MAX_RETRIES           (4)
+#define TEXT_RETRY_MS              (1000)
+#define TEXT_RETRY_AFTER_MAX_MS    (60000)
+static guint text_retry_ms = TEXT_RETRY_MS;
+/* What those waits add up to.  A reply that waited behind one that failed
+ * this way has used up as much of it as it waited, and gets a single try
+ * when nothing is left.  After ten times that it is not tried at all, if
+ * the one before it had a single try too and failed the same way: a
+ * room's replies fail soon after they were written, not one after the
+ * other, and none for what was in another. */
+#define TEXT_BUDGET_MS             (((gint64)text_retry_ms << TEXT_MAX_RETRIES) - text_retry_ms)
+#define TEXT_WAIT_MAX_MS           (TEXT_BUDGET_MS * 10)
+/* Replies waiting for their turn, per room; the oldest goes first. */
+#define TEXT_WAITING_MAX           (50)
 
 /* The reaction maps forget everything past this many entries: losing an
  * old entry only means an old reaction's removal goes unreported. */
@@ -150,6 +179,10 @@ struct _LcMatrixChannel
      */
     GQueue         *pending_text;
 
+    /* Every reply text not finished yet, in order: TextJob. */
+    GList          *text_jobs;
+    gboolean        failing_text;     /* fail_pending_text() runs */
+
     /*
      * Reactions (Since 0.32.0).
      *
@@ -247,6 +280,7 @@ static gboolean on_sync_watchdog_timeout(gpointer user_data);
 static void     matrix_send_text_async(LcMatrixChannel   *self,
                                        LcOutboundMessage *msg,
                                        GTask             *task);
+typedef struct _TextJob TextJob;
 static void     flush_pending_text(LcMatrixChannel *self);
 static void     fail_pending_text(LcMatrixChannel *self,
                                   const gchar     *reason);
@@ -274,16 +308,51 @@ static void     inbound_drop_all(LcMatrixChannel *self);
 /* thrown away.                                                              */
 /* ========================================================================= */
 
+/*
+ * A reply's text on its way out, in as many events as it needs (VENTURE
+ * #1034).  One event is PUT when the one before it was accepted; one that
+ * fails for good ends the job, so the room never gets the end of a reply
+ * without its middle.
+ */
+struct _TextJob {
+    LcMatrixChannel   *self;       /* borrowed: the task holds it */
+    LcOutboundMessage *msg;        /* owned copy */
+    GTask             *task;       /* owned: completed exactly once */
+    gchar             *body;       /* without speech tags */
+    gchar             *html;       /* of the whole body, or NULL */
+    LcTextSplitter    *splitter;
+    gchar             *part;       /* the part being sent, or NULL */
+    gchar             *json;       /* its event's content */
+    gchar             *txn_id;     /* the same for every try of it, so the
+                                    * server posts it once */
+    guint              parts_sent;
+    gboolean           more_parts;
+    gsize              size_max;   /* the largest content to send */
+    guint              shrinks;
+    guint              tries;      /* failed ones of this part */
+    guint              retry_id;   /* lc_source token */
+    gboolean           in_flight;
+    gboolean           dropped;    /* the channel went away meanwhile */
+    gboolean           started;
+    gboolean           waiting;    /* for the ones before it in the room */
+    gint64             ready_us;   /* monotonic: when it took its place */
+    gint64             waited_ms;  /* behind texts the server did not take */
+    gchar             *unreachable; /* why the server did not take it: no
+                                     * answer or a 5xx; else NULL */
+};
+
+static void text_job_run(TextJob *job);
+static void text_job_drop(TextJob *job, const gchar *reason);
+
 typedef struct {
-    LcOutboundMessage *msg;       /* owned copy: the caller's may be freed */
-    GTask             *task;      /* owned: must be completed exactly once */
-    gint64             queued_at; /* monotonic, for the staleness bound    */
+    TextJob           *job;       /* the channel's text_jobs has it too */
+    gint64             queued_at; /* monotonic, for the staleness bound */
 } PendingText;
 
 /*
  * pending_text_fail:
  *
- * Completes @pending's task with an error and frees it.  Every exit
+ * Fails @pending's job and frees it.  Every exit
  * from the queue that is not a send goes through here, so a queued
  * task can never be dropped on the floor -- that would strand the
  * caller's callback, which is the failure this whole path exists to
@@ -292,36 +361,19 @@ typedef struct {
 static void
 pending_text_fail(PendingText *pending, const gchar *reason)
 {
-    const gchar *room;
-
-    room = lc_outbound_message_get_target_room(pending->msg);
-
-    /*
-     * Loud on purpose.  The caller's callback is almost always NULL,
-     * so without this line a dropped reply leaves no trace anywhere.
-     */
-    g_warning("matrix-channel: dropping queued reply to %s: %s",
-              room != NULL ? room : "(no room)", reason);
-
-    g_task_return_new_error(pending->task, LC_ERROR, LC_ERROR_CHANNEL_SEND,
-                            "Matrix reply dropped: %s", reason);
-    g_object_unref(pending->task);
-    lc_outbound_message_free(pending->msg);
+    text_job_drop(pending->job, reason);
     g_free(pending);
 }
 
 /*
  * queue_pending_text:
  *
- * Defers @msg's m.text event until the channel is CONNECTED again.
- * Takes ownership of @task; copies @msg, because the caller's copy
- * belongs to the upload context and dies as soon as we return.
+ * Defers @job's next m.text event until the channel is CONNECTED again.
  */
 static void
 queue_pending_text(
-    LcMatrixChannel   *self,
-    LcOutboundMessage *msg,
-    GTask             *task
+    LcMatrixChannel *self,
+    TextJob         *job
 ){
     PendingText *pending;
 
@@ -337,15 +389,14 @@ queue_pending_text(
     }
 
     pending            = g_new0(PendingText, 1);
-    pending->msg       = lc_outbound_message_copy(msg);
-    pending->task      = task;
+    pending->job       = job;
     pending->queued_at = g_get_monotonic_time();
 
     g_queue_push_tail(self->pending_text, pending);
 
     g_debug("matrix-channel: channel not connected, holding reply to %s "
             "until reconnect (%u queued)",
-            lc_outbound_message_get_target_room(msg),
+            lc_outbound_message_get_target_room(job->msg),
             g_queue_get_length(self->pending_text));
 }
 
@@ -356,7 +407,7 @@ queue_pending_text(
  * the order they were produced in.
  *
  * Called on the transition to CONNECTED.  The queue is detached before
- * anything is dispatched: matrix_send_text_async() re-queues when the
+ * anything is dispatched: text_job_run() re-queues when the
  * channel is not connected, and draining in place would let it push
  * onto the very queue being drained.
  */
@@ -389,8 +440,7 @@ flush_pending_text(LcMatrixChannel *self)
             continue;
         }
 
-        matrix_send_text_async(self, pending->msg, pending->task);
-        lc_outbound_message_free(pending->msg);
+        text_job_run(pending->job);
         g_free(pending);
     }
 
@@ -400,20 +450,37 @@ flush_pending_text(LcMatrixChannel *self)
 /*
  * fail_pending_text:
  *
- * Empties the queue, failing every entry with @reason.  Used where the
+ * Empties the queue, failing every entry with @reason, and fails the
+ * replies that wait for a retry or for their turn.  Used where the
  * channel is going away for good (disconnect, dispose) and no flush is
- * ever coming.
+ * ever coming.  One whose request is out ends with its answer, and sends
+ * nothing more.
  */
 static void
 fail_pending_text(LcMatrixChannel *self, const gchar *reason)
 {
     PendingText *pending;
+    GList *l;
 
     if (self->pending_text == NULL)
         return;
 
+    /* None of them starts another that waited behind it. */
+    self->failing_text = TRUE;
     while ((pending = g_queue_pop_head(self->pending_text)) != NULL)
         pending_text_fail(pending, reason);
+
+    l = self->text_jobs;
+    while (l != NULL) {
+        TextJob *job = l->data;
+
+        l = l->next;
+        if (job->in_flight)
+            job->dropped = TRUE;
+        else
+            text_job_drop(job, reason);
+    }
+    self->failing_text = FALSE;
 }
 
 /* ========================================================================= */
@@ -5169,43 +5236,6 @@ event_id_of_reply(GBytes *body)
         json_node_get_object(root), "event_id", NULL));
 }
 
-static void
-on_send_response(
-    GObject      *source,
-    GAsyncResult *res,
-    gpointer      user_data
-){
-    GTask *task = G_TASK(user_data);
-    GError *error = NULL;
-    g_autoptr(GBytes) reply = NULL;
-
-    reply = lc_http_send_and_read_finish(SOUP_SESSION(source), res, &error);
-
-    /* Keep the sent event's id: a reaction on it is on our words. */
-    if (error == NULL) {
-        LcMatrixChannel *self = LC_MATRIX_CHANNEL(g_task_get_source_object(task));
-        g_autofree gchar *event_id = event_id_of_reply(reply);
-
-        remember_own_message(self, event_id,
-            g_object_get_data(G_OBJECT(task), "lc-matrix-sent-body"));
-    }
-
-    if (error != NULL) {
-        /*
-         * Log before handing the error back.  Callers routinely pass a
-         * NULL callback (every send in lc-app.c does), which means the
-         * GTask this returns into is never read -- so without this line
-         * a failed reply leaves no trace at all.
-         */
-        g_warning("matrix-channel: reply failed to send: %s", error->message);
-        g_task_return_error(task, error);
-    } else {
-        g_task_return_boolean(task, TRUE);
-    }
-
-    g_object_unref(task);
-}
-
 /*
  * mxid_localpart:
  *
@@ -5747,32 +5777,488 @@ on_attachments_uploaded(
     matrix_send_text_async(ctx->channel, ctx->msg, outer);
 }
 
+/* ========================================================================= */
+/* Outbound text                                                             */
+/* ========================================================================= */
+
+static void
+text_job_free(TextJob *job)
+{
+    if (job->retry_id != 0)
+        lc_source_remove(job->retry_id);
+    g_clear_pointer(&job->splitter, lc_text_splitter_free);
+    lc_outbound_message_free(job->msg);
+    g_free(job->body);
+    g_free(job->html);
+    g_free(job->part);
+    g_free(job->json);
+    g_free(job->txn_id);
+    g_free(job->unreachable);
+    g_object_unref(job->task);
+    g_free(job);
+}
+
+/* The first text to @room that is not finished, or NULL; with @waiting,
+ * of those that wait for their turn, and @count says how many do. */
+static TextJob *
+first_text(
+    LcMatrixChannel *self,
+    const gchar     *room,
+    gboolean         waiting,
+    guint           *count
+){
+    TextJob *first = NULL;
+    GList *l;
+
+    *count = 0;
+    for (l = self->text_jobs; l != NULL; l = l->next) {
+        TextJob *job = l->data;
+
+        if ((waiting && !job->waiting) ||
+            g_strcmp0(lc_outbound_message_get_target_room(job->msg),
+                      room) != 0)
+            continue;
+        (*count)++;
+        if (first == NULL)
+            first = job;
+    }
+    return first;
+}
+
 /*
- * matrix_send_text_async:
+ * run_next_text:
  *
- * Builds and PUTs the m.text event.  Takes ownership of @task.
+ * A text to @room is out, or failed: the next one's turn, if it waits for
+ * it.  @unreachable: why the server did not take the one before, or NULL.
+ * What the next one waited for it counts as tried.  It is not tried at
+ * all only when that was long, and the one before was on its @last_try:
+ * then the server has not come back.
  */
 static void
-matrix_send_text_async(
-    LcMatrixChannel   *self,
-    LcOutboundMessage *msg,
-    GTask             *task
+run_next_text(
+    LcMatrixChannel *self,
+    const gchar     *room,
+    const gchar     *unreachable,
+    gboolean         last_try
 ){
+    guint count;
+    TextJob *next = first_text(self, room, FALSE, &count);
+
+    if (next == NULL || !next->waiting)
+        return;
+    next->waiting = FALSE;
+    if (unreachable != NULL)
+        next->waited_ms = (g_get_monotonic_time() - next->ready_us) / 1000;
+    if (unreachable != NULL && last_try &&
+        next->waited_ms >= TEXT_WAIT_MAX_MS) {
+        g_autofree gchar *why = g_strdup_printf(
+            "not tried after %" G_GINT64_FORMAT " s, the homeserver did not "
+            "take those before it: %s", next->waited_ms / 1000, unreachable);
+
+        /* its end gives the next one its turn, for the same reason */
+        next->unreachable = g_strdup(unreachable);
+        text_job_drop(next, why);
+        return;
+    }
+    text_job_run(next);
+}
+
+/* Completes the caller's task, with @error (transfer full) or success. */
+static void
+text_job_finish(
+    TextJob *job,
+    GError  *error
+){
+    g_autoptr(LcMatrixChannel) self = g_object_ref(job->self);
+    g_autofree gchar *room = g_strdup(
+        lc_outbound_message_get_target_room(job->msg));
+    g_autofree gchar *unreachable = g_steal_pointer(&job->unreachable);
+    gboolean last_try = job->waited_ms >= TEXT_BUDGET_MS;
+
+    self->text_jobs = g_list_remove(self->text_jobs, job);
+    if (error != NULL)
+        g_task_return_error(job->task, error);
+    else
+        g_task_return_boolean(job->task, TRUE);
+    text_job_free(job);
+
+    if (!self->failing_text)
+        run_next_text(self, room, unreachable, last_try);
+}
+
+/*
+ * text_job_fail:
+ *
+ * The reply, or the rest of it, is not sent.  Logged before the error is
+ * handed back: callers routinely pass no callback (every send in lc-app.c
+ * does), and a rule on on_message_failed is not in every pod.  It names
+ * the room and the reason, never the words.
+ */
+static void
+text_job_fail(
+    TextJob     *job,
+    const gchar *reason
+){
+    GError *error;
+
+    error = g_error_new(LC_ERROR, LC_ERROR_CHANNEL_SEND,
+                        "Matrix send failed: %s", reason);
+    if (job->parts_sent > 0)
+        g_prefix_error(&error, "after %u part%s of the text were sent: ",
+                       job->parts_sent, job->parts_sent == 1 ? "" : "s");
+    g_warning("matrix-channel: reply to %s failed to send: %s",
+              lc_outbound_message_get_target_room(job->msg), error->message);
+    text_job_finish(job, error);
+}
+
+/* The same for a reply that was waiting when the channel went away. */
+static void
+text_job_drop(
+    TextJob     *job,
+    const gchar *reason
+){
+    g_warning("matrix-channel: dropping queued reply to %s: %s",
+              lc_outbound_message_get_target_room(job->msg), reason);
+    text_job_finish(job, g_error_new(LC_ERROR, LC_ERROR_CHANNEL_SEND,
+                                     "Matrix reply dropped: %s", reason));
+}
+
+/*
+ * build_text_json:
+ *
+ * The m.text content for @part of the job's text.  A text sent whole
+ * keeps the HTML it came with; a part of one is markdown of its own and
+ * is rendered here.  Only the first part names the mentioned and quotes
+ * the message it answers, so one reply is one notification.
+ */
+static gchar *
+build_text_json(
+    TextJob     *job,
+    const gchar *part
+){
+    LcMatrixChannel *self = job->self;
     const gchar *room;
-    const gchar *body;
-    const gchar *html_body;
     const gchar *thread_id;
+    const gchar *html = NULL;
     GPtrArray *mentions;
+    gboolean first = job->parts_sent == 0;
+    g_autofree gchar *rendered = NULL;
     g_autofree gchar *pilled_html = NULL;
-    g_autofree gchar *display_body = NULL;
-    g_autofree gchar *display_html = NULL;
-    g_autofree gchar *txn_id = NULL;
-    g_autofree gchar *encoded_room = NULL;
-    g_autofree gchar *url = NULL;
     g_autoptr(JsonBuilder) builder = NULL;
     g_autoptr(JsonGenerator) gen = NULL;
     g_autoptr(JsonNode) root_node = NULL;
-    g_autofree gchar *json_str = NULL;
+
+    room      = lc_outbound_message_get_target_room(job->msg);
+    thread_id = lc_outbound_message_get_thread_id(job->msg);
+    mentions  = lc_outbound_message_get_mentions(job->msg);
+
+    builder = json_builder_new();
+    json_builder_begin_object(builder);
+
+    json_builder_set_member_name(builder, "msgtype");
+    json_builder_add_string_value(builder, "m.text");
+
+    json_builder_set_member_name(builder, "body");
+    json_builder_add_string_value(builder, part);
+
+    /* Inject mention pill links into the HTML body */
+    if (job->html != NULL && first && strcmp(part, job->body) == 0) {
+        html = job->html;
+    } else if (job->html != NULL) {
+        gchar *raw = cmark_markdown_to_html(part, strlen(part),
+                                            CMARK_OPT_DEFAULT);
+
+        rendered = g_strdup(raw);
+        free(raw);
+        html = rendered;
+    }
+    if (html != NULL)
+        pilled_html = lc_mention_pill_inject(
+            html, mentions, room_display_names(self, room, FALSE));
+
+    /* Include HTML body if provided */
+    if (pilled_html != NULL && pilled_html[0] != '\0') {
+        json_builder_set_member_name(builder, "format");
+        json_builder_add_string_value(builder, "org.matrix.custom.html");
+
+        json_builder_set_member_name(builder, "formatted_body");
+        json_builder_add_string_value(builder, pilled_html);
+    }
+
+    /* Include mentions if any: an empty list says "nobody", or a client
+     * may take a name in a later part for a mention. */
+    if (mentions != NULL && mentions->len > 0) {
+        guint i;
+
+        json_builder_set_member_name(builder, "m.mentions");
+        json_builder_begin_object(builder);
+        json_builder_set_member_name(builder, "user_ids");
+        json_builder_begin_array(builder);
+
+        for (i = 0; first && i < mentions->len; i++) {
+            const gchar *mention = (const gchar *)g_ptr_array_index(mentions, i);
+            json_builder_add_string_value(builder, mention);
+        }
+
+        json_builder_end_array(builder);
+        json_builder_end_object(builder);
+    }
+
+    /* Smart reply: when thread_id is set (bot was @-mentioned in a group
+     * room), anchor the response to the triggering event so readers can
+     * see exactly which message is being answered. */
+    if (first && thread_id != NULL && thread_id[0] != '\0') {
+        json_builder_set_member_name(builder, "m.relates_to");
+        json_builder_begin_object(builder);
+        json_builder_set_member_name(builder, "m.in_reply_to");
+        json_builder_begin_object(builder);
+        json_builder_set_member_name(builder, "event_id");
+        json_builder_add_string_value(builder, thread_id);
+        json_builder_end_object(builder);  /* m.in_reply_to */
+        json_builder_end_object(builder);  /* m.relates_to  */
+    }
+
+    json_builder_end_object(builder);
+
+    root_node = json_builder_get_root(builder);
+    gen = json_generator_new();
+    json_generator_set_root(gen, root_node);
+    return json_generator_to_data(gen, NULL);
+}
+
+static gboolean
+text_part_fits(
+    const gchar *part,
+    gpointer     user_data
+){
+    TextJob *job = user_data;
+
+    g_free(job->json);
+    job->json = build_text_json(job, part);
+    return strlen(job->json) <= job->size_max;
+}
+
+/* Prepares the next part; %FALSE when nothing of it fits in an event. */
+static gboolean
+text_job_next_part(TextJob *job)
+{
+    g_free(job->part);
+    job->part = lc_text_splitter_peek(job->splitter, text_part_fits, job);
+    if (job->part == NULL)
+        return FALSE;
+    job->more_parts = !lc_text_splitter_is_last(job->splitter);
+    g_free(job->txn_id);
+    job->txn_id = g_uuid_string_random();
+    job->tries = 0;
+    return TRUE;
+}
+
+/* The job's turn has come: resolves its mentions and cuts nothing yet. */
+static void
+text_job_start(TextJob *job)
+{
+    LcMatrixChannel *self = job->self;
+    const gchar *room = lc_outbound_message_get_target_room(job->msg);
+    const gchar *body = lc_outbound_message_get_body(job->msg);
+    const gchar *html = lc_outbound_message_get_html_body(job->msg);
+    g_autoptr(GPtrArray) resolved = NULL;
+    guint i;
+
+    job->started = TRUE;
+
+    /*
+     * Resolve against this room even when the caller did not. lc-app
+     * may already have filled the list; mentions_contains keeps one
+     * id from being written twice.
+     */
+    resolved = lc_matrix_channel_resolve_mentions_in_room(self, room, body);
+    for (i = 0; resolved != NULL && i < resolved->len; i++) {
+        const gchar *uid = g_ptr_array_index(resolved, i);
+
+        if (!mentions_contains(lc_outbound_message_get_mentions(job->msg),
+                               uid))
+            lc_outbound_message_add_mention(job->msg, uid);
+    }
+
+    /* Strip Chatterbox vocal tags ([sigh], [laugh], ...) from the
+     * Matrix-bound copy. The TTS pipeline reads from the upstream
+     * outbound message, so the tags still reach the synthesizer. */
+    job->body = lc_text_strip_speech_tags(body);
+    if (job->body == NULL)
+        job->body = g_strdup(body);
+    if (html != NULL && html[0] != '\0') {
+        job->html = lc_text_strip_speech_tags(html);
+        if (job->html == NULL)
+            job->html = g_strdup(html);
+    }
+    job->splitter = lc_text_splitter_new(job->body);
+    job->size_max = TEXT_CONTENT_MAX;
+}
+
+static gboolean
+on_text_retry(gpointer user_data)
+{
+    TextJob *job = user_data;
+
+    job->retry_id = 0;
+    text_job_run(job);
+    return G_SOURCE_REMOVE;
+}
+
+/* The errcode and retry_after_ms of a Matrix error answer. */
+static gchar *
+parse_send_error(
+    GBytes *reply,
+    gint64 *retry_after_ms
+){
+    g_autoptr(JsonParser) parser = json_parser_new();
+    JsonNode *root;
+    JsonNode *node;
+    const gchar *data;
+    const gchar *errcode = NULL;
+    const gchar *c;
+    gsize len = 0;
+
+    *retry_after_ms = 0;
+    data = reply != NULL ? g_bytes_get_data(reply, &len) : NULL;
+    if (data == NULL ||
+        !json_parser_load_from_data(parser, data, (gssize)len, NULL))
+        return NULL;
+    root = json_parser_get_root(parser);
+    if (root == NULL || !JSON_NODE_HOLDS_OBJECT(root))
+        return NULL;
+
+    node = json_object_get_member(json_node_get_object(root),
+                                  "retry_after_ms");
+    if (node != NULL && json_node_get_value_type(node) == G_TYPE_INT64)
+        *retry_after_ms = json_node_get_int(node);
+    node = json_object_get_member(json_node_get_object(root), "errcode");
+    if (node != NULL && json_node_get_value_type(node) == G_TYPE_STRING)
+        errcode = json_node_get_string(node);
+    /* It goes into a log line: a code, not whatever the server wrote. */
+    if (errcode == NULL || strlen(errcode) > 64)
+        return NULL;
+    for (c = errcode; *c != '\0'; c++)
+        if (!g_ascii_isalnum(*c) && *c != '_' && *c != '.')
+            return NULL;
+    return g_strdup(errcode);
+}
+
+/*
+ * on_send_response:
+ *
+ * The server's answer to one part.  Any answer used to count as sent, a
+ * refusal too, because libsoup reports only a request without an answer
+ * as an error (VENTURE #1034).  Now a 2xx sends the next part; no answer,
+ * a 429 and a 5xx are tried again with the same transaction id after 1,
+ * 2, 4 and 8 seconds; a part the server finds too large is cut shorter;
+ * and anything else ends the reply.
+ */
+static void
+on_send_response(
+    GObject      *source,
+    GAsyncResult *res,
+    gpointer      user_data
+){
+    TextJob *job = user_data;
+    g_autoptr(GError) error = NULL;
+    g_autoptr(GBytes) reply = NULL;
+    g_autofree gchar *errcode = NULL;
+    g_autofree gchar *reason = NULL;
+    SoupMessage *message;
+    gint64 retry_after = 0;
+    gint64 tried_ms;
+    guint status;
+    gboolean passes;
+
+    message = soup_session_get_async_result_message(SOUP_SESSION(source), res);
+    status = message != NULL ? soup_message_get_status(message) : 0;
+    reply = lc_http_send_and_read_finish(SOUP_SESSION(source), res, &error);
+    job->in_flight = FALSE;
+
+    if (error == NULL && SOUP_STATUS_IS_SUCCESSFUL(status)) {
+        /* Keep the sent event's id: a reaction on it is on our words. */
+        g_autofree gchar *event_id = event_id_of_reply(reply);
+
+        remember_own_message(job->self, event_id, job->part);
+        job->parts_sent++;
+        g_clear_pointer(&job->unreachable, g_free);
+        job->waited_ms = 0;
+        if (!job->more_parts) {
+            text_job_finish(job, NULL);
+            return;
+        }
+        lc_text_splitter_advance(job->splitter);
+        g_clear_pointer(&job->part, g_free);
+        if (job->dropped)
+            text_job_drop(job, "channel disconnected");
+        else
+            text_job_run(job);
+        return;
+    }
+
+    if (error != NULL) {
+        reason = g_strdup(error->message);
+        /* A redirect we refuse and a bad certificate stay what they are. */
+        passes = !SOUP_STATUS_IS_REDIRECTION(status) &&
+                 error->domain != G_TLS_ERROR;
+    } else {
+        errcode = parse_send_error(reply, &retry_after);
+        reason = g_strdup_printf("the homeserver answered HTTP %u%s%s",
+                                 status, errcode != NULL ? " " : "",
+                                 errcode != NULL ? errcode : "");
+        passes = status == 429 || status >= 500;
+
+        if ((status == 413 || g_strcmp0(errcode, "M_TOO_LARGE") == 0) &&
+            !job->dropped && job->shrinks < TEXT_MAX_SHRINKS &&
+            strlen(job->json) / 2 >= TEXT_MIN_CONTENT) {
+            job->shrinks++;
+            job->size_max = strlen(job->json) / 2;
+            g_clear_pointer(&job->part, g_free);
+            text_job_run(job);
+            return;
+        }
+    }
+
+    /* What the waits before this try add up to, with the time spent behind
+     * others.  A rate limit is not an outage: the server names the wait,
+     * and it says nothing about the next reply. */
+    g_clear_pointer(&job->unreachable, g_free);
+    if (passes && status != 429)
+        job->unreachable = g_strdup(reason);
+    tried_ms = job->waited_ms + ((gint64)text_retry_ms << job->tries) -
+               text_retry_ms;
+    if (passes && !job->dropped && job->tries < TEXT_MAX_RETRIES &&
+        (status == 429 || tried_ms < TEXT_BUDGET_MS)) {
+        guint delay = text_retry_ms << job->tries;
+
+        /* What the server asks for, within reason. */
+        if (retry_after > (gint64)delay)
+            delay = (guint)MIN(retry_after, TEXT_RETRY_AFTER_MAX_MS);
+        job->tries++;
+        g_info("matrix-channel: a reply to %s is not sent yet (%s); retry "
+               "%u of %u",
+               lc_outbound_message_get_target_room(job->msg), reason,
+               job->tries, TEXT_MAX_RETRIES);
+        job->retry_id = lc_timeout_add(delay, on_text_retry, job);
+        return;
+    }
+
+    text_job_fail(job, reason);
+}
+
+/*
+ * text_job_run:
+ *
+ * PUTs the job's next part, or the same one again.  May finish the job.
+ */
+static void
+text_job_run(TextJob *job)
+{
+    LcMatrixChannel *self = job->self;
+    const gchar *room = lc_outbound_message_get_target_room(job->msg);
+    g_autofree gchar *encoded_room = NULL;
+    g_autofree gchar *url = NULL;
     g_autoptr(SoupMessage) soup_msg = NULL;
     g_autoptr(GBytes) request_body = NULL;
 
@@ -5797,157 +6283,83 @@ matrix_send_text_async(
      */
     if (self->soup == NULL || self->state == LC_CHANNEL_STATE_DISCONNECTED) {
         g_warning("matrix-channel: dropping reply to %s: channel "
-                  "disconnected before the message could be sent",
-                  lc_outbound_message_get_target_room(msg));
-        g_task_return_new_error(
-            task, LC_ERROR, LC_ERROR_CHANNEL_SEND,
-            "Matrix channel disconnected before the message could be sent");
-        g_object_unref(task);
+                  "disconnected before the message could be sent", room);
+        text_job_finish(job, g_error_new_literal(
+            LC_ERROR, LC_ERROR_CHANNEL_SEND,
+            "Matrix channel disconnected before the message could be sent"));
         return;
     }
 
     if (self->state != LC_CHANNEL_STATE_CONNECTED) {
-        queue_pending_text(self, msg, task);
+        queue_pending_text(self, job);
         return;
     }
 
-    room      = lc_outbound_message_get_target_room(msg);
-    body      = lc_outbound_message_get_body(msg);
-    html_body = lc_outbound_message_get_html_body(msg);
-    thread_id = lc_outbound_message_get_thread_id(msg);
-    mentions  = lc_outbound_message_get_mentions(msg);
+    if (!job->started) {
+        guint count;
 
-    /*
-     * Resolve against this room even when the caller did not. lc-app
-     * may already have filled the list; mentions_contains keeps one
-     * id from being written twice.
-     */
-    if (body != NULL) {
-        g_autoptr(GPtrArray) resolved = NULL;
-        guint ri;
+        if (first_text(self, room, FALSE, &count) != job) {
+            TextJob *oldest = first_text(self, room, TRUE, &count);
 
-        resolved = lc_matrix_channel_resolve_mentions_in_room(
-            self, room, body);
-        if (resolved != NULL) {
-            for (ri = 0; ri < resolved->len; ri++) {
-                const gchar *uid;
-
-                uid = (const gchar *)g_ptr_array_index(resolved, ri);
-                if (!mentions_contains(mentions, uid))
-                    lc_outbound_message_add_mention(msg, uid);
-            }
+            job->waiting = TRUE;
+            if (count >= TEXT_WAITING_MAX)
+                text_job_drop(oldest, "too many wait for the same room");
+            return;
         }
-        mentions = lc_outbound_message_get_mentions(msg);
+        text_job_start(job);
     }
-
-    /* Generate a unique transaction ID */
-    txn_id = g_uuid_string_random();
+    if (job->part == NULL && !text_job_next_part(job)) {
+        text_job_fail(job, "the event is too large without any text");
+        return;
+    }
 
     /* URL-encode the room ID (it contains '!' and ':') */
     encoded_room = g_uri_escape_string(room, NULL, FALSE);
-
     url = g_strdup_printf(
         "%s/_matrix/client/v3/rooms/%s/send/m.room.message/%s",
-        self->homeserver, encoded_room, txn_id);
-
-    /* Build the JSON body */
-    builder = json_builder_new();
-    json_builder_begin_object(builder);
-
-    json_builder_set_member_name(builder, "msgtype");
-    json_builder_add_string_value(builder, "m.text");
-
-    /* Strip Chatterbox vocal tags ([sigh], [laugh], ...) from the
-     * Matrix-bound copy. The TTS pipeline reads from the upstream
-     * outbound message, so the tags still reach the synthesizer. */
-    display_body = lc_text_strip_speech_tags(body);
-
-    json_builder_set_member_name(builder, "body");
-    json_builder_add_string_value(builder,
-                                  display_body != NULL ? display_body : body);
-
-    /* Inject mention pill links into the HTML body */
-    if (html_body != NULL && html_body[0] != '\0') {
-        display_html = lc_text_strip_speech_tags(html_body);
-        pilled_html = lc_mention_pill_inject(
-            display_html != NULL ? display_html : html_body,
-            mentions, room_display_names(self, room, FALSE));
-    }
-
-    /* Include HTML body if provided */
-    if (pilled_html != NULL && pilled_html[0] != '\0') {
-        json_builder_set_member_name(builder, "format");
-        json_builder_add_string_value(builder, "org.matrix.custom.html");
-
-        json_builder_set_member_name(builder, "formatted_body");
-        json_builder_add_string_value(builder, pilled_html);
-    }
-
-    /* Include mentions if any */
-    if (mentions != NULL && mentions->len > 0) {
-        guint i;
-
-        json_builder_set_member_name(builder, "m.mentions");
-        json_builder_begin_object(builder);
-        json_builder_set_member_name(builder, "user_ids");
-        json_builder_begin_array(builder);
-
-        for (i = 0; i < mentions->len; i++) {
-            const gchar *mention = (const gchar *)g_ptr_array_index(mentions, i);
-            json_builder_add_string_value(builder, mention);
-        }
-
-        json_builder_end_array(builder);
-        json_builder_end_object(builder);
-    }
-
-    /* Smart reply: when thread_id is set (bot was @-mentioned in a group
-     * room), anchor the response to the triggering event so readers can
-     * see exactly which message is being answered. */
-    if (thread_id != NULL && thread_id[0] != '\0') {
-        json_builder_set_member_name(builder, "m.relates_to");
-        json_builder_begin_object(builder);
-        json_builder_set_member_name(builder, "m.in_reply_to");
-        json_builder_begin_object(builder);
-        json_builder_set_member_name(builder, "event_id");
-        json_builder_add_string_value(builder, thread_id);
-        json_builder_end_object(builder);  /* m.in_reply_to */
-        json_builder_end_object(builder);  /* m.relates_to  */
-    }
-
-    json_builder_end_object(builder);
-
-    /* Serialize to string */
-    root_node = json_builder_get_root(builder);
-    gen = json_generator_new();
-    json_generator_set_root(gen, root_node);
-    json_str = json_generator_to_data(gen, NULL);
+        self->homeserver, encoded_room, job->txn_id);
 
     /* Build the HTTP request */
     soup_msg = lc_http_message_new("PUT", url, LC_HTTP_CARRIES_CREDENTIALS);
     if (soup_msg == NULL) {
-        g_task_return_new_error(task, LC_ERROR, LC_ERROR_CHANNEL_SEND,
-                                "Failed to create HTTP request for URL: %s", url);
-        g_object_unref(task);
+        text_job_fail(job, "the request could not be made");
         return;
     }
 
     add_auth_headers(self, soup_msg);
 
-    request_body = g_bytes_new(json_str, strlen(json_str));
+    request_body = g_bytes_new(job->json, strlen(job->json));
     soup_message_set_request_body_from_bytes(
         soup_msg, "application/json", request_body);
 
-    /* The body, for the excerpt kept with the sent event's id. */
-    g_object_set_data_full(G_OBJECT(task), "lc-matrix-sent-body",
-                           g_strdup(body), g_free);
-
+    job->in_flight = TRUE;
     soup_session_send_and_read_async(
         self->soup, soup_msg,
         G_PRIORITY_DEFAULT,
         NULL,
         on_send_response,
-        task);
+        job);
+}
+
+/*
+ * matrix_send_text_async:
+ *
+ * Sends @msg's text (copied).  Takes ownership of @task.
+ */
+static void
+matrix_send_text_async(
+    LcMatrixChannel   *self,
+    LcOutboundMessage *msg,
+    GTask             *task
+){
+    TextJob *job = g_new0(TextJob, 1);
+
+    job->self = self;
+    job->msg = lc_outbound_message_copy(msg);
+    job->task = task;
+    job->ready_us = g_get_monotonic_time();
+    self->text_jobs = g_list_append(self->text_jobs, job);
+    text_job_run(job);
 }
 
 static void
@@ -6967,6 +7379,12 @@ void
 lc_matrix_channel_test_set_credential_read_delay(guint delay_ms)
 {
     g_atomic_int_set(&credential_read_delay_ms, (gint)delay_ms);
+}
+
+void
+lc_matrix_channel_test_set_text_retry(guint ms)
+{
+    text_retry_ms = ms > 0 ? ms : TEXT_RETRY_MS;
 }
 
 gint

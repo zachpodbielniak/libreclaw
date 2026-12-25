@@ -1816,7 +1816,18 @@ typedef struct {
     guint         download_redirects;/* redirects before the media answers */
     guint         hop_hits;          /* GET /hop, the redirect chain */
     gboolean      hop_saw_auth;      /* any hop carried Authorization */
+
+    /* VENTURE #1034: room event PUTs that are refused. */
+    guint         put_skip;          /* this many are answered 200 first */
+    guint         put_failures;      /* then this many get put_status */
+    guint         put_status;
+    const gchar  *put_answer;        /* and this body */
+    const gchar  *put_poison;        /* a body with it gets 500, always */
+    gsize         put_limit;         /* over it: 413 M_TOO_LARGE; 0: none */
 } MockMatrixServer;
+
+/* A 5xx that makes the four waits before the last try 250 ms each. */
+#define SLOW_FAILURE "{\"errcode\":\"M_UNKNOWN\",\"retry_after_ms\":250}"
 
 /* What GET /rooms/{room}/event/{event} answers for one event id. */
 typedef struct {
@@ -2237,6 +2248,38 @@ mock_server_room_event_cb(
                         g_strndup(req != NULL && req->data != NULL ? req->data : "",
                                   req != NULL ? (gsize)req->length : 0));
     }
+
+    if (mock->put_limit > 0 &&
+        (gsize)soup_server_message_get_request_body(msg)->length >
+            mock->put_limit) {
+        static const gchar *const large = "{\"errcode\":\"M_TOO_LARGE\"}";
+
+        soup_server_message_set_status(msg, 413, NULL);
+        soup_server_message_set_response(msg, "application/json",
+                                         SOUP_MEMORY_STATIC, large,
+                                         strlen(large));
+        return;
+    }
+    if (mock->put_poison != NULL &&
+        strstr(g_ptr_array_index(mock->room_bodies,
+                                 mock->room_bodies->len - 1),
+               mock->put_poison) != NULL) {
+        soup_server_message_set_status(msg, 500, NULL);
+        soup_server_message_set_response(msg, "application/json",
+                                         SOUP_MEMORY_STATIC, SLOW_FAILURE,
+                                         strlen(SLOW_FAILURE));
+        return;
+    }
+    if (mock->put_failures > 0 && mock->put_skip == 0) {
+        mock->put_failures--;
+        soup_server_message_set_status(msg, mock->put_status, NULL);
+        soup_server_message_set_response(msg, "application/json",
+                                         SOUP_MEMORY_STATIC, mock->put_answer,
+                                         strlen(mock->put_answer));
+        return;
+    }
+    if (mock->put_skip > 0)
+        mock->put_skip--;
 
     if (mock->media_should_stall && mock->held_media == NULL) {
         mock->held_media = msg;
@@ -4778,6 +4821,599 @@ test_send_queue_sheds_oldest_when_full(void)
 }
 
 /* ========================================================================= */
+/* /matrix-channel/send/long, refused, retried (VENTURE #1034)               */
+/*                                                                           */
+/* One event was sent whatever its size, and any answer of the server        */
+/* counted as sent, its refusal too: a long reply was lost, and both the     */
+/* log and on_message_delivered said it had arrived.                         */
+/* ========================================================================= */
+
+/* @words words, some of them in a code block, in paragraphs. */
+static gchar *
+long_text(guint words)
+{
+    GString *text = g_string_new("@carol\n\n");
+    guint i;
+
+    for (i = 0; i < words; i++) {
+        if (i % 4000 == 1000)
+            g_string_append(text, "\n\n```c\n");
+        g_string_append_printf(text, "w%u%s", i,
+                               i % 100 == 99 ? "\n\n" : i % 10 == 9 ? "\n"
+                                                                   : " ");
+        if (i % 4000 == 3500)
+            g_string_append(text, "\n```\n\n");
+    }
+    return g_string_free(text, FALSE);
+}
+
+/* The content of the @i-th room event PUT the mock saw. */
+static JsonObject *
+put_content(MockMatrixServer *mock, guint i)
+{
+    g_autoptr(JsonParser) parser = json_parser_new();
+
+    g_assert_cmpuint(i, <, mock->room_bodies->len);
+    g_assert_true(json_parser_load_from_data(
+        parser, g_ptr_array_index(mock->room_bodies, i), -1, NULL));
+    return json_object_ref(json_node_get_object(
+        json_parser_get_root(parser)));
+}
+
+/* The words of the PUTs from @from on, in order and none missing; every
+ * part's code fences are balanced. */
+static void
+assert_words(MockMatrixServer *mock, guint from, guint words)
+{
+    guint next = 0;
+    guint i;
+
+    for (i = from; i < mock->room_bodies->len; i++) {
+        g_autoptr(JsonObject) content = put_content(mock, i);
+        const gchar *body = json_object_get_string_member(content, "body");
+        const gchar *at;
+        guint fences = 0;
+
+        for (at = body; (at = strstr(at, "```")) != NULL; at += 3)
+            fences++;
+        g_assert_cmpuint(fences % 2, ==, 0);
+        for (at = body; (at = strchr(at, 'w')) != NULL; at++)
+            g_assert_cmpuint(g_ascii_strtoull(at + 1, NULL, 10), ==, next++);
+    }
+    g_assert_cmpuint(next, ==, words);
+}
+
+typedef struct {
+    guint sent;
+    guint failed;
+} SendSignals;
+
+static void
+count_sent(LcChannel *ch, LcOutboundMessage *msg, gpointer data)
+{
+    UNUSED(ch);
+    UNUSED(msg);
+    ((SendSignals *)data)->sent++;
+}
+
+static void
+count_failed(LcChannel *ch, LcOutboundMessage *msg, GError *error,
+             gpointer data)
+{
+    UNUSED(ch);
+    UNUSED(msg);
+    g_assert_nonnull(error);
+    ((SendSignals *)data)->failed++;
+}
+
+typedef struct {
+    MockMatrixServer *mock;
+    LcMatrixChannel  *ch;
+    SendSignals       signals;
+} LongFixture;
+
+static void
+long_setup(LongFixture *fx)
+{
+    memset(fx, 0, sizeof *fx);
+    fx->mock = mock_matrix_server_start();
+    fx->ch = connect_channel_to_mock(fx->mock);
+    lc_matrix_channel_test_set_text_retry(5);
+    g_signal_connect(fx->ch, "message-sent", G_CALLBACK(count_sent),
+                     &fx->signals);
+    g_signal_connect(fx->ch, "message-failed", G_CALLBACK(count_failed),
+                     &fx->signals);
+}
+
+static void
+long_teardown(LongFixture *fx)
+{
+    lc_matrix_channel_test_set_text_retry(0);
+    lc_channel_disconnect_async(LC_CHANNEL(fx->ch), NULL, NULL, NULL);
+    drain_main_loop(200);
+    g_object_unref(fx->ch);
+    mock_matrix_server_free(fx->mock);
+}
+
+static void
+long_send(LongFixture *fx, const gchar *text, const gchar *html,
+          SendResult *result)
+{
+    LcOutboundMessage *msg;
+
+    memset(result, 0, sizeof *result);
+    msg = lc_outbound_message_new("matrix", "!room:example.com", NULL, text,
+                                  html, "$asked");
+    lc_outbound_message_add_mention(msg, "@carol:example.com");
+    lc_channel_send_message_async(LC_CHANNEL(fx->ch), msg, NULL,
+                                  on_send_finished_cb, result);
+    lc_outbound_message_free(msg);
+}
+
+/* A long reply arrives whole, in several events in order; the next one
+ * comes after its last part. */
+static void
+test_send_long_text_in_parts(void)
+{
+    LongFixture fx;
+    SendResult result;
+    SendResult second;
+    g_autofree gchar *text = long_text(28000);
+    guint i;
+
+    long_setup(&fx);
+    long_send(&fx, text, "<p>rendered</p>", &result);
+    long_send(&fx, "the next reply", NULL, &second);
+    WAIT_UNTIL(result.finished && second.finished, 20000);
+    g_assert_no_error(result.error);
+    g_assert_true(result.ok);
+    g_assert_true(second.ok);
+    g_assert_cmpuint(fx.signals.sent, ==, 2);
+
+    g_assert_cmpuint(fx.mock->room_bodies->len, >, 4);
+    for (i = 0; i < fx.mock->room_bodies->len; i++) {
+        g_autoptr(JsonObject) content = put_content(fx.mock, i);
+        gboolean last = i + 1 == fx.mock->room_bodies->len;
+        JsonArray *ids = json_object_get_array_member(
+            json_object_get_object_member(content, "m.mentions"),
+            "user_ids");
+
+        g_assert_cmpuint(strlen(g_ptr_array_index(fx.mock->room_bodies, i)),
+                         <, 62 * 1024);
+        if (last) {
+            g_assert_cmpstr(json_object_get_string_member(content, "body"),
+                            ==, "the next reply");
+            continue;
+        }
+        /* its own words as HTML, not the whole reply's */
+        g_assert_true(json_object_has_member(content, "formatted_body"));
+        g_assert_null(strstr(json_object_get_string_member(
+                                 content, "formatted_body"), "rendered"));
+        /* one notification and one quote */
+        g_assert_cmpuint(json_array_get_length(ids), ==, i == 0 ? 1 : 0);
+        g_assert_true(json_object_has_member(content, "m.relates_to") ==
+                      (i == 0));
+    }
+    g_ptr_array_set_size(fx.mock->room_bodies,
+                         (gint)fx.mock->room_bodies->len - 1);
+    assert_words(fx.mock, 0, 28000);
+    long_teardown(&fx);
+}
+
+/* A server with a lower limit of its own: shorter parts, all of it. */
+static void
+test_send_too_large_is_cut_shorter(void)
+{
+    LongFixture fx;
+    SendResult result;
+    g_autofree gchar *text = long_text(5000);
+
+    long_setup(&fx);
+    fx.mock->put_limit = 20000;
+    long_send(&fx, text, NULL, &result);
+    WAIT_UNTIL(result.finished, 20000);
+    g_assert_no_error(result.error);
+    while (fx.mock->room_bodies->len > 0 &&
+           strlen(g_ptr_array_index(fx.mock->room_bodies, 0)) > 20000)
+        g_ptr_array_remove_index(fx.mock->room_bodies, 0);
+    assert_words(fx.mock, 0, 5000);
+    long_teardown(&fx);
+}
+
+/* A refusal is a failure, at once, and the parts behind it stay here. */
+static void
+test_send_refused_part_ends_the_reply(void)
+{
+    LongFixture fx;
+    SendResult result;
+    g_autofree gchar *text = long_text(28000);
+
+    long_setup(&fx);
+    fx.mock->put_skip = 1;
+    fx.mock->put_failures = 1;
+    fx.mock->put_status = 403;
+    fx.mock->put_answer = "{\"errcode\":\"M_FORBIDDEN\",\"error\":\"w1 no\"}";
+    g_test_expect_message("LibreClaw", G_LOG_LEVEL_WARNING,
+                          "*reply to !room:example.com failed to send: after "
+                          "1 part of the text were sent: *HTTP 403 "
+                          "M_FORBIDDEN");
+    long_send(&fx, text, NULL, &result);
+    WAIT_UNTIL(result.finished, 20000);
+    g_test_assert_expected_messages();
+    g_assert_false(result.ok);
+    g_assert_error(result.error, LC_ERROR, LC_ERROR_CHANNEL_SEND);
+    g_clear_error(&result.error);
+    g_assert_cmpuint(fx.signals.failed, ==, 1);
+    g_assert_cmpuint(fx.signals.sent, ==, 0);
+    drain_main_loop(100);
+    g_assert_cmpuint(fx.mock->room_bodies->len, ==, 2);
+
+    /* and the room is free for the next */
+    long_send(&fx, "next", NULL, &result);
+    WAIT_UNTIL(result.finished, 8000);
+    g_assert_true(result.ok);
+    long_teardown(&fx);
+}
+
+/* A failure that passes: the same transaction again, then sent.  One that
+ * does not pass ends after a bounded number of tries. */
+static void
+test_send_transient_failure_is_retried(void)
+{
+    LongFixture fx;
+    SendResult result;
+    guint i;
+
+    long_setup(&fx);
+    fx.mock->put_failures = 4;
+    fx.mock->put_status = 502;
+    fx.mock->put_answer = "bad gateway";
+    long_send(&fx, "hello", NULL, &result);
+    WAIT_UNTIL(result.finished, 8000);
+    g_assert_no_error(result.error);
+    g_assert_true(result.ok);
+    g_assert_cmpuint(fx.mock->room_paths->len, ==, 5);
+    for (i = 1; i < 5; i++)
+        g_assert_cmpstr(g_ptr_array_index(fx.mock->room_paths, i), ==,
+                        g_ptr_array_index(fx.mock->room_paths, 0));
+
+    fx.mock->put_failures = 1000;
+    fx.mock->put_status = 429;
+    fx.mock->put_answer = "{\"errcode\":\"M_LIMIT_EXCEEDED\","
+                          "\"retry_after_ms\":10}";
+    for (i = 1; i <= 4; i++) {
+        g_autofree gchar *want = g_strdup_printf(
+            "*not sent yet*HTTP 429 M_LIMIT_EXCEEDED); retry %u of 4", i);
+
+        g_test_expect_message("LibreClaw", G_LOG_LEVEL_INFO, want);
+    }
+    g_test_expect_message("LibreClaw", G_LOG_LEVEL_WARNING,
+                          "*failed to send*HTTP 429 M_LIMIT_EXCEEDED");
+    long_send(&fx, "hello", NULL, &result);
+    WAIT_UNTIL(result.finished, 8000);
+    g_test_assert_expected_messages();
+    g_assert_false(result.ok);
+    g_clear_error(&result.error);
+    g_assert_cmpuint(fx.mock->room_paths->len, ==, 10);
+    g_assert_cmpuint(fx.signals.failed, ==, 1);
+    long_teardown(&fx);
+}
+
+/* Disconnected while one reply waits to be retried and another waits
+ * behind it: both callers are told, and nothing is sent later. */
+static void
+test_send_disconnect_ends_waiting_texts(void)
+{
+    LongFixture fx;
+    SendResult first;
+    SendResult second;
+    g_autofree gchar *text = long_text(28000);
+
+    long_setup(&fx);
+    lc_matrix_channel_test_set_text_retry(60000);
+    fx.mock->put_skip = 1;
+    fx.mock->put_failures = 1;
+    fx.mock->put_status = 503;
+    fx.mock->put_answer = "";
+    long_send(&fx, text, NULL, &first);
+    long_send(&fx, "behind it", NULL, &second);
+    WAIT_UNTIL(fx.mock->put_failures == 0, 8000);
+    drain_main_loop(100);
+    g_assert_false(first.finished);
+    g_assert_false(second.finished);
+
+    g_test_expect_message("LibreClaw", G_LOG_LEVEL_WARNING,
+                          "*dropping queued reply*disconnected*");
+    g_test_expect_message("LibreClaw", G_LOG_LEVEL_WARNING,
+                          "*dropping queued reply*disconnected*");
+    lc_channel_disconnect_async(LC_CHANNEL(fx.ch), NULL, NULL, NULL);
+    WAIT_UNTIL(first.finished && second.finished, 8000);
+    g_test_assert_expected_messages();
+    g_assert_error(first.error, LC_ERROR, LC_ERROR_CHANNEL_SEND);
+    g_assert_error(second.error, LC_ERROR, LC_ERROR_CHANNEL_SEND);
+    g_clear_error(&first.error);
+    g_clear_error(&second.error);
+    g_assert_cmpuint(fx.mock->room_bodies->len, ==, 2);
+    long_teardown(&fx);
+}
+
+/* The bodies of all PUTs are @want, up to its NULL. */
+static void
+assert_puts(MockMatrixServer *mock, const gchar *const *want)
+{
+    guint i;
+
+    for (i = 0; want[i] != NULL; i++) {
+        g_autoptr(JsonObject) content = put_content(mock, i);
+
+        g_assert_cmpstr(json_object_get_string_member(content, "body"), ==,
+                        want[i]);
+    }
+    g_assert_cmpuint(mock->room_bodies->len, ==, i);
+}
+
+/* Several replies behind a long one: all of them, in the order they were
+ * written.  The second made the main loop spin for ever. */
+static void
+test_send_several_wait_for_one(void)
+{
+    static const gchar *const behind[] = { "second", "third", "fourth",
+                                           NULL };
+    LongFixture fx;
+    SendResult first;
+    SendResult results[3];
+    g_autofree gchar *text = long_text(28000);
+    guint i;
+
+    long_setup(&fx);
+    long_send(&fx, text, NULL, &first);
+    for (i = 0; i < 3; i++)
+        long_send(&fx, behind[i], NULL, &results[i]);
+    WAIT_UNTIL(results[2].finished, 20000);
+    g_assert_true(first.ok);
+    for (i = 0; i < 3; i++)
+        g_assert_true(results[i].ok);
+    while (fx.mock->room_bodies->len > 3)
+        g_ptr_array_remove_index(fx.mock->room_bodies, 0);
+    assert_puts(fx.mock, behind);
+    long_teardown(&fx);
+}
+
+/* A reply that is tried again keeps its place, a short one too. */
+static void
+test_send_a_retry_keeps_the_order(void)
+{
+    static const gchar *const want[] = { "one", "one", "two", "three",
+                                         NULL };
+    LongFixture fx;
+    SendResult one;
+    SendResult two;
+    SendResult three;
+
+    long_setup(&fx);
+    lc_matrix_channel_test_set_text_retry(300);
+    fx.mock->put_failures = 1;
+    fx.mock->put_status = 502;
+    fx.mock->put_answer = "bad gateway";
+    long_send(&fx, "one", NULL, &one);
+    drain_main_loop(100);
+    long_send(&fx, "two", NULL, &two);
+    long_send(&fx, "three", NULL, &three);
+    WAIT_UNTIL(three.finished, 8000);
+    g_assert_true(one.ok);
+    g_assert_true(two.ok);
+    g_assert_true(three.ok);
+    assert_puts(fx.mock, want);
+    long_teardown(&fx);
+}
+
+/*
+ * The server takes nothing, at the timings as they are: the first reply
+ * is tried for fifteen seconds, and those written with it once each, not
+ * for another fifteen seconds in turn.
+ */
+static void
+test_send_an_outage_is_shared(void)
+{
+    static const gchar *const want[] = { "one", "one", "one", "one", "one",
+                                         "two", "three", "back", NULL };
+    LongFixture fx;
+    SendResult one;
+    SendResult two;
+    SendResult three;
+    gint64 start;
+    guint i;
+
+    long_setup(&fx);
+    lc_matrix_channel_test_set_text_retry(0);
+    fx.mock->put_failures = 7;
+    fx.mock->put_status = 502;
+    fx.mock->put_answer = "bad gateway";
+    start = g_get_monotonic_time();
+    long_send(&fx, "one", NULL, &one);
+    long_send(&fx, "two", NULL, &two);
+    long_send(&fx, "three", NULL, &three);
+    for (i = 0; i < 4; i++)
+        g_test_expect_message("LibreClaw", G_LOG_LEVEL_INFO,
+                              "*not sent yet*");
+    g_test_expect_message("LibreClaw", G_LOG_LEVEL_WARNING, "*HTTP 502*");
+    g_test_expect_message("LibreClaw", G_LOG_LEVEL_WARNING, "*HTTP 502*");
+    g_test_expect_message("LibreClaw", G_LOG_LEVEL_WARNING, "*HTTP 502*");
+    WAIT_UNTIL(three.finished, 40000);
+    g_test_assert_expected_messages();
+    g_assert_cmpint(g_get_monotonic_time() - start, >,
+                    14 * G_TIME_SPAN_SECOND);
+    g_assert_cmpint(g_get_monotonic_time() - start, <,
+                    25 * G_TIME_SPAN_SECOND);
+    g_assert_false(one.ok || two.ok || three.ok);
+    g_clear_error(&one.error);
+    g_clear_error(&two.error);
+    g_clear_error(&three.error);
+    g_assert_cmpuint(fx.signals.failed, ==, 3);
+    long_send(&fx, "back", NULL, &one);
+    WAIT_UNTIL(one.finished, 8000);
+    g_assert_true(one.ok);
+    assert_puts(fx.mock, want);
+    long_teardown(&fx);
+}
+
+/* A reply that is tried five times and fails with @why. */
+static void
+expect_all_tries(const gchar *why)
+{
+    guint i;
+
+    for (i = 0; i < 4; i++)
+        g_test_expect_message("LibreClaw", G_LOG_LEVEL_INFO,
+                              "*not sent yet*");
+    g_test_expect_message("LibreClaw", G_LOG_LEVEL_WARNING, why);
+}
+
+/* The server takes nothing for much longer than a reply is tried: the
+ * second gets one try, and when that fails too the third goes without. */
+static void
+test_send_a_long_wait_ends(void)
+{
+    static const gchar *const want[] = { "one", "one", "one", "one", "one",
+                                         "two", NULL };
+    LongFixture fx;
+    SendResult one;
+    SendResult two;
+    SendResult three;
+
+    long_setup(&fx);   /* tried for 75 ms, waited for 750 ms at most */
+    fx.mock->put_failures = 1000;
+    fx.mock->put_status = 503;
+    fx.mock->put_answer = SLOW_FAILURE;
+    long_send(&fx, "one", NULL, &one);
+    long_send(&fx, "two", NULL, &two);
+    long_send(&fx, "three", NULL, &three);
+    expect_all_tries("*failed to send*HTTP 503*");
+    g_test_expect_message("LibreClaw", G_LOG_LEVEL_WARNING,
+                          "*failed to send*HTTP 503*");
+    g_test_expect_message("LibreClaw", G_LOG_LEVEL_WARNING,
+                          "*dropping queued reply*not tried*HTTP 503*");
+    WAIT_UNTIL(three.finished, 8000);
+    g_test_assert_expected_messages();
+    g_assert_false(one.ok || two.ok || three.ok);
+    g_assert_error(three.error, LC_ERROR, LC_ERROR_CHANNEL_SEND);
+    g_clear_error(&one.error);
+    g_clear_error(&two.error);
+    g_clear_error(&three.error);
+    g_assert_cmpuint(fx.signals.failed, ==, 3);
+    assert_puts(fx.mock, want);
+    long_teardown(&fx);
+}
+
+/* Whatever made the reply before them fail, those that waited for it are
+ * tried, however long that was: the server may refuse only that one, or be
+ * back just after its last try. */
+static void
+test_send_one_failure_is_not_an_outage(void)
+{
+    static const gchar *const want[] = { "one", "one", "one", "one", "one",
+                                         "two", "three", NULL };
+    guint round;
+
+    for (round = 0; round < 2; round++) {
+        LongFixture fx;
+        SendResult one;
+        SendResult two;
+        SendResult three;
+
+        long_setup(&fx);
+        if (round == 0) {
+            fx.mock->put_poison = "one";
+        } else {
+            fx.mock->put_failures = 5;
+            fx.mock->put_status = 503;
+            fx.mock->put_answer = SLOW_FAILURE;
+        }
+        expect_all_tries("*failed to send*HTTP 50?*");
+        long_send(&fx, "one", NULL, &one);
+        long_send(&fx, "two", NULL, &two);
+        long_send(&fx, "three", NULL, &three);
+        WAIT_UNTIL(three.finished, 8000);
+        g_test_assert_expected_messages();
+        g_assert_error(one.error, LC_ERROR, LC_ERROR_CHANNEL_SEND);
+        g_clear_error(&one.error);
+        g_assert_true(two.ok);
+        g_assert_true(three.ok);
+        assert_puts(fx.mock, want);
+        long_teardown(&fx);
+    }
+}
+
+/* A rate limit is no outage: each reply has all its tries. */
+static void
+test_send_a_rate_limit_is_an_answer(void)
+{
+    static const gchar *const want[] = { "one", "one", "one", "one", "one",
+                                         "two", "two", "two", "two", "two",
+                                         "three", "three", "three", "three",
+                                         "three", NULL };
+    LongFixture fx;
+    SendResult results[3];
+    guint i;
+
+    long_setup(&fx);
+    fx.mock->put_failures = 1000;
+    fx.mock->put_status = 429;
+    fx.mock->put_answer = "{\"errcode\":\"M_LIMIT_EXCEEDED\","
+                          "\"retry_after_ms\":250}";
+    for (i = 0; i < 3; i++)
+        expect_all_tries("*failed to send*HTTP 429*");
+    long_send(&fx, "one", NULL, &results[0]);
+    long_send(&fx, "two", NULL, &results[1]);
+    long_send(&fx, "three", NULL, &results[2]);
+    WAIT_UNTIL(results[2].finished, 20000);
+    g_test_assert_expected_messages();
+    for (i = 0; i < 3; i++) {
+        g_assert_error(results[i].error, LC_ERROR, LC_ERROR_CHANNEL_SEND);
+        g_assert_nonnull(strstr(results[i].error->message, "HTTP 429"));
+        g_clear_error(&results[i].error);
+    }
+    assert_puts(fx.mock, want);
+    long_teardown(&fx);
+}
+
+/* Fifty wait for one room at most: the oldest goes, and is reported. */
+static void
+test_send_the_line_is_bounded(void)
+{
+    LongFixture fx;
+    SendResult results[53];
+    guint i;
+
+    long_setup(&fx);
+    lc_matrix_channel_test_set_text_retry(60000);
+    fx.mock->put_failures = 1000;
+    fx.mock->put_status = 502;
+    fx.mock->put_answer = "bad gateway";
+    g_test_expect_message("LibreClaw", G_LOG_LEVEL_WARNING, "*too many*");
+    g_test_expect_message("LibreClaw", G_LOG_LEVEL_WARNING, "*too many*");
+    for (i = 0; i < G_N_ELEMENTS(results); i++)
+        long_send(&fx, "hello", NULL, &results[i]);
+    g_test_assert_expected_messages();
+    WAIT_UNTIL(results[1].finished && results[2].finished &&
+               fx.mock->put_failures < 1000, 8000);
+    drain_main_loop(100);
+    for (i = 0; i < G_N_ELEMENTS(results); i++)
+        g_assert_true(results[i].finished == (i == 1 || i == 2));
+    g_assert_cmpuint(fx.signals.failed, ==, 2);
+
+    for (i = 0; i < 51; i++)
+        g_test_expect_message("LibreClaw", G_LOG_LEVEL_WARNING,
+                              "*disconnected*");
+    lc_channel_disconnect_async(LC_CHANNEL(fx.ch), NULL, NULL, NULL);
+    WAIT_UNTIL(fx.signals.failed == 53, 8000);
+    g_test_assert_expected_messages();
+    for (i = 0; i < G_N_ELEMENTS(results); i++)
+        g_clear_error(&results[i].error);
+    long_teardown(&fx);
+}
+
+/* ========================================================================= */
 /* /matrix-channel/reactions (Since 0.32.0)                                  */
 /* ========================================================================= */
 
@@ -6357,6 +6993,30 @@ main(int argc, char *argv[])
                     test_an_unanswered_bot_is_not_counted);
     g_test_add_func("/matrix-channel/inbound/no-bot-users-no-limit",
                     test_no_bot_users_no_limit);
+    g_test_add_func("/matrix-channel/send/long-text-in-parts",
+                    test_send_long_text_in_parts);
+    g_test_add_func("/matrix-channel/send/too-large-is-cut-shorter",
+                    test_send_too_large_is_cut_shorter);
+    g_test_add_func("/matrix-channel/send/refused-part-ends-the-reply",
+                    test_send_refused_part_ends_the_reply);
+    g_test_add_func("/matrix-channel/send/transient-failure-is-retried",
+                    test_send_transient_failure_is_retried);
+    g_test_add_func("/matrix-channel/send/several-wait-for-one",
+                    test_send_several_wait_for_one);
+    g_test_add_func("/matrix-channel/send/a-retry-keeps-the-order",
+                    test_send_a_retry_keeps_the_order);
+    g_test_add_func("/matrix-channel/send/an-outage-is-shared",
+                    test_send_an_outage_is_shared);
+    g_test_add_func("/matrix-channel/send/a-long-wait-ends",
+                    test_send_a_long_wait_ends);
+    g_test_add_func("/matrix-channel/send/one-failure-is-not-an-outage",
+                    test_send_one_failure_is_not_an_outage);
+    g_test_add_func("/matrix-channel/send/a-rate-limit-is-an-answer",
+                    test_send_a_rate_limit_is_an_answer);
+    g_test_add_func("/matrix-channel/send/the-line-is-bounded",
+                    test_send_the_line_is_bounded);
+    g_test_add_func("/matrix-channel/send/disconnect-ends-waiting-texts",
+                    test_send_disconnect_ends_waiting_texts);
     g_test_add_func("/matrix-channel/send/queue-sheds-oldest-when-full",
                     test_send_queue_sheds_oldest_when_full);
 

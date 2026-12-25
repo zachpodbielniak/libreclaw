@@ -956,6 +956,14 @@ send_go(ToolCall *call)
     if (relates != NULL)
         json_object_set_object_member(content, "m.relates_to", relates);
 
+    /* A body within LC_MATRIX_TOOLS_MAX_BODY_BYTES can be too large with
+     * its HTML beside it, more so once encrypted: the words go first. */
+    if (matrix_room_measure_event(call->room, "m.room.message", content) >
+        MATRIX_EVENT_MAX_SIZE) {
+        json_object_remove_member(content, "format");
+        json_object_remove_member(content, "formatted_body");
+    }
+
     echo = matrix_room_send_event(call->room, "m.room.message", content,
                                   &error);
     if (echo == NULL) {
