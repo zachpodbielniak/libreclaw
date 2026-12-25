@@ -1145,6 +1145,23 @@ lc_config_get_ai_confine_tools(LcConfig *self)
 }
 
 const gchar *
+lc_config_get_mcp_config(LcConfig *self)
+{
+    YamlMapping *ai;
+    const gchar *path;
+
+    g_return_val_if_fail(LC_IS_CONFIG(self), NULL);
+
+    if (self->root == NULL)
+        return NULL;
+
+    ai = yaml_mapping_get_mapping_member(self->root, "ai");
+    path = ai != NULL && yaml_mapping_has_member(ai, "mcp_config")
+        ? yaml_mapping_get_string_member(ai, "mcp_config") : NULL;
+    return path != NULL && *path != '\0' ? path : NULL;
+}
+
+const gchar *
 lc_config_get_ai_command_for(LcConfig    *self,
                              const gchar *cli_type)
 {

@@ -715,6 +715,23 @@ on_mcp_round_prepared(GObject *source, GAsyncResult *result,
         on_mcp_applied, g_object_ref(task));
 }
 
+/* ai.mcp_config, or NULL. */
+static const gchar *
+session_get_mcp_config(LcSession *self)
+{
+    return self->client_config != NULL
+        ? lc_config_get_mcp_config(self->client_config) : NULL;
+}
+
+/* ai.confine_tools: the workspace is the agent's to write, and nothing in
+ * it may say what this host runs. */
+static gboolean
+session_is_confined(LcSession *self)
+{
+    return self->client_config != NULL &&
+           lc_config_get_ai_confine_tools(self->client_config);
+}
+
 static void
 session_mcp_round_start(LcSession *self)
 {
@@ -725,7 +742,9 @@ session_mcp_round_start(LcSession *self)
     self->mcp_inflight = TRUE;
     round->client = g_object_ref(self->ai_client);
     round->key = g_strdup(self->session_key);
-    if (self->workspace != NULL)
+    if (session_get_mcp_config(self) != NULL)
+        round->paths[n++] = g_strdup(session_get_mcp_config(self));
+    else if (self->workspace != NULL && !session_is_confined(self))
         round->paths[n++] = g_build_filename(self->workspace, ".mcp.json", NULL);
     if (self->mcp_config_path != NULL)
         round->paths[n++] = g_strdup(self->mcp_config_path);
@@ -739,7 +758,9 @@ session_mcp_round_start(LcSession *self)
 }
 
 /*
- * Every CLI but Claude Code: hand it the servers the workspace declares.
+ * Every CLI but Claude Code: hand it the servers the workspace declares,
+ * or, with ai.mcp_config, the ones that file does.  A confined session
+ * (ai.confine_tools) never takes the workspace's.
  *
  * Claude Code finds <workspace>/.mcp.json by itself; codex, grok and
  * opencode do not, so until this existed an agent on them had none of the
@@ -1035,10 +1056,22 @@ lc_session_set_client_config(LcSession *self,
     if (self->client_config == NULL || self->ai_client == NULL)
         return;
 
-    if (self->turn_running)
+    if (self->turn_running) {
         self->client_stale = TRUE;
-    else
-        lc_client_factory_apply_config(self->ai_client, self->client_config);
+        return;
+    }
+
+    /*
+     * Where the servers come from is part of the config, and a client that
+     * takes an endpoint was handed its servers when it was built: hand them
+     * over again when that changed.  A turn waits for it.
+     */
+    was = g_strdup(ai_cli_client_get_exclusive_mcp_config(self->ai_client));
+    was_confined = ai_cli_client_get_confine_tools(self->ai_client);
+    lc_client_factory_apply_config(self->ai_client, self->client_config);
+    if (g_strcmp0(was, session_get_mcp_config(self)) != 0 ||
+        was_confined != session_is_confined(self))
+        session_apply_mcp_config(self);
 }
 
 void
@@ -1061,6 +1094,9 @@ lc_session_set_cli_command(LcSession   *self,
                            const gchar *cli_type,
                            const gchar *command)
 {
+    g_autofree gchar *was = NULL;
+    gboolean was_confined;
+
     g_return_if_fail(LC_IS_SESSION(self));
     g_return_if_fail(cli_type != NULL);
 

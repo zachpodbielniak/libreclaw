@@ -3969,6 +3969,9 @@ apply_provider_to_session(
     if (ap == NULL) {
         /* Not a named provider — treat as raw model string */
         g_info("apply_provider: '%s' not in table, using as raw model", name);
+        /* An agent with no ai.providers comes only through here, and its
+         * client needs the config (ai.confine_tools among it) as much. */
+        lc_session_set_client_config(session, self->config);
         lc_session_set_model(session, name);
         return TRUE;
     }

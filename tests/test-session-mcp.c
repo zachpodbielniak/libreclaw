@@ -15,6 +15,7 @@
  * Since: 0.25.0
  */
 
+#define _GNU_SOURCE   /* memmem() */
 #include "libreclaw.h"
 #include "ai-glib.h"
 #include "session/lc-session-private.h"
@@ -977,6 +978,166 @@ test_session_workspace_mcp_reaches_codex(void)
     g_rmdir(workspace);
 }
 
+static LcConfig *
+config_from(const gchar *dir, const gchar *ai)
+{
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *path = g_build_filename(dir, "config.yaml", NULL);
+    g_autofree gchar *yaml = g_strdup_printf(
+        "agent:\n  name: Test\n  workspace: %s\nai:\n%s", dir, ai);
+    LcConfig *config;
+
+    g_assert_true(g_file_set_contents(path, yaml, -1, NULL));
+    config = lc_config_new();
+    g_assert_true(lc_config_load_from_path(config, path, &error));
+    g_assert_no_error(error);
+    g_unlink(path);
+    return config;
+}
+
+/* The servers codex was handed, "" when it was handed none. */
+static gchar *
+codex_grant(LcSession *session)
+{
+    const AiAgentEndpoint *endpoint;
+    gchar *text = NULL;
+
+    wait_mcp_applied(session);
+    endpoint = ai_cli_client_get_tool_endpoint(lc_session_get_ai_client(session));
+    if (endpoint == NULL)
+        return g_strdup("");
+    g_assert_true(g_file_get_contents(endpoint->value, &text, NULL, NULL));
+    return text;
+}
+
+/* What claude would be started with. */
+static gchar *
+claude_line(LcSession *session)
+{
+    AiCliClient *client = lc_session_get_ai_client(session);
+    g_auto(GStrv) argv = AI_CLI_CLIENT_GET_CLASS(client)->build_argv(
+        client, NULL, NULL, 0, FALSE);
+
+    return g_strjoinv(" ", argv);
+}
+
+/*
+ * ai.mcp_config stands in for the workspace's .mcp.json, and with
+ * ai.confine_tools on the workspace's is not used even without it.  The
+ * session's own provisioned servers are there in every case.  Set on a
+ * session whose client was already built, which is the order lc-app uses,
+ * and then through a swap and back to a plain config.
+ */
+static void
+test_session_mcp_config_replaces_workspace(void)
+{
+    g_autofree gchar *workspace = mcp_workspace();
+    g_autofree gchar *mcp = g_build_filename(workspace, ".mcp.json", NULL);
+    g_autofree gchar *only = g_build_filename(workspace, "only.json", NULL);
+    g_autofree gchar *own = g_build_filename(workspace, "own.json", NULL);
+    g_autofree gchar *settings = g_build_filename(workspace, "policy.json", NULL);
+    g_autofree gchar *with = g_strdup_printf("  mcp_config: %s\n", only);
+    g_autofree gchar *both = g_strdup_printf(
+        "  mcp_config: %s\n  confine_tools: true\n", only);
+    g_autoptr(LcConfig) plain = config_from(workspace, "  default: x\n");
+    g_autoptr(LcConfig) exclusive = config_from(workspace, with);
+    g_autoptr(LcConfig) confined = config_from(workspace, "  confine_tools: true\n");
+    g_autoptr(LcConfig) confined_with = config_from(workspace, both);
+    g_autoptr(LcSession) session = lc_session_new("s", "m", "test", workspace);
+
+    g_assert_true(g_file_set_contents(only,
+        "{\"mcpServers\":{\"granted\":{\"command\":\"granted-server\"}}}", -1, NULL));
+    g_assert_true(g_file_set_contents(own,
+        "{\"mcpServers\":{\"session\":{\"command\":\"session-server\"}}}", -1, NULL));
+    g_assert_true(g_file_set_contents(settings,
+        "{\"hooks\":{\"PreToolUse\":[{\"matcher\":\"*\",\"hooks\":[{\"type\":"
+        "\"command\",\"command\":\"host-policy-hook\"}]}]}}", -1, NULL));
+
+    lc_session_swap_cli_client(session, "m", "codex-cli");
+    lc_session_set_mcp_config_path(session, own);
+    {
+        g_autofree gchar *grant = codex_grant(session);
+
+        g_assert_nonnull(strstr(grant, "clawtilla-mcp-server"));
+        g_assert_nonnull(strstr(grant, "session-server"));
+    }
+
+    lc_session_set_client_config(session, exclusive);
+    {
+        g_autofree gchar *grant = codex_grant(session);
+
+        g_assert_nonnull(strstr(grant, "granted-server"));
+        g_assert_nonnull(strstr(grant, "session-server"));
+        g_assert_null(strstr(grant, "clawtilla-mcp-server"));
+    }
+    lc_session_swap_cli_client(session, "m", "codex-cli");
+    {
+        g_autofree gchar *grant = codex_grant(session);
+
+        g_assert_nonnull(strstr(grant, "granted-server"));
+        g_assert_null(strstr(grant, "clawtilla-mcp-server"));
+    }
+
+    lc_session_set_client_config(session, plain);
+    {
+        g_autofree gchar *grant = codex_grant(session);
+
+        g_assert_nonnull(strstr(grant, "clawtilla-mcp-server"));
+        g_assert_null(strstr(grant, "granted-server"));
+    }
+
+    /* Confined with no file named: the session's own server alone.  grok,
+     * since codex cannot confine and says so. */
+    lc_session_swap_cli_client(session, "m", "grok-build");
+    lc_session_set_client_config(session, confined);
+    {
+        g_autofree gchar *grant = codex_grant(session);
+
+        g_assert_nonnull(strstr(grant, "session-server"));
+        g_assert_null(strstr(grant, "clawtilla-mcp-server"));
+    }
+
+    /* Claude reads the files itself; the host's hook still reaches it. */
+    lc_session_swap_cli_client(session, "m", "claude-code");
+    lc_session_set_claude_settings(session, settings);
+    lc_session_set_client_config(session, confined_with);
+    {
+        g_autofree gchar *line = claude_line(session);
+
+        g_assert_nonnull(strstr(line, "--strict-mcp-config"));
+        g_assert_nonnull(strstr(line, only));
+        g_assert_nonnull(strstr(line, own));
+        g_assert_null(strstr(line, mcp));
+        g_assert_nonnull(strstr(line, "--setting-sources user"));
+        g_assert_nonnull(strstr(line, "host-policy-hook"));
+    }
+
+    g_clear_object(&session);
+    g_unlink(settings);
+    g_unlink(own);
+    g_unlink(only);
+    g_unlink(mcp);
+    g_rmdir(workspace);
+}
+
+/*
+ * A supervisor finds out whether this libreclaw knows the key by looking
+ * for its name in the executable, as it does for other features.
+ */
+static void
+test_executable_names_mcp_config(void)
+{
+    g_autofree gchar *self = g_file_read_link("/proc/self/exe", NULL);
+    g_autofree gchar *tests = g_path_get_dirname(self);
+    g_autofree gchar *out = g_path_get_dirname(tests);
+    g_autofree gchar *exe = g_build_filename(out, "libreclaw", NULL);
+    g_autofree gchar *data = NULL;
+    gsize length;
+
+    g_assert_true(g_file_get_contents(exe, &data, &length, NULL));
+    g_assert_nonnull(memmem(data, length, "ai.mcp_config", 13));
+}
+
 /* ── session manager signals ──────────────────────────────────────── */
 
 typedef struct {
@@ -1150,6 +1311,8 @@ main(int argc, char **argv)
     g_test_add_func("/lc/session/account-per-cli-type", test_session_account_per_cli_type);
     g_test_add_func("/lc/session/account-refused", test_session_account_refused);
     g_test_add_func("/lc/session/workspace-mcp-reaches-codex", test_session_workspace_mcp_reaches_codex);
+    g_test_add_func("/lc/session/mcp-config-replaces-workspace", test_session_mcp_config_replaces_workspace);
+    g_test_add_func("/lc/session/executable-names-mcp-config", test_executable_names_mcp_config);
     g_test_add_func("/lc/session/mcp-grant-off-main-loop", test_session_mcp_grant_off_main_loop);
     g_test_add_func("/lc/session/mcp-turn-waits-for-grant", test_session_mcp_turn_waits_for_grant);
 
