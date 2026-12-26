@@ -366,6 +366,77 @@ lc_clawtilla_channel_set_session_drop_func(LcClawtillaChannel         *self,
                                            GDestroyNotify              notify);
 
 /**
+ * LC_CLAWTILLA_CANCEL_CANCELLED:
+ *
+ * A `chat.cancelled` outcome: the turn was running and is being ended.
+ *
+ * Since: 0.49.0
+ */
+#define LC_CLAWTILLA_CANCEL_CANCELLED "cancelled"
+
+/**
+ * LC_CLAWTILLA_CANCEL_DROPPED:
+ *
+ * A `chat.cancelled` outcome: the message was waiting, and its turn ends as
+ * soon as it starts, without running its CLI.
+ *
+ * Since: 0.49.0
+ */
+#define LC_CLAWTILLA_CANCEL_DROPPED "dropped"
+
+/**
+ * LC_CLAWTILLA_CANCEL_ABSENT:
+ *
+ * A `chat.cancelled` outcome: there is no such turn -- it is over, or the
+ * message has not reached a session yet.
+ *
+ * Since: 0.49.0
+ */
+#define LC_CLAWTILLA_CANCEL_ABSENT "absent"
+
+/**
+ * LcClawtillaTurnCancelFunc:
+ * @channel: the channel the request arrived on
+ * @room_id: the room whose turn is to end
+ * @message_id: (nullable): the message whose turn it is, or %NULL for
+ *   whichever is running in the room
+ * @user_data: the data given with the function
+ *
+ * Ends one turn, for lc_clawtilla_channel_set_turn_cancel_func().
+ *
+ * Returns: (transfer none): one of the LC_CLAWTILLA_CANCEL_* outcomes
+ *
+ * Since: 0.49.0
+ */
+typedef const gchar * (*LcClawtillaTurnCancelFunc)(
+    LcClawtillaChannel *channel,
+    const gchar        *room_id,
+    const gchar        *message_id,
+    gpointer            user_data);
+
+/**
+ * lc_clawtilla_channel_set_turn_cancel_func:
+ * @self: an #LcClawtillaChannel
+ * @func: (nullable) (scope notified) (closure user_data) (destroy notify):
+ *   what answers a `chat.cancel`, or %NULL for none
+ * @user_data: data for @func
+ * @notify: (nullable): frees @user_data when @func is replaced or the
+ *   channel is finalized
+ *
+ * Every `chat.cancel` the daemon sends is answered with one
+ * `chat.cancelled` echoing its envelope id: `{room_id, message_id?,
+ * outcome}`.  Without a function the outcome is "unsupported"; a request
+ * that names no room is "invalid", and @func is not called.
+ *
+ * Since: 0.49.0
+ */
+void
+lc_clawtilla_channel_set_turn_cancel_func(LcClawtillaChannel        *self,
+                                          LcClawtillaTurnCancelFunc  func,
+                                          gpointer                   user_data,
+                                          GDestroyNotify             notify);
+
+/**
  * LcClawtillaSessionForkFunc:
  * @channel: the channel the request arrived on
  * @from_key: the session to fork

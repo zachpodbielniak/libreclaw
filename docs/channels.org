@@ -418,7 +418,7 @@ channels:
    - =reply-to-sender=: Reply to the original sender (only if they are in =allowed_senders=)
    - =fixed-address=: Always reply to =output_address=
 
-5. *Attachments*: Email attachments are saved to the configured =attachment_dir= (relative to the workspace), and the agent is given each file's path, name, type and size.  A file is created anew, readable by this user only, under the last component of the name the sender gave; when that name is taken a random prefix is added, so nothing is overwritten.  A message over =max_email_size= is not fetched, its attachments included.  Nothing deletes the files.  (Documented before, and done since 0.47.0.)
+5. *Attachments*: Email attachments are saved to the configured =attachment_dir= (relative to the workspace), and the agent is given each file's path, name, type and size (and, since 0.49.0, is shown a picture when its CLI takes one; see [[file:bridge.org][bridge.org]], "Pictures").  A file is created anew, readable by this user only, under the last component of the name the sender gave; when that name is taken a random prefix is added, so nothing is overwritten.  A message over =max_email_size= is not fetched, its attachments included.  Nothing deletes the files.  (Documented before, and done since 0.47.0.)
 
 6. *Thread replies* (when =thread_replies: true=): The channel fetches the original email body alongside the headers. When replying, the subject is prefixed with "Re:" (unless already present), the original body is quoted below the AI response with a separator line, and the outgoing email includes =In-Reply-To= and =References= headers pointing to the original =Message-ID=. This lets mail clients (Thunderbird, Apple Mail, Gmail, etc.) group messages into conversations.
 

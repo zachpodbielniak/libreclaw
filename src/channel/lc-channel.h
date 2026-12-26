@@ -119,8 +119,13 @@ struct _LcChannelInterface {
                                            const gchar *key,
                                            gboolean     add);
 
+    void           (*send_reply_delta)    (LcChannel          *self,
+                                           const gchar        *room_id,
+                                           const gchar        *message_id,
+                                           const LcReplyDelta *delta);
+
     /*< private >*/
-    gpointer _reserved[3];
+    gpointer _reserved[2];
 };
 
 /**
@@ -295,6 +300,24 @@ gboolean      lc_channel_send_message_finish(LcChannel    *self,
  * Channel implementations that do not support typing indicators may
  * leave the vfunc %NULL, in which case this function is a no-op.
  */
+/**
+ * lc_channel_send_reply_delta:
+ * @self: an object implementing #LcChannel
+ * @room_id: (nullable): the room the running turn belongs to
+ * @message_id: (nullable): the id of the message the turn answers
+ * @delta: the piece
+ *
+ * Reports a piece of the reply the running turn is writing.  A no-op on a
+ * channel that does not implement it: only one whose far end asked
+ * (lc_inbound_message_set_deltas()) has any use for it.
+ *
+ * Since: 0.49.0
+ */
+void          lc_channel_send_reply_delta(LcChannel          *self,
+                                          const gchar        *room_id,
+                                          const gchar        *message_id,
+                                          const LcReplyDelta *delta);
+
 /**
  * lc_channel_send_step:
  * @self: an object implementing #LcChannel

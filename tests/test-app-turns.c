@@ -164,6 +164,7 @@ typedef struct {
 	LcApp           *app;
 	TestSinkChannel *sink;
 	const gchar *agent;	/* more lines of "agent:", or NULL */
+	const gchar *session;	/* and of "session:" */
 } Fx;
 
 static void
@@ -189,8 +190,9 @@ write_config(Fx *fx, const gchar *rest)
 		"session:\n"
 		"  persist_dir: %s/state\n"
 		"  command_allowed_users: [\"someone\"]\n"
-		"%s",
-		fx->dir, fx->agent != NULL ? fx->agent : "", fx->dir, rest);
+		"%s%s",
+		fx->dir, fx->agent != NULL ? fx->agent : "", fx->dir,
+		fx->session != NULL ? fx->session : "", rest);
 
 	g_assert_true(g_file_set_contents(fx->config_path, config, -1, NULL));
 }
@@ -1377,6 +1379,7 @@ typedef struct {
 	GDataInputStream  *input;
 	GCancellable      *cancellable;
 	GPtrArray         *states;   /* each agent.failover's state */
+	GPtrArray         *frames;   /* or NULL: "kind room message what" */
 } Wire;
 
 static void wire_read(Wire *wire);
@@ -1403,6 +1406,18 @@ wire_on_line(GObject *source, GAsyncResult *result, gpointer user_data)
 			json_object_get_string_member(
 				json_object_get_object_member(frame, "payload"),
 				"state")));
+	if (wire->frames != NULL) {
+		JsonObject *payload = json_object_has_member(frame, "payload")
+			? json_object_get_object_member(frame, "payload") : NULL;
+		const gchar *kind = json_object_get_string_member(frame, "kind");
+#define WIRE_MEMBER(name) (payload == NULL ? "" : \
+	json_object_get_string_member_with_default(payload, name, ""))
+
+		g_ptr_array_add(wire->frames, g_strdup_printf("%s %s %s %s%s%s",
+			kind, WIRE_MEMBER("room_id"), WIRE_MEMBER("message_id"),
+			WIRE_MEMBER("outcome"), WIRE_MEMBER("kind"),
+			WIRE_MEMBER("body")));
+	}
 	wire_read(wire);
 }
 
@@ -1447,6 +1462,274 @@ only_client(Fx *fx)
 	client = lc_session_get_ai_client(LC_SESSION(sessions->data));
 	g_list_free(sessions);
 	return client;
+}
+
+static void
+wire_send(Wire *wire, const gchar *json)
+{
+	GOutputStream *out = g_io_stream_get_output_stream(
+		G_IO_STREAM(wire->accepted));
+	g_autofree gchar *line = g_strconcat(json, "\n", NULL);
+
+	g_assert_true(g_output_stream_write_all(out, line, strlen(line), NULL,
+	                                        NULL, NULL));
+}
+
+static void
+wire_say(Wire *wire, const gchar *room, const gchar *id, const gchar *body,
+         const gchar *more)
+{
+	g_autofree gchar *json = g_strdup_printf(
+		"{\"v\":1,\"kind\":\"chat.message_in\",\"payload\":{"
+		"\"room_id\":\"%s\",\"sender\":\"user\",\"message_id\":\"%s\","
+		"\"body\":\"%s\"%s}}", room, id, body, more);
+
+	wire_send(wire, json);
+}
+
+static void
+wire_cancel(Wire *wire, const gchar *room, const gchar *id)
+{
+	g_autofree gchar *json = id != NULL
+		? g_strdup_printf("{\"v\":1,\"kind\":\"chat.cancel\",\"payload\":{"
+			"\"room_id\":\"%s\",\"message_id\":\"%s\"}}", room, id)
+		: g_strdup_printf("{\"v\":1,\"kind\":\"chat.cancel\",\"payload\":{"
+			"\"room_id\":\"%s\"}}", room);
+
+	wire_send(wire, json);
+}
+
+/* How many frames begin with @start */
+static guint
+wire_count(Wire *wire, const gchar *start)
+{
+	guint n = 0;
+	guint i;
+
+	for (i = 0; i < wire->frames->len; i++)
+		n += g_str_has_prefix(g_ptr_array_index(wire->frames, i), start);
+	return n;
+}
+
+typedef struct {
+	Fx                  fx;
+	Wire                wire;
+	GSocketService     *service;
+	const gchar        *session; /* more lines of "session:", or NULL */
+} Linked;
+
+/* An app with a daemon at the other end of its clawtilla channel */
+static void
+linked_init(Linked *l, const gchar *rest)
+{
+	g_autoptr(GSocketAddress) address = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *socket_path = NULL;
+
+	g_autofree gchar *claude = NULL;
+
+	fx_init(&l->fx, rest);
+	fx_drop_app(&l->fx);
+	/* A turn of this channel's can be steered, so it is streamed and its
+	 * stdin stays open: one line is the prompt. */
+	claude = g_strdup_printf(
+		"#!/bin/sh\n"
+		"model= effort=none\n"
+		"while [ $# -gt 0 ]; do\n"
+		"  case \"$1\" in\n"
+		"    --model) model=\"$2\"; shift ;;\n"
+		"    --effort) effort=\"$2\"; shift ;;\n"
+		"  esac\n"
+		"  shift\n"
+		"done\n"
+		"IFS= read -r prompt\n"
+		"echo \"$model $effort\" >> '%s/turns'\n"
+		"while [ -e '%s/hold' ]; do sleep 0.05; done\n"
+		"echo '{\"type\":\"assistant\",\"message\":{\"id\":\"a\","
+		"\"content\":[{\"type\":\"text\",\"text\":\"Hello.\"}]}}'\n"
+		"echo '{\"type\":\"result\",\"subtype\":\"success\","
+		"\"result\":\"Hello.\",\"session_id\":\"sid\"}'\n",
+		l->fx.dir, l->fx.dir);
+	write_script(l->fx.dir, "claude", "CLAUDE_CODE_PATH", claude);
+	socket_path = g_build_filename(l->fx.dir, "agents.sock", NULL);
+	l->wire.states = g_ptr_array_new_with_free_func(g_free);
+	l->wire.frames = g_ptr_array_new_with_free_func(g_free);
+	l->wire.cancellable = g_cancellable_new();
+	l->service = g_socket_service_new();
+	address = g_unix_socket_address_new(socket_path);
+	g_assert_true(g_socket_listener_add_address(
+		G_SOCKET_LISTENER(l->service), address, G_SOCKET_TYPE_STREAM,
+		G_SOCKET_PROTOCOL_DEFAULT, NULL, NULL, &error));
+	g_assert_no_error(error);
+	g_signal_connect(l->service, "incoming", G_CALLBACK(wire_on_incoming),
+	                 &l->wire);
+	g_socket_service_start(l->service);
+}
+
+static void
+linked_clear(Linked *l)
+{
+	g_cancellable_cancel(l->wire.cancellable);
+	g_socket_service_stop(l->service);
+	g_clear_object(&l->service);
+	fx_clear(&l->fx);
+	while (g_main_context_iteration(NULL, FALSE))
+		;
+	g_clear_object(&l->wire.input);
+	g_clear_object(&l->wire.accepted);
+	g_clear_object(&l->wire.cancellable);
+	g_ptr_array_unref(l->wire.states);
+	g_ptr_array_unref(l->wire.frames);
+}
+
+/* The config's link to linked_init()'s daemon, made by the app itself, so
+ * that it is wired as a running agent's is. */
+static void
+linked_start(Linked *l, const gchar *rest)
+{
+	g_autofree gchar *with = g_strdup_printf("%s"
+		"channels:\n"
+		"  clawtilla:\n"
+		"    enabled: true\n"
+		"    socket: %s/agents.sock\n"
+		"    agent_id: chief\n", rest, l->fx.dir);
+	l->fx.session = l->session;
+	write_config(&l->fx, with);
+	fx_start(&l->fx);
+	PUMP_UNTIL(l->wire.accepted != NULL && wire_count(&l->wire, "control.hello") == 1);
+}
+
+/*
+ * chat.cancel ends the turn of the room it names.  Two rooms have one
+ * running at once, and the other one's goes on and is answered; a message
+ * that waits behind a turn is dropped without a run of its own; and one
+ * that is over, or was never here, is "absent".  Nothing is posted for a
+ * turn that was ended, and its typing indicator goes.
+ */
+static void
+test_cancel_is_one_rooms(void)
+{
+	Linked l = { 0 };
+	Wire *w = &l.wire;
+
+	linked_init(&l, NAMED_AI);
+	linked_start(&l, NAMED_AI);
+
+	flag(&l.fx, "hold", TRUE);
+	wire_say(w, "call", "m-1", "one", "");
+	wire_say(w, "desk", "m-2", "two", "");
+	PUMP_UNTIL(count_lines(l.fx.dir, "turns") == 2);
+	wire_say(w, "call", "m-3", "three", "");
+	wire_say(w, "call", "m-4", "four", "");
+	/* A round trip, so both are queued before one is cancelled */
+	wire_cancel(w, "nowhere", NULL);
+	PUMP_UNTIL(wire_count(w, "chat.cancelled nowhere  absent") == 1);
+
+	wire_cancel(w, "call", "m-9");
+	PUMP_UNTIL(wire_count(w, "chat.cancelled call m-9 absent") == 1);
+	wire_cancel(w, "desk", "m-1");
+	PUMP_UNTIL(wire_count(w, "chat.cancelled desk m-1 absent") == 1);
+	wire_cancel(w, "call", "m-3");
+	PUMP_UNTIL(wire_count(w, "chat.cancelled call m-3 dropped") == 1);
+	wire_cancel(w, "call", NULL);
+	PUMP_UNTIL(wire_count(w, "chat.cancelled call  cancelled") == 1);
+
+	/* The call's next message is up, and the desk's never stopped. */
+	PUMP_UNTIL(count_lines(l.fx.dir, "turns") == 3);
+	flag(&l.fx, "hold", FALSE);
+	PUMP_UNTIL(wire_count(w, "chat.message_out call") == 1 &&
+	           wire_count(w, "chat.message_out desk") == 1);
+	wire_cancel(w, "call", "m-4");
+	PUMP_UNTIL(wire_count(w, "chat.cancelled call m-4 absent") == 1);
+	g_assert_cmpuint(count_lines(l.fx.dir, "turns"), ==, 3);
+	g_assert_cmpuint(wire_count(w, "chat.message_out"), ==, 2);
+	g_assert_cmpuint(wire_count(w, "chat.cancelled"), ==, 6);
+
+	linked_clear(&l);
+}
+
+/*
+ * One session for every room (routing_mode: agent), where a room's message
+ * waits behind another room's turn.  Without a message id only a turn that
+ * runs is ended: the waiting room has none, and what runs is not its own.
+ * Named, the waiting message is dropped, and the turn ahead of it stands.
+ */
+static void
+test_cancel_in_a_shared_session(void)
+{
+	Linked l = { 0 };
+	Wire *w = &l.wire;
+
+	linked_init(&l, NAMED_AI);
+	l.session = "  routing_mode: agent\n";
+	linked_start(&l, NAMED_AI);
+
+	flag(&l.fx, "hold", TRUE);
+	wire_say(w, "desk", "m-1", "one", "");
+	PUMP_UNTIL(count_lines(l.fx.dir, "turns") == 1);
+	wire_say(w, "call", "m-2", "two", "");
+	wire_say(w, "call", "m-3", "three", "");
+	wire_cancel(w, "call", NULL);
+	PUMP_UNTIL(wire_count(w, "chat.cancelled call  absent") == 1);
+	wire_cancel(w, "call", "m-2");
+	PUMP_UNTIL(wire_count(w, "chat.cancelled call m-2 dropped") == 1);
+
+	flag(&l.fx, "hold", FALSE);
+	PUMP_UNTIL(wire_count(w, "chat.message_out desk") == 1 &&
+	           wire_count(w, "chat.message_out call") == 1);
+	g_assert_cmpuint(count_lines(l.fx.dir, "turns"), ==, 2);
+
+	linked_clear(&l);
+}
+
+/*
+ * An effort that came with a message is its turn's alone; the message's
+ * own $OVERRIDE goes over it; and the reply's pieces go to the room, under
+ * the id of the message they answer, before the reply.
+ */
+static void
+test_effort_and_deltas_of_one_message(void)
+{
+	static const gchar * const expected[] = {
+		"opus low", "opus medium", "opus high"
+	};
+	Linked l = { 0 };
+	Wire *w = &l.wire;
+	guint i;
+	guint delta = G_MAXUINT;
+	guint reply = G_MAXUINT;
+
+	linked_init(&l, NAMED_AI);
+	linked_start(&l, NAMED_AI);
+
+	wire_say(w, "call", "m-1", "one", ",\"effort\":\"low\"");
+	PUMP_UNTIL(wire_count(w, "chat.message_out") == 1);
+	wire_say(w, "call", "m-2", "two", "");
+	PUMP_UNTIL(wire_count(w, "chat.message_out") == 2);
+	wire_say(w, "call", "m-3", "$OVERRIDE(effort=high) three",
+	         ",\"effort\":\"low\"");
+	PUMP_UNTIL(wire_count(w, "chat.message_out") == 3);
+	for (i = 0; i < G_N_ELEMENTS(expected); i++) {
+		g_autofree gchar *ran = turn_ran_with(&l.fx, i);
+
+		g_assert_cmpstr(ran, ==, expected[i]);
+	}
+	g_assert_cmpuint(wire_count(w, "chat.delta"), ==, 0);
+
+	wire_say(w, "call", "m-4", "four", ",\"deltas\":true");
+	PUMP_UNTIL(wire_count(w, "chat.message_out") == 4);
+	g_assert_cmpuint(wire_count(w, "chat.delta call m-4 text"), ==, 1);
+	g_assert_cmpuint(wire_count(w, "chat.delta"), ==, 1);
+	for (i = 0; i < w->frames->len; i++) {
+		if (g_str_has_prefix(g_ptr_array_index(w->frames, i), "chat.delta"))
+			delta = i;
+		if (g_str_has_prefix(g_ptr_array_index(w->frames, i),
+		                     "chat.message_out"))
+			reply = i;
+	}
+	g_assert_cmpuint(delta, <, reply);
+
+	linked_clear(&l);
 }
 
 /*
@@ -1637,6 +1920,12 @@ main(int argc, char *argv[])
 	/* A refused turn and a reload both log at WARNING. */
 	g_log_set_always_fatal(G_LOG_FATAL_MASK | G_LOG_LEVEL_CRITICAL);
 
+	g_test_add_func("/app-turns/link/cancel-is-one-rooms",
+	                test_cancel_is_one_rooms);
+	g_test_add_func("/app-turns/link/cancel-in-a-shared-session",
+	                test_cancel_in_a_shared_session);
+	g_test_add_func("/app-turns/link/effort-and-deltas",
+	                test_effort_and_deltas_of_one_message);
 	g_test_add_func("/app-turns/usage/codex-after-a-restart",
 	                test_codex_usage_after_a_restart);
 	g_test_add_func("/app-turns/usage/failed-turn",

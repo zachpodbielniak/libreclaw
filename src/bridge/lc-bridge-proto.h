@@ -148,7 +148,21 @@ G_BEGIN_DECLS
  *   one matrix.tool, echoing its envelope id: `action`, `ok`, the
  *   action's answer members, or `reason` and `error` when it failed.
  *   Since: 0.44.0
- *   the list of MCP endpoints the client exposes
+ * @LC_BRIDGE_FRAME_CHAT_DELTA: Client → server: the next piece of the
+ *   reply the running turn is writing, or a tool it started or finished
+ *   (#LcReplyDelta): `room_id`, `message_id`, `seq`, `block`, `kind` and
+ *   `text`.  Only for a chat.message_in that said `deltas: true`.  Like a
+ *   step, telemetry: the reply is still sent as chat.message_out.
+ *   Since: 0.49.0
+ * @LC_BRIDGE_FRAME_CHAT_CANCEL: Server → client: end the turn that is
+ *   running for `room_id`, and only that one; with `message_id`, the turn
+ *   that message started or would start.  Answered with one
+ *   chat.cancelled carrying the request's envelope id.  Since: 0.49.0
+ * @LC_BRIDGE_FRAME_CHAT_CANCELLED: Client → server: the answer to a
+ *   chat.cancel: `room_id` and `message_id` echoed, and `outcome`:
+ *   "cancelled" (the turn was running), "dropped" (it had not started, and
+ *   will end as it starts), "absent" (no such turn), "invalid" or
+ *   "unsupported".  Since: 0.49.0
  *
  * Enumeration of bridge frame kinds, derived from the "kind" string
  * in the envelope.  Unknown kinds map to %LC_BRIDGE_FRAME_UNKNOWN so
@@ -183,7 +197,10 @@ typedef enum {
     LC_BRIDGE_FRAME_MATRIX_VERIFY,
     LC_BRIDGE_FRAME_MATRIX_VERIFY_RESULT,
     LC_BRIDGE_FRAME_MATRIX_TOOL,
-    LC_BRIDGE_FRAME_MATRIX_TOOL_RESULT
+    LC_BRIDGE_FRAME_MATRIX_TOOL_RESULT,
+    LC_BRIDGE_FRAME_CHAT_DELTA,
+    LC_BRIDGE_FRAME_CHAT_CANCEL,
+    LC_BRIDGE_FRAME_CHAT_CANCELLED
 } LcBridgeFrameKind;
 
 /**

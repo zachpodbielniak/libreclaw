@@ -356,6 +356,11 @@ static gboolean app_config_is_stopping(LcApp *self);
 /* Set on a message's cancellable by !stop / !kill. */
 #define USER_STOP_KEY "lc-user-stop"
 
+/* On a message's cancellable: the clawtilla room it is of, and its id, for
+ * a chat.cancel, which names one turn of an agent that may have several. */
+#define CANCEL_ROOM_KEY    "lc-cancel-room"
+#define CANCEL_MESSAGE_KEY "lc-cancel-message"
+
 /* How far down an embedded app is. */
 typedef enum {
     APP_STOP_NONE,
@@ -1782,6 +1787,7 @@ typedef struct {
     GWeakRef  session;
     gchar    *channel_id;
     gchar    *room_id;
+    gchar    *message_id;   /* the sender's id for the message, or NULL */
     GSource  *refresh;
 
     /*
@@ -1818,6 +1824,7 @@ turn_typing_free(gpointer boxed)
     g_weak_ref_clear(&tt->session);
     g_free(tt->channel_id);
     g_free(tt->room_id);
+    g_free(tt->message_id);
     g_free(tt->saving);
     g_free(tt->reported);
     g_slice_free(TurnTyping, tt);
@@ -2019,6 +2026,7 @@ on_session_turn_started(
     g_weak_ref_init(&tt->session, session);
     tt->channel_id = g_strdup(lc_inbound_message_get_channel_id(msg));
     tt->room_id    = g_strdup(lc_inbound_message_get_room_id(msg));
+    tt->message_id = g_strdup(lc_inbound_message_get_message_id(msg));
 
     turn_typing_raise(self, tt, channel);
 
@@ -2202,6 +2210,60 @@ on_clawtilla_session_dropped(GObject *source, GAsyncResult *result,
 
     lc_clawtilla_session_drop_return(ad->drop, dropped, reason, error);
     app_drop_free(ad);
+}
+
+/*
+ * chat.cancel: ends one room's turn (Since 0.49.0).  Under agent routing
+ * one session serves every room, and a room's message may be waiting behind
+ * another room's turn, so the message is looked for and never the session.
+ */
+static const gchar *
+on_clawtilla_turn_cancel(
+    LcClawtillaChannel *channel,
+    const gchar        *room_id,
+    const gchar        *message_id,
+    gpointer            user_data
+){
+    g_autoptr(LcApp) self = g_weak_ref_get((GWeakRef *)user_data);
+    GHashTableIter   iter;
+    gpointer         value;
+
+    (void)channel;
+
+    if (self == NULL || self->session_cancellables == NULL)
+        return LC_CLAWTILLA_CANCEL_ABSENT;
+
+    g_hash_table_iter_init(&iter, self->session_cancellables);
+    while (g_hash_table_iter_next(&iter, NULL, &value)) {
+        GPtrArray *pending = value;
+        guint      i;
+
+        /* The first is the one running: session_cancellable_running() */
+        for (i = 0; i < pending->len; i++) {
+            GCancellable *one = g_ptr_array_index(pending, i);
+            g_autoptr(GCancellable) held = NULL;
+
+            if (g_strcmp0(g_object_get_data(G_OBJECT(one), CANCEL_ROOM_KEY),
+                          room_id) != 0)
+                continue;
+            if (message_id != NULL
+                    ? g_strcmp0(g_object_get_data(G_OBJECT(one),
+                                                  CANCEL_MESSAGE_KEY),
+                                message_id) != 0
+                    : i > 0)
+                continue;
+
+            /* As !stop: not to be taken up again by the next run. */
+            held = g_object_ref(one);
+            g_object_set_data(G_OBJECT(held), USER_STOP_KEY,
+                              GINT_TO_POINTER(1));
+            g_cancellable_cancel(held);
+            return i == 0 ? LC_CLAWTILLA_CANCEL_CANCELLED
+                          : LC_CLAWTILLA_CANCEL_DROPPED;
+        }
+    }
+
+    return LC_CLAWTILLA_CANCEL_ABSENT;
 }
 
 /*
@@ -2698,6 +2760,27 @@ on_session_turn_step(
         return;
 
     lc_channel_send_step(channel, tt->room_id, step);
+}
+
+/* A piece of the running turn's reply, to the room a step would go to. */
+static void
+on_session_reply_delta(
+    LcSession    *session,
+    LcReplyDelta *delta,
+    gpointer      user_data
+){
+    LcApp      *self = (LcApp *)user_data;
+    TurnTyping *tt = g_object_get_data(G_OBJECT(session), TURN_TYPING_KEY);
+    LcChannel  *channel;
+
+    if (tt == NULL || tt->room_id == NULL || self->channel_manager == NULL)
+        return;
+
+    channel = lc_channel_manager_get_channel(self->channel_manager,
+                                             tt->channel_id);
+    if (channel != NULL)
+        lc_channel_send_reply_delta(channel, tt->room_id, tt->message_id,
+                                    delta);
 }
 
 /* ------------------------------------------------------------------ */
@@ -5415,6 +5498,16 @@ lc_app_run(LcApp *self)
                 g_weak_ref_init(ref, self);
                 lc_clawtilla_channel_set_session_drop_func(
                     clawtilla, on_clawtilla_session_drop, ref,
+                    clawtilla_drop_ref_free);
+            }
+
+            /* chat.cancel ends the turn of one room */
+            {
+                GWeakRef *ref = g_new0(GWeakRef, 1);
+
+                g_weak_ref_init(ref, self);
+                lc_clawtilla_channel_set_turn_cancel_func(
+                    clawtilla, on_clawtilla_turn_cancel, ref,
                     clawtilla_drop_ref_free);
             }
 
@@ -8278,7 +8371,9 @@ turn_choice_new(
         }
     }
 
-    /* Effort: the message's, its room's, the config's */
+    /* Effort: the message's, what came with it, its room's, the config's */
+    if (effort == NULL)
+        effort = lc_inbound_message_get_effort(msg);
     if (effort == NULL && room != NULL)
         effort = lc_room_config_get_effort_level(room);
     if (effort == NULL)
@@ -8505,6 +8600,17 @@ dispatch_to_ai_session(
 
 		data->session_key = g_strdup(session_key);
 		data->cancellable = g_cancellable_new();
+		if (g_strcmp0(lc_inbound_message_get_channel_id(final_msg),
+		              "clawtilla") == 0) {
+			g_object_set_data_full(G_OBJECT(data->cancellable),
+			    CANCEL_ROOM_KEY,
+			    g_strdup(lc_inbound_message_get_room_id(final_msg)),
+			    g_free);
+			g_object_set_data_full(G_OBJECT(data->cancellable),
+			    CANCEL_MESSAGE_KEY,
+			    g_strdup(lc_inbound_message_get_message_id(final_msg)),
+			    g_free);
+		}
 
 		pending = g_hash_table_lookup(self->session_cancellables,
 		                              session_key);
@@ -8922,6 +9028,8 @@ process_msg_after_stt(SttCtx *ctx, gchar *transcript)
                          G_CALLBACK(on_session_turn_started), self);
         g_signal_connect(session, "turn-step",
                          G_CALLBACK(on_session_turn_step), self);
+        g_signal_connect(session, "reply-delta",
+                         G_CALLBACK(on_session_reply_delta), self);
         g_signal_connect(session, "message-steered",
                          G_CALLBACK(on_session_message_steered), self);
     }

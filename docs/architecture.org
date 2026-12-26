@@ -634,6 +634,8 @@ This generates =Lc-1.0.gir= and =Lc-1.0.typelib=, enabling language bindings (Py
 | =test-message=         | 5     | Inbound/outbound creation, copy, mentions                                         |
 | =test-session-key=     | 5     | Parsing, to_string, hash/equal, copy                                              |
 | =test-router=          | 6     | Resolve with room, DM, thread, room mode                                          |
+| =test-session-deltas=  | 14    | A reply as it is written, pictures by CLI, a process kept between turns          |
+| =test-image-file=      | 2     | Which files are shown to a model as pictures                                      |
 | =test-channel-info=    | 2     | Creation, copy                                                                    |
 | =test-attachment=      | 7     | New, nulls, copy, boxed type, message integration                                 |
 | =test-enums=           | 6     | Channel state, attachment kind, message status, capabilities                      |

@@ -737,6 +737,29 @@ lc_channel_send_step(
 }
 
 /*
+ * lc_channel_send_reply_delta:
+ *
+ * Fire-and-forget like lc_channel_send_step(): the reply follows whole.
+ */
+void
+lc_channel_send_reply_delta(
+    LcChannel          *self,
+    const gchar        *room_id,
+    const gchar        *message_id,
+    const LcReplyDelta *delta
+){
+    LcChannelInterface *iface;
+
+    g_return_if_fail(LC_IS_CHANNEL(self));
+    g_return_if_fail(delta != NULL);
+
+    iface = LC_CHANNEL_GET_IFACE(self);
+
+    if (iface->send_reply_delta != NULL)
+        iface->send_reply_delta(self, room_id, message_id, delta);
+}
+
+/*
  * lc_channel_send_steered:
  *
  * Fire-and-forget like lc_channel_send_step(): the answer to a steer

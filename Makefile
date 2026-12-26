@@ -52,6 +52,7 @@ PUBLIC_HEADERS = \
 	$(SRCDIR)/core/lc-message.h \
 	$(SRCDIR)/core/lc-reaction.h \
 	$(SRCDIR)/core/lc-turn-step.h \
+	$(SRCDIR)/core/lc-reply-delta.h \
 	$(SRCDIR)/channel/lc-channel.h \
 	$(SRCDIR)/util/lc-emoji.h \
 	$(SRCDIR)/channel/lc-channel-manager.h \
@@ -147,6 +148,7 @@ LIB_SOURCES = \
 	$(SRCDIR)/core/lc-message.c \
 	$(SRCDIR)/core/lc-reaction.c \
 	$(SRCDIR)/core/lc-turn-step.c \
+	$(SRCDIR)/core/lc-reply-delta.c \
 	$(SRCDIR)/core/lc-router.c \
 	$(SRCDIR)/core/lc-app.c \
 	$(SRCDIR)/core/lc-audio-manager.c \
@@ -241,6 +243,7 @@ LIB_SOURCES = \
 	$(SRCDIR)/hatch/lc-hatch.c \
 	$(SRCDIR)/otel/lc-otel.c \
 	$(SRCDIR)/util/lc-guarded-file.c \
+	$(SRCDIR)/util/lc-image-file.c \
 	$(SRCDIR)/util/lc-secret.c \
 	$(SRCDIR)/util/lc-source.c \
 	$(SRCDIR)/util/lc-spawn.c \

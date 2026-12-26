@@ -43,7 +43,10 @@ static const gchar * const KIND_STRINGS[] = {
     "matrix.verify",
     "matrix.verify_result",
     "matrix.tool",
-    "matrix.tool_result"
+    "matrix.tool_result",
+    "chat.delta",
+    "chat.cancel",
+    "chat.cancelled"
 };
 
 #define KIND_COUNT G_N_ELEMENTS (KIND_STRINGS)

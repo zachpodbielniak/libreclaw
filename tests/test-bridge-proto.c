@@ -455,7 +455,14 @@ test_every_frame_kind_round_trips (void)
                      ==, LC_BRIDGE_FRAME_MATRIX_TOOL);
     g_assert_cmpstr (lc_bridge_frame_kind_to_string (LC_BRIDGE_FRAME_MATRIX_TOOL_RESULT),
                      ==, "matrix.tool_result");
-    g_assert_cmpstr (lc_bridge_frame_kind_to_string ((LcBridgeFrameKind) (LC_BRIDGE_FRAME_MATRIX_TOOL_RESULT + 1)),
+    /* A reply as it is written (Since 0.49.0, VENTURE #1047), the new far end. */
+    g_assert_cmpstr (lc_bridge_frame_kind_to_string (LC_BRIDGE_FRAME_CHAT_DELTA),
+                     ==, "chat.delta");
+    g_assert_cmpint (lc_bridge_frame_kind_from_string ("chat.cancel"),
+                     ==, LC_BRIDGE_FRAME_CHAT_CANCEL);
+    g_assert_cmpstr (lc_bridge_frame_kind_to_string (LC_BRIDGE_FRAME_CHAT_CANCELLED),
+                     ==, "chat.cancelled");
+    g_assert_cmpstr (lc_bridge_frame_kind_to_string ((LcBridgeFrameKind) (LC_BRIDGE_FRAME_CHAT_CANCELLED + 1)),
                      ==, "unknown");
 }
 

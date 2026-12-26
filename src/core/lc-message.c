@@ -35,6 +35,9 @@ struct _LcInboundMessage
     gchar     *message_id;  /* the sender's own id for it (Since 0.30.0) */
     gboolean   steer;       /* fold into a running turn if one can take it */
     gboolean   reactions;   /* the reply may be a reaction (Since 0.32.0) */
+    gboolean   deltas;      /* send the reply as it is written (0.49.0) */
+    gboolean   keep_process; /* another turn follows soon (0.49.0) */
+    gchar     *effort;      /* for this turn only (0.49.0) */
     gchar     *task_id;
     gchar     *task_cgroup;
     gchar     *session_dir; /* the room's own directory (Since 0.34.0) */
@@ -107,6 +110,9 @@ lc_inbound_message_copy(const LcInboundMessage *msg)
     copy->message_id = g_strdup(msg->message_id);
     copy->steer = msg->steer;
     copy->reactions = msg->reactions;
+    copy->deltas = msg->deltas;
+    copy->keep_process = msg->keep_process;
+    copy->effort = g_strdup(msg->effort);
     copy->task_id = g_strdup(msg->task_id);
     copy->task_cgroup = g_strdup(msg->task_cgroup);
     copy->session_dir = g_strdup(msg->session_dir);
@@ -131,6 +137,7 @@ lc_inbound_message_free(LcInboundMessage *msg)
     g_free(msg->session_peer);
     g_free(msg->session_key);
     g_free(msg->model);
+        g_free(msg->effort);
     g_free(msg->message_id);
     g_free(msg->task_id);
     g_free(msg->task_cgroup);
@@ -547,6 +554,50 @@ lc_inbound_message_get_reactions(const LcInboundMessage *msg)
 {
     g_return_val_if_fail(msg != NULL, FALSE);
     return msg->reactions;
+}
+
+void
+lc_inbound_message_set_deltas(LcInboundMessage *msg, gboolean deltas)
+{
+    g_return_if_fail(msg != NULL);
+    msg->deltas = !!deltas;
+}
+
+gboolean
+lc_inbound_message_get_deltas(const LcInboundMessage *msg)
+{
+    g_return_val_if_fail(msg != NULL, FALSE);
+    return msg->deltas;
+}
+
+void
+lc_inbound_message_set_keep_process(LcInboundMessage *msg, gboolean keep)
+{
+    g_return_if_fail(msg != NULL);
+    msg->keep_process = !!keep;
+}
+
+gboolean
+lc_inbound_message_get_keep_process(const LcInboundMessage *msg)
+{
+    g_return_val_if_fail(msg != NULL, FALSE);
+    return msg->keep_process;
+}
+
+void
+lc_inbound_message_set_effort(LcInboundMessage *msg, const gchar *effort)
+{
+    g_return_if_fail(msg != NULL);
+    g_free(msg->effort);
+    msg->effort = (effort != NULL && *effort != '\0') ? g_strdup(effort)
+                                                     : NULL;
+}
+
+const gchar *
+lc_inbound_message_get_effort(const LcInboundMessage *msg)
+{
+    g_return_val_if_fail(msg != NULL, NULL);
+    return msg->effort;
 }
 
 void

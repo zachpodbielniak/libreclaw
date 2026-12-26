@@ -12,6 +12,7 @@
 #include "ai-glib.h"
 #include "hooks/lc-hooks-private.h"
 #include "session/lc-session-private.h"
+#include "util/lc-image-file.h"
 #include "util/lc-source.h"
 
 #include <cmark.h>
@@ -198,6 +199,22 @@ struct _LcSession
     gboolean             step_idle_armed; /* one drain pending, not one per token */
     guint                step_dropped;    /* over the cap; reported, never silent */
     gulong               step_handler_id;
+
+    /*
+     * The reply as it is written, for a message that asked (Since 0.49.0):
+     * see "Reply deltas" below.  All under step_lock, and filled and
+     * drained as the steps are.
+     */
+    gboolean             deltas_on;       /* this turn's message asked */
+    GQueue              *delta_queue;     /* LcReplyDelta* */
+    guint                delta_seq;       /* the last piece's */
+    guint                delta_block;     /* the last block's; never reused */
+    gboolean             delta_open;      /* more words go in delta_block */
+    gboolean             delta_holding;   /* its first words are held back */
+    GString             *delta_held;
+    guint                delta_said;      /* the last block still standing */
+    guint                delta_turn_first; /* the first a refusal takes back */
+    GHashTable          *delta_tools;     /* ids of the calls reported */
 
     /* Model fallback chain */
     GStrv                model_chain;     /* NULL = use single model only */
@@ -472,6 +489,7 @@ static GParamSpec *properties[N_PROPERTIES] = { NULL };
 enum {
     SIGNAL_TURN_STARTED,
     SIGNAL_TURN_STEP,
+    SIGNAL_REPLY_DELTA,
     SIGNAL_MESSAGE_STEERED,
     SIGNAL_TURN_FINISHED,
     SIGNAL_TURN_ANSWERED,
@@ -1522,6 +1540,8 @@ lc_session_dispose(GObject *object)
     if (self->step_text != NULL)
         g_string_truncate(self->step_text, 0);
     self->step_dropped = 0;
+    self->deltas_on = FALSE;
+    g_queue_clear_full(self->delta_queue, (GDestroyNotify)lc_reply_delta_free);
     g_mutex_unlock(&self->step_lock);
 
     /* Drain and free the message queue */
@@ -1543,6 +1563,9 @@ lc_session_finalize(GObject *object)
         g_queue_free_full(self->step_queue, (GDestroyNotify)lc_turn_step_free);
     if (self->step_text != NULL)
         g_string_free(self->step_text, TRUE);
+    g_queue_free_full(self->delta_queue, (GDestroyNotify)lc_reply_delta_free);
+    g_string_free(self->delta_held, TRUE);
+    g_hash_table_unref(self->delta_tools);
     g_clear_pointer(&self->step_context, g_main_context_unref);
     g_mutex_clear(&self->step_lock);
     g_cond_clear(&self->worker_cond);
@@ -1732,6 +1755,28 @@ lc_session_class_init(LcSessionClass *klass)
         LC_TYPE_TURN_STEP | G_SIGNAL_TYPE_STATIC_SCOPE);
 
     /**
+     * LcSession::reply-delta:
+     * @self: the session
+     * @delta: (type LcReplyDelta): the next piece of the reply
+     *
+     * Emitted while a turn runs whose message asked for it
+     * (lc_inbound_message_set_deltas()), for the words of the reply as they
+     * are written and for the tools it uses.  On the same context as
+     * #LcSession::turn-step, and always before the reply itself.  The piece
+     * is the emitter's: copy what outlives the handler.
+     *
+     * Since: 0.49.0
+     */
+    signals[SIGNAL_REPLY_DELTA] = g_signal_new(
+        "reply-delta",
+        G_TYPE_FROM_CLASS(klass),
+        G_SIGNAL_RUN_LAST,
+        0, NULL, NULL, NULL,
+        G_TYPE_NONE,
+        1,
+        LC_TYPE_REPLY_DELTA | G_SIGNAL_TYPE_STATIC_SCOPE);
+
+    /**
      * LcSession::message-steered:
      * @self: the session
      * @message: (type LcInboundMessage): the message that asked to steer
@@ -1866,6 +1911,10 @@ lc_session_init(LcSession *self)
     self->steps_enabled         = FALSE;
     self->step_context          = NULL;
     self->step_queue            = g_queue_new();
+    self->delta_queue           = g_queue_new();
+    self->delta_held            = g_string_new(NULL);
+    self->delta_tools           = g_hash_table_new_full(g_str_hash, g_str_equal,
+                                                        g_free, NULL);
     self->step_text             = g_string_new(NULL);
     self->step_text_kind        = LC_TURN_STEP_TEXT;
     self->step_idle_armed       = FALSE;
@@ -2788,6 +2837,7 @@ step_enqueue_locked(LcSession *self, LcTurnStep *step)
  * Turn whatever prose has accumulated into a step.  Lock held.
  */
 static gboolean session_strip_non_answer(gchar *text);
+static gboolean session_may_be_non_answer(const gchar *text);
 
 static void
 step_flush_text_locked(LcSession *self)
@@ -2874,6 +2924,8 @@ step_drain_now(LcSession *self)
 {
     g_autoptr(GPtrArray) batch = g_ptr_array_new_with_free_func(
         (GDestroyNotify)lc_turn_step_free);
+    g_autoptr(GPtrArray) deltas = g_ptr_array_new_with_free_func(
+        (GDestroyNotify)lc_reply_delta_free);
     guint dropped;
     guint i;
 
@@ -2883,6 +2935,8 @@ step_drain_now(LcSession *self)
 
     while (!g_queue_is_empty(self->step_queue))
         g_ptr_array_add(batch, g_queue_pop_head(self->step_queue));
+    while (!g_queue_is_empty(self->delta_queue))
+        g_ptr_array_add(deltas, g_queue_pop_head(self->delta_queue));
 
     dropped             = self->step_dropped;
     self->step_dropped  = 0;
@@ -2897,6 +2951,9 @@ step_drain_now(LcSession *self)
     for (i = 0; i < batch->len; i++)
         g_signal_emit(self, signals[SIGNAL_TURN_STEP], 0,
                       g_ptr_array_index(batch, i));
+    for (i = 0; i < deltas->len; i++)
+        g_signal_emit(self, signals[SIGNAL_REPLY_DELTA], 0,
+                      g_ptr_array_index(deltas, i));
 
     if (dropped > 0) {
         g_autofree gchar *text = g_strdup_printf(
@@ -2907,6 +2964,181 @@ step_drain_now(LcSession *self)
 
         g_signal_emit(self, signals[SIGNAL_TURN_STEP], 0, step);
     }
+}
+
+/* ------------------------------------------------------------------ */
+/* Reply deltas                                                        */
+/* ------------------------------------------------------------------ */
+
+/*
+ * What the model writes, sent on while it is written (VENTURE #1047), for
+ * a listener that speaks it: a step leaves out the closing text because
+ * the reply carries it, and that text is exactly what has to be said now.
+ *
+ * A block is what is written between two tool calls, which is where
+ * ai-glib ends a segment of the reply too, so the blocks add up to the
+ * reply.  What the reply will not contain is taken back by name: drafts
+ * a Stop hook refused, or everything, when the CLI is run again for the
+ * same turn.  Block numbers only go up, so a retraction cannot be mistaken
+ * for one about the words that follow it.
+ *
+ * All of these run with step_lock held.
+ */
+static void
+delta_push_locked(LcSession        *self,
+                  LcReplyDeltaKind  kind,
+                  guint             block,
+                  const gchar      *text)
+{
+    LcReplyDelta *last = g_queue_peek_tail(self->delta_queue);
+
+    /* Joined to words nobody has taken yet: one frame, not one a token. */
+    if (kind == LC_REPLY_DELTA_TEXT && last != NULL &&
+        lc_reply_delta_get_kind(last) == LC_REPLY_DELTA_TEXT &&
+        lc_reply_delta_get_block(last) == block)
+        lc_reply_delta_append(last, text);
+    else
+        g_queue_push_tail(self->delta_queue,
+                          lc_reply_delta_new(kind, ++self->delta_seq, block,
+                                             text));
+    if (kind == LC_REPLY_DELTA_TEXT)
+        self->delta_said = block;
+}
+
+/* Sends what was held back, without a "No response requested." in it. */
+static void
+delta_release_locked(LcSession *self)
+{
+    g_autofree gchar *text = NULL;
+
+    if (!self->delta_holding)
+        return;
+
+    self->delta_holding = FALSE;
+    text = g_strdup(self->delta_held->str);
+    g_string_truncate(self->delta_held, 0);
+    session_strip_non_answer(text);
+
+    if (text[strspn(text, " \t\r\n")] != '\0')
+        delta_push_locked(self, LC_REPLY_DELTA_TEXT, self->delta_block, text);
+}
+
+/* The block is over: a tool, another turn, or the end. */
+static void
+delta_close_locked(LcSession *self)
+{
+    if (!self->delta_open)
+        return;
+
+    delta_release_locked(self);
+    self->delta_open = FALSE;
+}
+
+static void
+delta_text_locked(LcSession *self, const gchar *text)
+{
+    if (text == NULL || *text == '\0')
+        return;
+
+    if (!self->delta_open) {
+        self->delta_open = TRUE;
+        self->delta_block++;
+        self->delta_holding = TRUE;
+        g_string_truncate(self->delta_held, 0);
+    }
+
+    if (!self->delta_holding) {
+        delta_push_locked(self, LC_REPLY_DELTA_TEXT, self->delta_block, text);
+        return;
+    }
+
+    /*
+     * "No response requested." is dropped from a reply, or has the turn
+     * asked again, and would have been spoken by then.  A block's first
+     * words wait for as long as they may still turn out to be that.
+     */
+    g_string_append(self->delta_held, text);
+    if (!session_may_be_non_answer(self->delta_held->str))
+        delta_release_locked(self);
+}
+
+/* Takes back @from and every block after it. */
+static void
+delta_retract_locked(LcSession *self, guint from)
+{
+    self->delta_open = FALSE;
+    self->delta_holding = FALSE;
+    g_string_truncate(self->delta_held, 0);
+
+    if (self->delta_said < from)
+        return;
+
+    delta_push_locked(self, LC_REPLY_DELTA_RETRACT, from, NULL);
+    self->delta_said = from - 1;
+}
+
+/* Every run of the CLI after a turn's first starts its reply over. */
+static void
+delta_restart_locked(LcSession *self)
+{
+    delta_retract_locked(self, 1);
+    self->delta_turn_first = self->delta_block + 1;
+    g_hash_table_remove_all(self->delta_tools);
+}
+
+static void
+delta_on_event_locked(LcSession *self, AiEventKind kind, AiEvent *event)
+{
+    switch (kind) {
+    case AI_EVENT_TEXT_DELTA:
+        delta_text_locked(self, ai_event_get_text(event));
+        break;
+
+    case AI_EVENT_TOOL_STARTED: {
+        AiToolUse *use = ai_event_get_tool_use(event);
+        const gchar *id = use != NULL ? ai_tool_use_get_id(use) : NULL;
+
+        delta_close_locked(self);
+
+        /* Claude Code names a call twice when it streams its words. */
+        if (id != NULL && !g_hash_table_add(self->delta_tools, g_strdup(id)))
+            break;
+        delta_push_locked(self, LC_REPLY_DELTA_TOOL, 0,
+                          use != NULL ? ai_tool_use_get_name(use) : NULL);
+        break;
+    }
+
+    case AI_EVENT_TOOL_FINISHED: {
+        AiToolResult *result = ai_event_get_tool_result(event);
+
+        delta_push_locked(self, LC_REPLY_DELTA_TOOL_END, 0,
+                          result != NULL
+                              ? ai_tool_result_get_tool_name(result) : NULL);
+        break;
+    }
+
+    case AI_EVENT_DRAFT_REFUSED:
+        /* The reply loses all this turn of the run has written, not only
+         * the last of it; an earlier turn's answer stands. */
+        delta_retract_locked(self, self->delta_turn_first);
+        break;
+
+    case AI_EVENT_TURN_CONTINUED:
+        delta_close_locked(self);
+        self->delta_turn_first = self->delta_block + 1;
+        break;
+
+    case AI_EVENT_STREAM_END:
+    case AI_EVENT_ERROR:
+        delta_close_locked(self);
+        break;
+
+    default:
+        break;
+    }
+
+    if (!g_queue_is_empty(self->delta_queue))
+        step_arm_drain_locked(self);
 }
 
 /*
@@ -2932,10 +3164,14 @@ on_ai_event(AiEventSource *source, AiEvent *event, gpointer user_data)
     if (kind != AI_EVENT_STREAM_START && kind != AI_EVENT_STREAM_END &&
         kind != AI_EVENT_ERROR)
         g_atomic_int_set(&self->turn_spoke, 1);
-    if (!self->steps_enabled)
-        return;
 
     g_mutex_lock(&self->step_lock);
+    if (self->deltas_on)
+        delta_on_event_locked(self, kind, event);
+    if (!self->steps_enabled) {
+        g_mutex_unlock(&self->step_lock);
+        return;
+    }
 
     switch (kind) {
     case AI_EVENT_TEXT_DELTA:
@@ -3192,9 +3428,16 @@ session_run_client(
     /*
      * A session that may steer streams every turn: only a streamed
      * claude-code turn keeps stdin open for the words, and a one-shot
-     * turn has nothing to steer into (ai-glib docs/steering.org).
+     * turn has nothing to steer into (ai-glib docs/steering.org).  So does
+     * a turn whose reply is wanted as it is written.
      */
-    streaming = self->steps_enabled || self->steer_enabled;
+    streaming = self->steps_enabled || self->steer_enabled ||
+                self->deltas_on;
+    if (self->deltas_on) {
+        delta_restart_locked(self);
+        if (!g_queue_is_empty(self->delta_queue))
+            step_arm_drain_locked(self);
+    }
     if (self->config_error != NULL) {
         /* Refuse rather than run on a backend nobody configured. */
         g_set_error_literal(error, self->config_error->domain,
@@ -3553,6 +3796,52 @@ lc_session_is_non_answer_artifact(const gchar *response_text)
 }
 
 /*
+ * Whether @text, the first words of something still being written, may
+ * become a non-answer artifact: it is the beginning of one, or one that
+ * nothing but its quote, its period or a blank has followed.
+ */
+static gboolean
+session_may_be_non_answer(const gchar *text)
+{
+    g_autofree gchar *folded = g_ascii_strdown(text, -1);
+    const gchar *at = folded;
+    gboolean peeled = TRUE;
+    guint i;
+
+    while (peeled) {
+        peeled = FALSE;
+        at += strspn(at, " \t\r\n");
+        for (i = 0; i < G_N_ELEMENTS(NON_ANSWER_QUOTES) && !peeled; i++) {
+            /* A quote's first bytes may have come without the rest. */
+            if (*at != '\0' && g_str_has_prefix(NON_ANSWER_QUOTES[i].open, at))
+                return TRUE;
+            if (g_str_has_prefix(at, NON_ANSWER_QUOTES[i].open)) {
+                at += strlen(NON_ANSWER_QUOTES[i].open);
+                peeled = TRUE;
+            }
+        }
+    }
+
+    for (i = 0; NON_ANSWER_ARTIFACTS[i] != NULL; i++) {
+        const gchar *artifact = NON_ANSWER_ARTIFACTS[i];
+
+        if (g_str_has_prefix(artifact, at))
+            return TRUE;
+        if (g_str_has_prefix(at, artifact)) {
+            const gchar *rest = at + strlen(artifact);
+
+            /* A letter, a comma: it goes on as a sentence. */
+            for (; *rest != '\0'; rest++)
+                if (g_ascii_isalnum(*rest) || strchr(",;:!?-(", *rest) != NULL)
+                    return FALSE;
+            return TRUE;
+        }
+    }
+
+    return FALSE;
+}
+
+/*
  * session_strip_non_answer:
  * @text: (inout): text without surrounding whitespace, edited in place
  *
@@ -3838,8 +4127,9 @@ session_replace_error_if_task_ended(LcSession              *self,
  * Returns: (transfer full): the messages
  */
 static GList *
-session_turn_messages(LcSession *self, const gchar *body)
+session_turn_messages(LcSession *self, const gchar *body, GPtrArray *images)
 {
+    AiMessage *message;
     g_autoptr(GString) text = g_string_new(body);
     guint i;
 
@@ -3855,7 +4145,52 @@ session_turn_messages(LcSession *self, const gchar *body)
     }
     g_mutex_unlock(&self->step_lock);
 
-    return g_list_append(NULL, ai_message_new_user(text->str));
+    message = ai_message_new_user(text->str);
+    for (i = 0; i < images->len; i++)
+        ai_message_add_content_block(message, AI_CONTENT_BLOCK(
+            ai_image_content_new(g_ptr_array_index(images, i))));
+
+    return g_list_append(NULL, message);
+}
+
+/*
+ * Puts @att in @images when it is a picture @client's CLI takes and the
+ * message has room for it.  Runs on the worker.
+ */
+static gboolean
+session_show_image(
+    LcSession    *self,
+    AiCliClient  *client,
+    LcAttachment *att,
+    GPtrArray    *images,
+    gsize        *total
+){
+    g_autoptr(GError) error = NULL;
+    const gchar *mime = lc_attachment_get_mime_type(att);
+    AiImage *image;
+
+    if (lc_attachment_get_kind(att) != LC_ATTACHMENT_KIND_IMAGE &&
+        (mime == NULL || !g_str_has_prefix(mime, "image/")))
+        return FALSE;
+    if (!ai_cli_client_takes_images(client) ||
+        images->len >= LC_IMAGE_FILE_MAX_COUNT)
+        return FALSE;
+
+    image = lc_image_file_load(lc_attachment_get_file_path(att), &error);
+    if (image == NULL) {
+        g_info("Session '%s': a picture is given by its path only: %s",
+               self->session_key, error->message);
+        return FALSE;
+    }
+    if (*total + ai_image_get_size(image) > LC_IMAGE_FILE_MAX_TOTAL) {
+        ai_image_free(image);
+        return FALSE;
+    }
+
+    *total += ai_image_get_size(image);
+    g_ptr_array_add(images, image);
+
+    return TRUE;
 }
 
 /*
@@ -3879,6 +4214,8 @@ process_message_thread_func(
     g_autofree gchar     *used_model = NULL;
     LcOutboundMessage    *outbound = NULL;
     g_autolist(AiMessage) messages = NULL;
+    g_autoptr(GPtrArray)  images = g_ptr_array_new_with_free_func(
+        (GDestroyNotify)ai_image_free);
     GError               *error = NULL;
 
     /*
@@ -3983,6 +4320,10 @@ process_message_thread_func(
          * Only attachments with a real file_path are listed; metadata-
          * only attachments (download failed, feature disabled) are
          * skipped since the path would be unreadable.
+         *
+         * A picture is put in the message as well when the CLI takes one
+         * (Since 0.49.0): the model sees it without a call to open it.
+         * It is still listed, so it can be read again or worked on.
          */
         {
             GPtrArray *atts = lc_inbound_message_get_attachments(msg);
@@ -3991,10 +4332,12 @@ process_message_thread_func(
                 g_autoptr(GString) note = g_string_new(NULL);
                 guint              i;
                 guint              listed = 0;
+                gsize              shown_bytes = 0;
 
                 for (i = 0; i < atts->len; i++) {
                     LcAttachment *att  = g_ptr_array_index(atts, i);
                     const gchar  *path = lc_attachment_get_file_path(att);
+                    gboolean      shown;
                     const gchar  *name;
                     const gchar  *mime;
                     gint64        size;
@@ -4005,6 +4348,8 @@ process_message_thread_func(
                     name = lc_attachment_get_filename(att);
                     mime = lc_attachment_get_mime_type(att);
                     size = lc_attachment_get_size(att);
+                    shown = session_show_image(self, cli_client, att, images,
+                                               &shown_bytes);
 
                     if (listed == 0) {
                         g_string_append(note,
@@ -4020,11 +4365,14 @@ process_message_thread_func(
                         "  - path: %s\n"
                         "    filename: %s\n"
                         "    mime: %s\n"
-                        "    size_bytes: %" G_GINT64_FORMAT "\n",
+                        "    size_bytes: %" G_GINT64_FORMAT "\n"
+                        "%s",
                         path,
                         name ? name : "(unknown)",
                         mime ? mime : "application/octet-stream",
-                        size);
+                        size,
+                        shown ? "    shown: yes, this picture is in the "
+                                "message\n" : "");
                     listed++;
                 }
 
@@ -4067,7 +4415,7 @@ process_message_thread_func(
      */
 
     /* Build a single user message from the (possibly augmented) body */
-    messages = session_turn_messages(self, final_body);
+    messages = session_turn_messages(self, final_body, images);
 
     /* Perform the synchronous chat call */
     response = session_chat_blocking(
@@ -4104,7 +4452,7 @@ process_message_thread_func(
         run_session_start_hooks(self, msg, cli_client, cancellable);
 
         g_list_free_full(messages, g_object_unref);
-        messages = session_turn_messages(self, final_body);
+        messages = session_turn_messages(self, final_body, images);
         response = session_chat_blocking(
             self,
             cli_client,
@@ -4142,7 +4490,7 @@ process_message_thread_func(
         ai_cli_client_set_session_id(cli_client, NULL);
         run_session_start_hooks(self, msg, cli_client, cancellable);
         g_list_free_full(messages, g_object_unref);
-        messages = session_turn_messages(self, final_body);
+        messages = session_turn_messages(self, final_body, images);
         response = session_chat_blocking(self, cli_client, messages,
                                          cancellable, &error);
         if (response == NULL)
@@ -4175,7 +4523,7 @@ process_message_thread_func(
                                     self->model_chain[mi]);
 
             g_list_free_full(messages, g_object_unref);
-            messages = session_turn_messages(self, final_body);
+            messages = session_turn_messages(self, final_body, images);
             response = session_chat_blocking(
                 self,
                 cli_client,
@@ -5505,6 +5853,29 @@ session_apply_task(LcSession *self, const LcInboundMessage *msg,
                                "task %s: ", task_id);
 }
 
+/*
+ * How the message wants its turn run, on the client that runs it: words as
+ * they come rather than a message at a time, and the process kept for the
+ * turn after this one.  Set or cleared on every turn, and only where the
+ * backend has the setting.
+ */
+static void
+session_apply_turn_shape(LcSession *self, LcInboundMessage *msg)
+{
+    GObjectClass *klass;
+
+    if (self->ai_client == NULL)
+        return;
+
+    klass = G_OBJECT_GET_CLASS(self->ai_client);
+    if (g_object_class_find_property(klass, "include-partial-messages") != NULL)
+        g_object_set(self->ai_client, "include-partial-messages",
+                     lc_inbound_message_get_deltas(msg), NULL);
+    if (g_object_class_find_property(klass, "keep-process") != NULL)
+        g_object_set(self->ai_client, "keep-process",
+                     lc_inbound_message_get_keep_process(msg), NULL);
+}
+
 /**
  * drain_next_message:
  * @self: an #LcSession
@@ -5649,6 +6020,10 @@ drain_next_message(LcSession *self)
      * pass, and not again for one a failover sent back: that turn was
      * allowed already.
      */
+    /* Cancelled while it waited: over before it costs anything. */
+    if (turn_error == NULL && qm->cancellable != NULL)
+        g_cancellable_set_error_if_cancelled(qm->cancellable, &turn_error);
+
     if (turn_error == NULL && !qm->continuation && self->turn_gate != NULL)
         self->turn_gate(self, qm->msg, self->turn_gate_data, &turn_error);
 
@@ -5686,6 +6061,20 @@ drain_next_message(LcSession *self)
     /* What was steered into a turn stays with it on another backend. */
     if (!qm->continuation)
         g_ptr_array_set_size(self->turn_steers, 0);
+    /* So do the pieces of its reply: they are taken back, not forgotten. */
+    if (!qm->continuation) {
+        self->deltas_on = lc_inbound_message_get_deltas(qm->msg);
+        self->delta_seq = 0;
+        self->delta_block = 0;
+        self->delta_said = 0;
+        self->delta_turn_first = 1;
+        self->delta_open = FALSE;
+        self->delta_holding = FALSE;
+        g_string_truncate(self->delta_held, 0);
+        g_hash_table_remove_all(self->delta_tools);
+        g_queue_clear_full(self->delta_queue,
+                           (GDestroyNotify)lc_reply_delta_free);
+    }
     g_mutex_unlock(&self->step_lock);
 
     /*
@@ -5744,6 +6133,7 @@ drain_next_message(LcSession *self)
      * until on_internal_process_finish().
      */
     session_flush_deferred(self);
+    session_apply_turn_shape(self, qm->msg);
     session_apply_fork(self);
     g_free(self->session_id_snapshot);
     self->session_id_snapshot = (self->ai_client != NULL)
