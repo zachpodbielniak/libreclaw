@@ -62,6 +62,9 @@ Receivers must *tolerate unknown fields* at the top level for forward compatibil
 |           | =mcp.notify=                    | both      | JSON-RPC notification                         |
 |           | =mcp.endpoints_changed=         | C → S     | Host re-broadcasts its endpoint roster        |
 |           | =chat.steered=                  | C → S     | What became of a =chat.message_in= that asked to steer (since 0.30.0) |
+|           | =chat.delta=                    | C → S     | The next piece of a reply that is still being written (since 0.49.0) |
+|           | =chat.cancel=                   | S → C     | End the running turn of one room (since 0.49.0) |
+|           | =chat.cancelled=                | C → S     | The answer to a =chat.cancel=, echoing its envelope =id= (since 0.49.0) |
 |           | =chat.session_drop=             | S → C     | Forget one session by key (since 0.30.18) |
 |           | =chat.session_dropped=          | C → S     | The answer to a =chat.session_drop=, echoing its envelope =id= (since 0.30.18) |
 |           | =chat.session_fork=             | S → C     | Start a session as a copy of another at one of its messages (since 0.31.0) |
@@ -114,6 +117,11 @@ The payload has =state=, =reason=, =reset_at= and =retry_at= (the reset when the
 | =task_id=      | string  | The clawtilla task this turn belongs to (since 0.32.3). The CLI runs with =CLAWTILLA_TASK_ID= set to it, for this turn only; a turn without it runs with the variable unset. A member that is not a string is a warning and ignored. |
 | =task_cgroup=  | string  | With =task_id=: the cgroup v2 directory the turn's CLI starts in (since 0.32.3), so that it and everything it starts end when the daemon writes =1= to the directory's =cgroup.kill=. A directory that is gone, or that carries the extended attribute =user.clawtilla.ended= (=LC_TASK_CGROUP_ENDED_XATTR=, which the daemon sets before it ends the cgroup), belongs to a task that has ended: the turn does not start its CLI and ends with =LC_ERROR_TASK_ENDED=, logged and not posted to the room. A turn whose CLI is running when its cgroup ends ends the same way. Any other cgroup the CLI cannot join fails the turn, naming the directory: run outside it, the turn's processes would outlive the task. Ignored without =task_id=. A provider whose CLI is not a child of the agent (=claude-tmux=) runs the turn where it is, with a message. |
 | =session_dir=  | string  | The directory the daemon made for this message's room alone (since 0.34.0; clawtilla's VENTURE #213). The turn the message starts runs its CLI with =CLAWT_SESSION_DIR= set to it, and a turn whose message has none -- absent or empty -- runs with the variable unset, so a session serving several rooms never hands one room's directory to another's turn. Set when the turn is taken off the queue, as the room id is. Read only on the daemon's own link, and only as an absolute path on one line: anything else is ignored with a warning. The variable goes on the spawn's own environment (the launcher's envp), never on the agent's process. The agent neither makes nor checks the directory: the daemon has made it before it sends the message. An older agent ignores the member, and the turn runs without the variable. |
+
+| =effort=       | string  | A reasoning effort for the turn this message starts, and only that turn (since 0.49.0). It goes over the room's and the configuration's; an honoured =$OVERRIDE(effort=...)= in the body goes over it. The daemon checks that the provider has the level. |
+| =deltas=       | boolean | Send the reply as it is written, in =chat.delta= frames (since 0.49.0). See "A reply as it is written" below. Ignored with =channel=. |
+| =keep_process= | boolean | Another message follows soon: keep the CLI's process for it, which saves starting one (since 0.49.0). A streamed turn on Claude Code only (=AiClaudeCodeClient:keep-process=); every other CLI ignores it. The next message without it ends the process. Ignored with =channel=. |
+| =images=       | array   | Pictures that go with the message (since 0.49.0): objects with =path= (absolute; the agent must be able to read it), and optionally =mime= and =name=. An entry without an absolute path is dropped with a warning. See "Pictures" below. |
 
 *** =chat.message_out= payload (the clawtilla channel)
 | Member        | Type    | Meaning |
@@ -180,6 +188,10 @@ A list of what this build does beyond the protocol version, by name. ="steer"= m
 ="reactions"= (since 0.32.0) means the agent reads =reactions= on a =chat.message_in= and sends and takes =chat.reaction= frames. A daemon must not send =chat.reaction= to an agent that did not list it; an older one ignores the frame, which loses nothing but the report.
 
 ="task_scope"= (since 0.32.3) means the agent reads =task_id= and =task_cgroup= on a =chat.message_in= (see the table above). An older agent ignores both and starts the CLI where it is, so a daemon makes no cgroup for it: there would be nothing in it to end.
+
+="reply_deltas"=, ="effort"=, ="images"= and ="keep_process"= (since 0.49.0) each mean the agent reads the member of a =chat.message_in= of that name (=deltas= for the first). An older agent ignores it: the reply arrives whole, the effort is the usual one, and a picture is never seen, so a daemon says where the picture is in the body instead.
+
+="turn_cancel"= (since 0.49.0) means the agent answers every =chat.cancel= with one =chat.cancelled=. An older agent ignores the frame and never answers.
 
 ="matrix_verify"= (since 0.42.0) means the agent reports its Matrix device verifications as =matrix.verification= and answers every =matrix.verify= with one =matrix.verify_result= (see "Matrix device verification" below). It is listed only by an agent with an encrypted Matrix channel; one without answers =unsupported=, and an older agent never answers, so a daemon must check first.
 
@@ -371,6 +383,70 @@ The channels a =chat.message_in= may name. Empty (the default) refuses all of th
 | =asked=      | bool   | Whether the running turn's engine was asked. =false= for a refusal decided before asking (and for an answer from the journal): a refused message was queued the moment it arrived, in arrival order. =true= for the engine's answer: a refused message joins the queue's tail, behind anything that arrived while the engine was deciding. A daemon that keeps its own list in the session's queue order reads its position from this. |
 
 A =refused= answer is sent *before* the message is queued, so on the one ordered socket it always precedes the =chat.typing= that starts the message's own turn. When the turn a message was steered into then runs again -- on a fallback after a usage limit, or on the next model of a chain -- the new run's prompt carries the steered words after its own (since 0.48.0). A message steered once and delivered again -- either end restarted, or a rescue handed the turn it joined back to be rerun -- is answered from the steer journal with its first outcome (=asked: false=) and is not delivered twice, whether or not the new delivery asks to steer: the conversation the CLI resumes already holds the words.
+
+*** A reply as it is written: =chat.delta= (the clawtilla channel, since 0.49.0)
+Sent only for a =chat.message_in= that said =deltas: true=, while its turn runs. It is for a listener that has to start before the turn is over: a voice call speaks the first sentence while the model writes the third.
+
+#+begin_src json
+{"v": 1, "kind": "chat.delta",
+ "payload": {"room_id": "call:01m9", "message_id": "m-17", "sender": "chief",
+             "seq": 4, "kind": "text", "block": 2, "text": "It is noon"}}
+#+end_src
+
+| Member       | Type    | Meaning |
+|--------------+---------+---------|
+| =room_id=    | string  | The room the reply goes to. |
+| =message_id= | string  | The message it answers. |
+| =sender=     | string  | The agent. |
+| =seq=        | integer | The piece's place in the turn, from 1 with no gaps. |
+| =kind=       | string  | =text=, =tool=, =tool_end= or =retract=, below. |
+| =block=      | integer | With =text= and =retract=: which block, from 1. |
+| =text=       | string  | With =text=: the words to add to the block. With =tool=: the tool's name. With =tool_end=: its name, when the CLI says it. |
+
+- =text= :: more words of a block. A block is what the model writes between two tool calls. Block numbers only go up and are never used again; one may be skipped.
+- =tool=, =tool_end= :: the turn started a tool, or one finished. Each call is named once.
+- =retract= :: the text of =block=, and of every block after it, is not in the reply after all. Sent when a Stop hook refuses a draft and drafts are dropped (=ai.claude.refused_drafts: drop=), and when the CLI is run again for the same turn: the next model of a chain, a fallback, or a second try after a session the CLI had lost. What was spoken cannot be taken back, but what was not yet said should not be.
+
+The reply is still sent as =chat.message_out=, after every piece, and it is the one that counts. The blocks that were not retracted, each trimmed and joined by a newline, are its text, with these exceptions: a =post_prompt= hook or the routing footer may add to it, and a turn that fails sends the account of the failure instead. There is no last piece as such: the =chat.message_out= is the end, or, for a turn that ends with no reply, =chat.typing= with =typing: false=.
+
+"No response requested." and its variants are left out of a reply, so a block that begins like one is held until it cannot be one any more, and no such words are ever sent.
+
+How soon words come is the CLI's doing. Claude Code is asked for partial messages (=--include-partial-messages=) and sends a few words at a time. Another CLI that streams sends what it streams, often a whole message at once, and one that does not stream sends no =text= at all: the listener has to be ready to say the =chat.message_out=.
+
+In-process this is =LcSession::reply-delta= with an =LcReplyDelta=, asked for with =lc_inbound_message_set_deltas()=. It does not depend on =steps_enabled=, and leaves out nothing that =chat.step= would leave out: a step has no closing text, because the reply has it.
+
+*** Ending one room's turn: =chat.cancel= / =chat.cancelled= (the clawtilla channel, since 0.49.0)
+Ends one turn and leaves the agent's others alone. (=!stop= ends the turn of the session it is said in, which under =routing_mode: agent= is every room's.)
+
+#+begin_src json
+{"v": 1, "kind": "chat.cancel", "id": "x-3",
+ "payload": {"room_id": "call:01m9", "message_id": "m-17"}}
+{"v": 1, "kind": "chat.cancelled", "id": "x-3",
+ "payload": {"room_id": "call:01m9", "message_id": "m-17", "sender": "chief",
+             "outcome": "cancelled"}}
+#+end_src
+
+=message_id= is optional: without it the turn is whichever is running for the room. Every request has exactly one answer:
+
+| =outcome=     | Meaning |
+|---------------+---------|
+| =cancelled=   | The turn was running and is being ended. |
+| =dropped=     | The message was waiting. Its turn ends as it starts, without running the CLI. Only a request that names the message gets this. |
+| =absent=      | There is no such turn: it is over, the message was steered into another's, or it has not reached a session. |
+| =invalid=     | No =room_id=. |
+| =unsupported= | The channel has nobody to end turns (an embedder that set no =lc_clawtilla_channel_set_turn_cancel_func()=). |
+
+The answer is sent before the turn has ended. Its end is =chat.typing= with =typing: false=, which a =dropped= message has too, and no =chat.message_out= follows. A turn ended this way is not run again by a restart. What the CLI's conversation keeps of a turn cut short is up to the CLI.
+
+*** Pictures (since 0.49.0)
+A picture that came with a message, on any channel, is put in the prompt itself when the CLI takes one there (=ai_cli_client_takes_images()=), so the model sees it without a call to open it:
+
+| CLI | What the model gets |
+|-----+---------------------|
+| =claude-code=, =codex-cli=, =antigravity=, =acp= | the picture, and its path |
+| =claude-tmux=, =grok-build=, =opencode=, =cursor= | its path |
+
+The path, name, type and size are listed either way, with =shown: yes= for a picture that is in the message. What a file is comes from its content, never its name: a PNG, JPEG, GIF or WebP of at most 3750 kB and 3000 pixels a side is shown, up to 8 of them and 15 MB in one message. The rest are given by path only, and the log says why at INFO ("a picture is given by its path only: ..."). The limits are what a provider takes in a long conversation: one picture it refuses fails that turn and every later one, because the conversation keeps it.
 
 *** =chat.session_drop= / =chat.session_dropped= (the clawtilla channel, since 0.30.18)
 The daemon forgets one of an agent's sessions -- a clawtilla session room's conversation, say -- without touching the others. Request:

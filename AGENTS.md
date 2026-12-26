@@ -332,6 +332,26 @@ turn through ai-glib's `AiSteerable` instead of queued
 - **codex.** `ai.codex.transport: app-server` is opt-in: ai-glib's
   app-server transport is unverified against a real codex.
 
+### Reply deltas: a turn for a voice call (Since 0.49.0)
+
+- **The blocks add up to the reply.** `LcSession::reply-delta`
+  (`delta_*_locked()` in `lc-session.c`, on the steps' lock and drain) is
+  the reply's own text, block by block; `tests/test-session-deltas.c`
+  puts the pieces together and compares.  Whatever makes a reply lose
+  text after it was streamed -- another run of the CLI, a refused draft,
+  a non-answer -- must retract it or hold it back.
+- **How a turn runs is set at the drain, on the client that runs it**
+  (`session_apply_turn_shape()`, after `session_flush_deferred()`, which
+  may change the client), and set back by the next message: partial
+  messages, and the process kept between turns.
+- **`chat.cancel` finds a message, not a session.** Its room and id are
+  on the message's cancellable; under agent routing the turn that runs
+  may be another room's.
+- **A picture is judged by its content** (`lc_image_file_load()`).  One
+  the provider refuses would fail every later turn of the conversation,
+  since the CLI keeps it.  Which CLIs take one is ai-glib's answer
+  (`ai_cli_client_takes_images()`), never a list here.
+
 ### Tests never reach a real AI CLI (VENTURE #733)
 
 `make test` runs every test binary through `tests/cli-guard.sh`: a

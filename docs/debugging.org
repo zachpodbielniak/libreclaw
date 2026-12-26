@@ -330,6 +330,20 @@ Session 'matrix:!room:server': stale session ID, retrying as new session (No ses
 
 The turn is run again once, with the =session_start= hooks, whichever CLI it is (since 0.47.3; before it Claude Code only, and an agent on another CLI failed every turn until its session was reset).  It is never a reason to fail over or to hold the login, even when the CLI's text ends with a hint to sign in.  What was said before is still in clawtilla's or the channel's own record, not in the model's context.  ai-glib recognises each CLI's words (=AI_ERROR_SESSION_NOT_FOUND=); a CLI that rewords its refusal shows up here as an ordinary =AI call failed= with the new text, and that is what to report.
 
+** The Agent Says It Cannot See a Picture (Since 0.49.0)
+
+Whether a picture is in the message or only named in it depends on the CLI and on the file (see [[file:bridge.org][bridge.org]], "Pictures").  With =G_MESSAGES_DEBUG=LibreClaw= a picture the CLI could have been shown, and was not, says why:
+
+#+begin_example
+Session 'clawtilla:call:user': a picture is given by its path only: it is 6000 by 4000, and 3000 is the most a side may have
+#+end_example
+
+The other reasons are =it is over 3750 kB=, =it is not a PNG, JPEG, GIF or WebP picture= (a renamed file, or a HEIC photograph from a phone), =it is not a regular file= and =it cannot be opened=, which for a confined agent usually means the file is outside its box.  No line at all means the CLI takes no pictures, there were eight in the message already, or together they were over 15 MB.  The path is given in every case, so an agent that can read files can still open it.
+
+** A Reply That Comes All at Once (Since 0.49.0)
+
+A daemon that asked for a reply as it is written (=deltas: true=) and got only the =chat.message_out= is talking to a CLI that does not stream, or to one that wrote the whole reply as one message.  Claude Code is started with =--include-partial-messages= for such a turn; look for it on the running process's command line.  Without it the message did not ask, or the agent is older than 0.49.0 and its =control.hello= does not list =reply_deltas=.
+
 ** A Request Refused at a Redirect (Since 0.30.0)
 libreclaw never sends a credential across an HTTP redirect.  Every request that carries one --- Matrix (access token), the bridge client's WebSocket upgrade (bearer), the OpenAI-compatible STT and HTTP TTS providers (bearer, when configured), ElevenLabs (=xi-api-key=), =liblc-client= and =libreclaw-bridge-mcp= (API key) --- refuses to follow a 3xx, and the refusal is an error rather than a body read as the answer:
 

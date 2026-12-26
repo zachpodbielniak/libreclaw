@@ -330,6 +330,83 @@ void          lc_inbound_message_set_message_id(LcInboundMessage *msg,
 const gchar * lc_inbound_message_get_message_id(const LcInboundMessage *msg);
 
 /**
+ * lc_inbound_message_set_deltas:
+ * @msg: an #LcInboundMessage
+ * @deltas: whether to report the reply as it is written
+ *
+ * Asks for #LcSession::reply-delta during the turn this message starts,
+ * whatever the session's steps setting is.  The turn is then streamed, and
+ * Claude Code sends its words a few at a time instead of a message at a
+ * time.  A backend that cannot stream sends none, and its reply arrives
+ * whole as always.
+ *
+ * Since: 0.49.0
+ */
+void          lc_inbound_message_set_deltas(LcInboundMessage *msg,
+                                            gboolean          deltas);
+
+/**
+ * lc_inbound_message_get_deltas:
+ * @msg: an #LcInboundMessage
+ *
+ * Returns: whether the reply is to be reported as it is written
+ *
+ * Since: 0.49.0
+ */
+gboolean      lc_inbound_message_get_deltas(const LcInboundMessage *msg);
+
+/**
+ * lc_inbound_message_set_keep_process:
+ * @msg: an #LcInboundMessage
+ * @keep: whether another message is expected soon
+ *
+ * Asks for the CLI's process to be kept for the session's next turn, which
+ * then starts without the wait for a new one: a voice call's turns follow
+ * each other closely.  Honoured by a streamed turn on Claude Code
+ * (#AiClaudeCodeClient:keep-process) and ignored by every other backend.
+ * The next turn whose message does not ask ends the process.
+ *
+ * Since: 0.49.0
+ */
+void          lc_inbound_message_set_keep_process(LcInboundMessage *msg,
+                                                  gboolean          keep);
+
+/**
+ * lc_inbound_message_get_keep_process:
+ * @msg: an #LcInboundMessage
+ *
+ * Returns: whether the CLI's process is to be kept for the next turn
+ *
+ * Since: 0.49.0
+ */
+gboolean      lc_inbound_message_get_keep_process(const LcInboundMessage *msg);
+
+/**
+ * lc_inbound_message_set_effort:
+ * @msg: an #LcInboundMessage
+ * @effort: (nullable): a reasoning effort, or %NULL
+ *
+ * The reasoning effort of the turn this message starts, and only of that
+ * one.  It goes over the room's and the configuration's; a
+ * `$OVERRIDE(effort=...)` in the body goes over it.
+ *
+ * Since: 0.49.0
+ */
+void          lc_inbound_message_set_effort(LcInboundMessage *msg,
+                                            const gchar      *effort);
+
+/**
+ * lc_inbound_message_get_effort:
+ * @msg: an #LcInboundMessage
+ *
+ * Returns: (transfer none) (nullable): the effort set with
+ *   lc_inbound_message_set_effort(), or %NULL
+ *
+ * Since: 0.49.0
+ */
+const gchar * lc_inbound_message_get_effort(const LcInboundMessage *msg);
+
+/**
  * lc_inbound_message_set_steer:
  * @msg: an #LcInboundMessage
  * @steer: whether the sender asked for the message to steer

@@ -134,6 +134,9 @@ struct _LcClawtillaChannel {
     GDestroyNotify             session_drop_notify;
 
     /* What answers chat.session_fork (Since 0.31.0) */
+    LcClawtillaTurnCancelFunc  turn_cancel_func;
+    gpointer                   turn_cancel_data;
+    GDestroyNotify             turn_cancel_notify;
     LcClawtillaSessionForkFunc session_fork_func;
     gpointer                   session_fork_data;
     GDestroyNotify             session_fork_notify;
@@ -770,6 +773,20 @@ send_hello(LcClawtillaChannel *self, GTask *task, GError **error)
         json_array_add_string_element(features, "task_scope");
 
         /*
+         * "reply_deltas": a chat.message_in may say `deltas: true`, and
+         * its reply is then sent as it is written, in chat.delta frames,
+         * before the chat.message_out.  "turn_cancel": every chat.cancel
+         * is answered with one chat.cancelled.  "effort", "images" and
+         * "keep_process": it reads those members of a chat.message_in; an
+         * older agent ignores them (Since 0.49.0, VENTURE #1047).
+         */
+        json_array_add_string_element(features, "reply_deltas");
+        json_array_add_string_element(features, "turn_cancel");
+        json_array_add_string_element(features, "effort");
+        json_array_add_string_element(features, "images");
+        json_array_add_string_element(features, "keep_process");
+
+        /*
          * "matrix_verify": it answers matrix.verify with one
          * matrix.verify_result and reports its Matrix device
          * verifications as matrix.verification (Since 0.42.0, VENTURE
@@ -848,6 +865,50 @@ frame_session_dir(JsonObject *payload)
     }
 
     return value;
+}
+
+/*
+ * The pictures a message carries: `images`, a list of {path, mime, name}
+ * (Since 0.49.0).  Files the daemon wrote where this agent can read them,
+ * so only an absolute path is one.  They become the message's attachments,
+ * and the session decides whether the model is shown them or told where
+ * they are.
+ */
+static void
+frame_images(JsonObject *payload, LcInboundMessage *message)
+{
+    JsonNode *node = json_object_get_member(payload, "images");
+    JsonArray *images;
+    guint i;
+
+    if (node == NULL || JSON_NODE_HOLDS_NULL(node))
+        return;
+    images = JSON_NODE_HOLDS_ARRAY(node) ? json_node_get_array(node) : NULL;
+    if (images == NULL) {
+        g_warning("clawtilla: chat.message_in images is not a list; ignored");
+        return;
+    }
+
+    for (i = 0; i < json_array_get_length(images); i++) {
+        JsonNode *one = json_array_get_element(images, i);
+        JsonObject *image = JSON_NODE_HOLDS_OBJECT(one)
+            ? json_node_get_object(one) : NULL;
+        const gchar *path = image != NULL
+            ? frame_string_member(image, "path") : NULL;
+        g_autoptr(LcAttachment) attachment = NULL;
+
+        if (path == NULL || !g_path_is_absolute(path)) {
+            g_warning("clawtilla: chat.message_in image %u has no absolute "
+                      "path; ignored", i + 1);
+            continue;
+        }
+
+        attachment = lc_attachment_new(LC_ATTACHMENT_KIND_IMAGE,
+                                       frame_string_member(image, "name"),
+                                       frame_string_member(image, "mime"),
+                                       NULL, path, -1);
+        lc_inbound_message_add_attachment(message, attachment);
+    }
 }
 
 /*
@@ -1025,6 +1086,23 @@ handle_chat_message(LcClawtillaChannel *self, JsonObject *payload)
     if (channel == NULL)
         lc_inbound_message_set_session_dir(message,
             frame_session_dir(payload));
+
+    /*
+     * How the turn runs (Since 0.49.0).  The effort is the daemon's word
+     * wherever the message goes, like the model.  The pieces of the reply
+     * and the kept process are for a conversation held on this link.
+     */
+    lc_inbound_message_set_effort(message,
+                                  frame_string_member(payload, "effort"));
+    if (channel == NULL) {
+        lc_inbound_message_set_deltas(message,
+            json_object_get_boolean_member_with_default(payload, "deltas",
+                                                        FALSE));
+        lc_inbound_message_set_keep_process(message,
+            json_object_get_boolean_member_with_default(
+                payload, "keep_process", FALSE));
+    }
+    frame_images(payload, message);
 
     g_signal_emit_by_name(LC_CHANNEL(self), "message-received", message);
 }
@@ -1362,6 +1440,43 @@ payload_string(JsonObject *payload, const gchar *name)
         return NULL;
 
     return json_node_get_string(node);
+}
+
+/*
+ * Answers one chat.cancel with one chat.cancelled (Since 0.49.0), always
+ * exactly one, echoing the request's envelope id: "there was no such turn"
+ * and "I never heard you" need different things of the daemon.
+ *
+ * The answer goes out before the turn has ended.  Its end is the falling
+ * edge of chat.typing, as for any other turn, and no reply comes.
+ */
+static void
+handle_cancel(LcClawtillaChannel *self, const LcBridgeFrame *frame)
+{
+    g_autoptr(JsonObject) answer = json_object_new();
+    g_autoptr(GError) error = NULL;
+    const gchar *room_id = payload_string(frame->payload, "room_id");
+    const gchar *message_id = payload_string(frame->payload, "message_id");
+    const gchar *outcome;
+
+    if (room_id == NULL || *room_id == '\0')
+        outcome = "invalid";
+    else if (self->turn_cancel_func == NULL)
+        outcome = "unsupported";
+    else
+        outcome = self->turn_cancel_func(self, room_id, message_id,
+                                         self->turn_cancel_data);
+
+    if (room_id != NULL)
+        json_object_set_string_member(answer, "room_id", room_id);
+    if (message_id != NULL)
+        json_object_set_string_member(answer, "message_id", message_id);
+    json_object_set_string_member(answer, "sender", self->agent_id);
+    json_object_set_string_member(answer, "outcome", outcome);
+
+    if (!send_frame_full(self, LC_BRIDGE_FRAME_CHAT_CANCELLED, frame->id,
+                         answer, NULL, "chat.cancelled", &error))
+        g_warning("clawtilla: chat.cancelled not sent: %s", error->message);
 }
 
 /*
@@ -1933,6 +2048,10 @@ handle_frame(LcClawtillaChannel *self, const LcBridgeFrame *frame)
 
     case LC_BRIDGE_FRAME_CHAT_REACTION:
         handle_chat_reaction(self, frame->payload);
+        break;
+
+    case LC_BRIDGE_FRAME_CHAT_CANCEL:
+        handle_cancel(self, frame);
         break;
 
     case LC_BRIDGE_FRAME_CHAT_SESSION_DROP:
@@ -3204,6 +3323,42 @@ clawtilla_channel_send_step(LcChannel        *channel,
 }
 
 /*
+ * A piece of the reply, as chat.delta (Since 0.49.0).  Best effort, like a
+ * step: chat.message_out carries the whole reply.
+ */
+static void
+clawtilla_channel_send_reply_delta(LcChannel          *channel,
+                                   const gchar        *room_id,
+                                   const gchar        *message_id,
+                                   const LcReplyDelta *delta)
+{
+    LcClawtillaChannel *self = LC_CLAWTILLA_CHANNEL(channel);
+    g_autoptr(JsonObject) payload = json_object_new();
+    g_autoptr(GError) error = NULL;
+
+    if (!self->connected)
+        return;
+
+    if (room_id != NULL)
+        json_object_set_string_member(payload, "room_id", room_id);
+    if (message_id != NULL)
+        json_object_set_string_member(payload, "message_id", message_id);
+    json_object_set_string_member(payload, "sender", self->agent_id);
+    json_object_set_int_member(payload, "seq", lc_reply_delta_get_seq(delta));
+    json_object_set_string_member(payload, "kind",
+        lc_reply_delta_kind_to_string(lc_reply_delta_get_kind(delta)));
+    if (lc_reply_delta_get_block(delta) > 0)
+        json_object_set_int_member(payload, "block",
+                                   lc_reply_delta_get_block(delta));
+    if (lc_reply_delta_get_text(delta) != NULL)
+        json_object_set_string_member(payload, "text",
+                                      lc_reply_delta_get_text(delta));
+
+    if (!send_frame(self, LC_BRIDGE_FRAME_CHAT_DELTA, NULL, payload, &error))
+        g_debug("clawtilla: chat.delta not sent: %s", error->message);
+}
+
+/*
  * What became of a message that asked to steer, back to clawtilla.
  *
  * The daemon parked the message's turn description when it asked; this
@@ -3317,6 +3472,7 @@ lc_clawtilla_channel_iface_init(LcChannelInterface *iface)
     iface->set_typing          = clawtilla_channel_set_typing;
     iface->send_step           = clawtilla_channel_send_step;
     iface->send_steered        = clawtilla_channel_send_steered;
+    iface->send_reply_delta    = clawtilla_channel_send_reply_delta;
     iface->send_reaction       = clawtilla_channel_send_reaction;
     iface->get_capabilities    = clawtilla_channel_get_capabilities;
 }
@@ -3374,6 +3530,12 @@ lc_clawtilla_channel_finalize(GObject *object)
     self->session_drop_func = NULL;
     self->session_drop_data = NULL;
     self->session_drop_notify = NULL;
+
+    if (self->turn_cancel_notify != NULL)
+        self->turn_cancel_notify(self->turn_cancel_data);
+    self->turn_cancel_func = NULL;
+    self->turn_cancel_data = NULL;
+    self->turn_cancel_notify = NULL;
 
     if (self->session_fork_notify != NULL)
         self->session_fork_notify(self->session_fork_data);
@@ -3603,6 +3765,28 @@ lc_clawtilla_channel_set_session_drop_func(LcClawtillaChannel         *self,
     self->session_drop_func   = func;
     self->session_drop_data   = user_data;
     self->session_drop_notify = notify;
+
+    if (old_notify != NULL)
+        old_notify(old_data);
+}
+
+void
+lc_clawtilla_channel_set_turn_cancel_func(LcClawtillaChannel        *self,
+                                          LcClawtillaTurnCancelFunc  func,
+                                          gpointer                   user_data,
+                                          GDestroyNotify             notify)
+{
+    GDestroyNotify old_notify;
+    gpointer       old_data;
+
+    g_return_if_fail(LC_IS_CLAWTILLA_CHANNEL(self));
+
+    old_notify = self->turn_cancel_notify;
+    old_data   = self->turn_cancel_data;
+
+    self->turn_cancel_func   = func;
+    self->turn_cancel_data   = user_data;
+    self->turn_cancel_notify = notify;
 
     if (old_notify != NULL)
         old_notify(old_data);

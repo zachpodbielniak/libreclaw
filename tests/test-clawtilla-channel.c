@@ -276,6 +276,27 @@ test_hello_names_the_agent(void)
             g_assert_true(has_reactions);
         }
 
+        /* What a call needs (Since 0.49.0): each is only sent to an agent
+         * that says it. */
+        {
+            const gchar * const wanted[] = {
+                "reply_deltas", "turn_cancel", "effort", "images",
+                "keep_process"
+            };
+            guint i;
+            guint j;
+
+            for (i = 0; i < G_N_ELEMENTS(wanted); i++) {
+                gboolean found = FALSE;
+
+                for (j = 0; j < json_array_get_length(features); j++)
+                    found = found ||
+                        g_strcmp0(json_array_get_string_element(features, j),
+                                  wanted[i]) == 0;
+                g_assert_true(found);
+            }
+        }
+
         {
             gboolean has_task_scope = FALSE;
             guint i;
@@ -4745,6 +4766,245 @@ test_connect_closed_at_once(void)
     g_rmdir(dir);
 }
 
+/* ------------------------------------------------------------------------- */
+/* What a voice call asks of the link (VENTURE #1047)                         */
+/* ------------------------------------------------------------------------- */
+
+/*
+ * How the turn is to run reaches the message, by type: anything that is
+ * not what it should be is as if it were not there.  A message for another
+ * channel keeps its effort and its pictures; the pieces of its reply would
+ * have nowhere to go.
+ */
+static void
+test_inbound_call_members(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(LcClawtillaChannel) channel = NULL;
+    g_autoptr(JsonObject) hello = NULL;
+    InboundCapture capture = { 0 };
+    GPtrArray *images;
+    LcAttachment *image;
+
+    fixture_setup(&fixture);
+    capture.fixture = &fixture;
+    channel = lc_clawtilla_channel_new(fixture.socket_path, "chief");
+    g_signal_connect(channel, "message-received",
+                     G_CALLBACK(on_message_received), &capture);
+    lc_channel_connect_async(LC_CHANNEL(channel), NULL, NULL, NULL);
+    g_assert_true(pump_until(have_connection, &fixture, 2000));
+    hello = read_frame(&fixture, NULL);
+
+    g_test_expect_message("LibreClaw", G_LOG_LEVEL_WARNING, "*image 2 has no*");
+    g_test_expect_message("LibreClaw", G_LOG_LEVEL_WARNING, "*image 3 has no*");
+    write_frame(&fixture,
+        "{\"v\":1,\"kind\":\"chat.message_in\",\"payload\":{"
+        "\"room_id\":\"call\",\"sender\":\"user\",\"body\":\"hi\","
+        "\"message_id\":\"m-1\",\"deltas\":true,\"keep_process\":true,"
+        "\"effort\":\"low\",\"images\":["
+        "{\"path\":\"/tmp/a.jpg\",\"mime\":\"image/jpeg\",\"name\":\"a\"},"
+        "{\"path\":\"b.jpg\"},\"c\"]}}");
+    g_assert_true(pump_until(have_message, &capture, 2000));
+    g_test_assert_expected_messages();
+    g_assert_true(lc_inbound_message_get_deltas(capture.received));
+    g_assert_true(lc_inbound_message_get_keep_process(capture.received));
+    g_assert_cmpstr(lc_inbound_message_get_effort(capture.received), ==,
+                    "low");
+    images = lc_inbound_message_get_attachments(capture.received);
+    g_assert_nonnull(images);
+    g_assert_cmpuint(images->len, ==, 1);
+    image = g_ptr_array_index(images, 0);
+    g_assert_cmpint(lc_attachment_get_kind(image), ==,
+                    LC_ATTACHMENT_KIND_IMAGE);
+    g_assert_cmpstr(lc_attachment_get_file_path(image), ==, "/tmp/a.jpg");
+    g_assert_cmpstr(lc_attachment_get_mime_type(image), ==, "image/jpeg");
+
+    /* And a copy has them all. */
+    {
+        LcInboundMessage *copy = lc_inbound_message_copy(capture.received);
+
+        g_assert_true(lc_inbound_message_get_deltas(copy));
+        g_assert_true(lc_inbound_message_get_keep_process(copy));
+        g_assert_cmpstr(lc_inbound_message_get_effort(copy), ==, "low");
+        lc_inbound_message_free(copy);
+    }
+    g_clear_pointer(&capture.received, lc_inbound_message_free);
+
+    g_test_expect_message("LibreClaw", G_LOG_LEVEL_WARNING,
+                          "*effort is not a string*");
+    g_test_expect_message("LibreClaw", G_LOG_LEVEL_WARNING, "*images is not a list*");
+    write_frame(&fixture,
+        "{\"v\":1,\"kind\":\"chat.message_in\",\"payload\":{"
+        "\"room_id\":\"call\",\"sender\":\"user\",\"body\":\"hi\","
+        "\"effort\":3,\"images\":\"/tmp/a.jpg\"}}");
+    g_assert_true(pump_until(have_message, &capture, 2000));
+    g_test_assert_expected_messages();
+    g_assert_false(lc_inbound_message_get_deltas(capture.received));
+    g_assert_false(lc_inbound_message_get_keep_process(capture.received));
+    g_assert_null(lc_inbound_message_get_effort(capture.received));
+    images = lc_inbound_message_get_attachments(capture.received);
+    g_assert_true(images == NULL || images->len == 0);
+    g_clear_pointer(&capture.received, lc_inbound_message_free);
+
+    write_frame(&fixture,
+        "{\"v\":1,\"kind\":\"chat.message_in\",\"payload\":{"
+        "\"channel\":\"matrix\",\"room_id\":\"!r:x\",\"sender\":\"user\","
+        "\"body\":\"hi\",\"message_id\":\"m-2\",\"deltas\":true,"
+        "\"keep_process\":true,\"effort\":\"low\"}}");
+    g_assert_true(pump_until(have_message, &capture, 2000));
+    g_assert_false(lc_inbound_message_get_deltas(capture.received));
+    g_assert_false(lc_inbound_message_get_keep_process(capture.received));
+    g_assert_cmpstr(lc_inbound_message_get_effort(capture.received), ==,
+                    "low");
+    lc_inbound_message_free(capture.received);
+    fixture_teardown(&fixture);
+}
+
+/* A piece of a reply goes out as chat.delta, with every member. */
+static void
+test_reply_delta_is_sent(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(LcClawtillaChannel) channel = NULL;
+    g_autoptr(JsonObject) hello = NULL;
+    g_autoptr(JsonObject) text = NULL;
+    g_autoptr(JsonObject) tool = NULL;
+    g_autoptr(LcReplyDelta) words =
+        lc_reply_delta_new(LC_REPLY_DELTA_TEXT, 3, 2, "Hello");
+    g_autoptr(LcReplyDelta) bash =
+        lc_reply_delta_new(LC_REPLY_DELTA_TOOL_END, 4, 0, NULL);
+    g_autofree gchar *kind = NULL;
+    JsonObject *payload;
+
+    fixture_setup(&fixture);
+    channel = lc_clawtilla_channel_new(fixture.socket_path, "chief");
+
+    /* Not connected: nothing to send it on, and nothing to say about it */
+    lc_channel_send_reply_delta(LC_CHANNEL(channel), "call", "m-1", words);
+
+    lc_channel_connect_async(LC_CHANNEL(channel), NULL, NULL, NULL);
+    g_assert_true(pump_until(have_connection, &fixture, 2000));
+    hello = read_frame(&fixture, NULL);
+
+    lc_channel_send_reply_delta(LC_CHANNEL(channel), "call", "m-1", words);
+    lc_channel_send_reply_delta(LC_CHANNEL(channel), "call", "m-1", bash);
+    text = read_frame(&fixture, &kind);
+    g_assert_cmpstr(kind, ==, "chat.delta");
+    payload = json_object_get_object_member(text, "payload");
+    g_assert_cmpstr(json_object_get_string_member(payload, "room_id"), ==,
+                    "call");
+    g_assert_cmpstr(json_object_get_string_member(payload, "message_id"), ==,
+                    "m-1");
+    g_assert_cmpstr(json_object_get_string_member(payload, "sender"), ==,
+                    "chief");
+    g_assert_cmpstr(json_object_get_string_member(payload, "kind"), ==,
+                    "text");
+    g_assert_cmpstr(json_object_get_string_member(payload, "text"), ==,
+                    "Hello");
+    g_assert_cmpint(json_object_get_int_member(payload, "seq"), ==, 3);
+    g_assert_cmpint(json_object_get_int_member(payload, "block"), ==, 2);
+
+    tool = read_frame(&fixture, NULL);
+    payload = json_object_get_object_member(tool, "payload");
+    g_assert_cmpstr(json_object_get_string_member(payload, "kind"), ==,
+                    "tool_end");
+    g_assert_false(json_object_has_member(payload, "block"));
+    g_assert_false(json_object_has_member(payload, "text"));
+
+    fixture_teardown(&fixture);
+}
+
+typedef struct {
+    guint  calls;
+    gchar *room;
+    gchar *message;
+    guint  freed;
+} CancelProbe;
+
+static const gchar *
+probe_cancel(LcClawtillaChannel *channel,
+             const gchar        *room_id,
+             const gchar        *message_id,
+             gpointer            user_data)
+{
+    CancelProbe *probe = user_data;
+
+    (void)channel;
+    probe->calls++;
+    g_free(probe->room);
+    g_free(probe->message);
+    probe->room    = g_strdup(room_id);
+    probe->message = g_strdup(message_id);
+    return LC_CLAWTILLA_CANCEL_DROPPED;
+}
+
+static void
+probe_cancel_freed(gpointer data)
+{
+    ((CancelProbe *)data)->freed++;
+}
+
+static void
+assert_cancel(Fixture *fixture, const gchar *payload_json,
+              const gchar *outcome)
+{
+    g_autofree gchar *frame = g_strdup_printf(
+        "{\"v\":1,\"kind\":\"chat.cancel\",\"id\":\"c-9\",\"payload\":%s}",
+        payload_json);
+    g_autofree gchar *kind = NULL;
+    g_autoptr(JsonObject) envelope = NULL;
+
+    write_frame(fixture, frame);
+    g_assert_true(pump_until(have_input, fixture, 2000));
+    envelope = read_frame(fixture, &kind);
+    g_assert_cmpstr(kind, ==, "chat.cancelled");
+    g_assert_cmpstr(json_object_get_string_member(envelope, "id"), ==, "c-9");
+    g_assert_cmpstr(json_object_get_string_member(
+                        json_object_get_object_member(envelope, "payload"),
+                        "outcome"), ==, outcome);
+}
+
+/* Every chat.cancel has one answer, whoever is there to act on it. */
+static void
+test_cancel_is_answered(void)
+{
+    Fixture fixture = { 0 };
+    LcClawtillaChannel *channel;
+    g_autoptr(JsonObject) hello = NULL;
+    CancelProbe probe = { 0 };
+
+    fixture_setup(&fixture);
+    channel = lc_clawtilla_channel_new(fixture.socket_path, "chief");
+    lc_channel_connect_async(LC_CHANNEL(channel), NULL, NULL, NULL);
+    g_assert_true(pump_until(have_connection, &fixture, 2000));
+    hello = read_frame(&fixture, NULL);
+
+    assert_cancel(&fixture, "{\"room_id\":\"call\"}", "unsupported");
+
+    lc_clawtilla_channel_set_turn_cancel_func(channel, probe_cancel, &probe,
+                                              probe_cancel_freed);
+    assert_cancel(&fixture, "{}", "invalid");
+    assert_cancel(&fixture, "{\"room_id\":\"\"}", "invalid");
+    g_assert_cmpuint(probe.calls, ==, 0);
+    assert_cancel(&fixture, "{\"room_id\":\"call\",\"message_id\":\"m-1\"}",
+                  LC_CLAWTILLA_CANCEL_DROPPED);
+    g_assert_cmpuint(probe.calls, ==, 1);
+    g_assert_cmpstr(probe.room, ==, "call");
+    g_assert_cmpstr(probe.message, ==, "m-1");
+    assert_cancel(&fixture, "{\"room_id\":\"call\"}",
+                  LC_CLAWTILLA_CANCEL_DROPPED);
+    g_assert_null(probe.message);
+
+    g_assert_cmpuint(probe.freed, ==, 0);
+    g_object_unref(channel);
+    while (g_main_context_iteration(NULL, FALSE))
+        ;
+    fixture_teardown(&fixture);
+    g_assert_cmpuint(probe.freed, ==, 1);
+    g_free(probe.room);
+    g_free(probe.message);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -4801,6 +5061,12 @@ main(int argc, char *argv[])
                     test_session_drop_channel_gone_mid_drop);
     g_test_add_func("/clawtilla-channel/session-drop/from-the-manager-keeps-loop-running",
                     test_session_drop_from_the_manager_keeps_loop_running);
+    g_test_add_func("/clawtilla-channel/inbound-call-members",
+                    test_inbound_call_members);
+    g_test_add_func("/clawtilla-channel/reply-delta",
+                    test_reply_delta_is_sent);
+    g_test_add_func("/clawtilla-channel/cancel",
+                    test_cancel_is_answered);
     g_test_add_func("/clawtilla-channel/session-fork-unsupported",
                     test_session_fork_unsupported);
     g_test_add_func("/clawtilla-channel/session-fork",
