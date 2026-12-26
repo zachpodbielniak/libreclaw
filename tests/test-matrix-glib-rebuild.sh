@@ -63,7 +63,7 @@ ORM = deps/orm-glib/build/release/liborm-glib-0.1.a
 MVZ = build/cargo/release/libmvz.a
 .PHONY: deps
 deps: $(ORM) $(MVZ)
-$(ORM) $(MVZ) build/release/libmatrix-glib-1.0.a:
+$(ORM) $(MVZ) build/release/libmatrix-glib-1.0.a build/release/libmatrix-glib-rtc-1.0.a:
 	@mkdir -p $(dir $@)
 	@echo $(HEAD_NOW) > $@
 EOF

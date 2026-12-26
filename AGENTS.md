@@ -352,6 +352,23 @@ turn through ai-glib's `AiSteerable` instead of queued
   since the CLI keeps it.  Which CLIs take one is ai-glib's answer
   (`ai_cli_client_takes_images()`), never a list here.
 
+### Calls (Since 0.50.0)
+
+- **libreclaw carries, clawtilla decides.** A ring is reported, never
+  answered, here; nothing in `lc-matrix-call*.c` hears or speaks.
+- **A ring is judged where messages are** (`in_filter()`), so a new rule
+  about who the agent answers covers calls.  Who is heard is asked again
+  per person (`lc_matrix_glib_channel_may_speak()`), and so is who counts
+  as company: a stranger does not keep the agent in a call.
+- **Sound never touches the main loop.** `LcMatrixCallMedia` has threads
+  of its own; the loop writes databases and runs the crypto machine.
+- **Every call ends in one `left`**, also one that could not begin, or
+  the daemon waits for it for ever.
+- **An unverified device is a silent call, not a failed one.** Say so
+  (`why_silent()`); nothing in LiveKit or the room does.
+- `tests/matrix/mock-livekit.c` is the stand-in server, included by both
+  Matrix suites; it carries signalling and no media.
+
 ### Tests never reach a real AI CLI (VENTURE #733)
 
 `make test` runs every test binary through `tests/cli-guard.sh`: a

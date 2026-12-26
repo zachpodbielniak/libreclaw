@@ -23,7 +23,7 @@ make MATRIX_GLIB=1 test       # runs every build/release/tests/ suite of tests/m
 
 With =MATRIX_GLIB= unset (the default) nothing in =src/matrix/= or =tests/matrix/= is compiled, and the build is exactly what it was.
 
-Fedora packages needed on top of libreclaw's own: =sqlcipher-devel= (=sqlcipher= at run time), =openssl-devel=, =libsecret-devel= (matrix-glib links its desktop backend even though libreclaw never uses it), =rust= and =cargo= (matrix-glib's vodozemac shim; =cargo= fetches the pinned crates unless =deps/matrix-glib/crypto-shim/vendor= exists).
+Fedora packages needed on top of libreclaw's own: =sqlcipher-devel= (=sqlcipher= at run time), =openssl-devel=, =libsecret-devel= (matrix-glib links its desktop backend even though libreclaw never uses it), =rust= and =cargo= (matrix-glib's vodozemac shim; =cargo= fetches the pinned crates unless =deps/matrix-glib/crypto-shim/vendor= exists). Calls need three more, named in [[file:matrix-glib-channel.org::*Building][Building]].
 
 ** How it links
 

@@ -46,7 +46,13 @@ static const gchar * const KIND_STRINGS[] = {
     "matrix.tool_result",
     "chat.delta",
     "chat.cancel",
-    "chat.cancelled"
+    "chat.cancelled",
+    "call.ring",
+    "call.join",
+    "call.refuse",
+    "call.place",
+    "call.leave",
+    "call.state"
 };
 
 #define KIND_COUNT G_N_ELEMENTS (KIND_STRINGS)

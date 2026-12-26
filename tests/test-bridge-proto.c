@@ -462,7 +462,20 @@ test_every_frame_kind_round_trips (void)
                      ==, LC_BRIDGE_FRAME_CHAT_CANCEL);
     g_assert_cmpstr (lc_bridge_frame_kind_to_string (LC_BRIDGE_FRAME_CHAT_CANCELLED),
                      ==, "chat.cancelled");
-    g_assert_cmpstr (lc_bridge_frame_kind_to_string ((LcBridgeFrameKind) (LC_BRIDGE_FRAME_CHAT_CANCELLED + 1)),
+    /* Calls (Since 0.50.0, VENTURE #1050), the new far end. */
+    g_assert_cmpstr (lc_bridge_frame_kind_to_string (LC_BRIDGE_FRAME_CALL_RING),
+                     ==, "call.ring");
+    g_assert_cmpint (lc_bridge_frame_kind_from_string ("call.join"),
+                     ==, LC_BRIDGE_FRAME_CALL_JOIN);
+    g_assert_cmpint (lc_bridge_frame_kind_from_string ("call.refuse"),
+                     ==, LC_BRIDGE_FRAME_CALL_REFUSE);
+    g_assert_cmpint (lc_bridge_frame_kind_from_string ("call.place"),
+                     ==, LC_BRIDGE_FRAME_CALL_PLACE);
+    g_assert_cmpint (lc_bridge_frame_kind_from_string ("call.leave"),
+                     ==, LC_BRIDGE_FRAME_CALL_LEAVE);
+    g_assert_cmpstr (lc_bridge_frame_kind_to_string (LC_BRIDGE_FRAME_CALL_STATE),
+                     ==, "call.state");
+    g_assert_cmpstr (lc_bridge_frame_kind_to_string ((LcBridgeFrameKind) (LC_BRIDGE_FRAME_CALL_STATE + 1)),
                      ==, "unknown");
 }
 

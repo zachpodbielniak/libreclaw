@@ -76,6 +76,12 @@ Receivers must *tolerate unknown fields* at the top level for forward compatibil
 |           | =matrix.verify_result=          | C → S     | The answer to a =matrix.verify=, echoing its envelope =id= (since 0.42.0) |
 |           | =matrix.tool=                   | S → C     | Act in Matrix as the agent's account: send, rooms, history, media download and upload, react (since 0.44.0) |
 |           | =matrix.tool_result=            | C → S     | The answer to a =matrix.tool=, echoing its envelope =id= (since 0.44.0) |
+| call.*   | =call.ring=                     | C → S     | Somebody rings the agent on one of its channels (since 0.50.0) |
+|           | =call.join=                     | S → C     | Take up a ring, or carry the sound of a call that was placed (since 0.50.0) |
+|           | =call.place=                    | S → C     | Ring somebody (since 0.50.0) |
+|           | =call.refuse=                   | S → C     | Decline a ring, saying why in the room (since 0.50.0) |
+|           | =call.leave=                    | S → C     | End one call (since 0.50.0) |
+|           | =call.state=                    | C → S     | What became of a call (since 0.50.0) |
 
 *** =agent.failover= payload (the clawtilla channel, since 0.29.0)
 Sent when the agent's limit failover (=ai.fallbacks=) changes state: a turn started on a fallback, the primary refused again while a fallback was active (the retry time moved), or the primary answered again. While the agent is on a fallback, the last payload is sent again after every =control.hello=. A restarted daemon thus learns the state without waiting for the next change. Telemetry, never a message: it starts no turn.
@@ -192,6 +198,8 @@ A list of what this build does beyond the protocol version, by name. ="steer"= m
 ="reply_deltas"=, ="effort"=, ="images"= and ="keep_process"= (since 0.49.0) each mean the agent reads the member of a =chat.message_in= of that name (=deltas= for the first). An older agent ignores it: the reply arrives whole, the effort is the usual one, and a picture is never seen, so a daemon says where the picture is in the body instead.
 
 ="turn_cancel"= (since 0.49.0) means the agent answers every =chat.cancel= with one =chat.cancelled=. An older agent ignores the frame and never answers.
+
+="calls"= (since 0.50.0) means one of the agent's channels carries voice and video calls: it reports rings, and answers every =call.join= and =call.place= with at least one =call.state=. It is listed only by an agent on the matrix-glib backend; one without answers =left= at once, and an older agent never answers, so a daemon must check first.
 
 ="matrix_verify"= (since 0.42.0) means the agent reports its Matrix device verifications as =matrix.verification= and answers every =matrix.verify= with one =matrix.verify_result= (see "Matrix device verification" below). It is listed only by an agent with an encrypted Matrix channel; one without answers =unsupported=, and an older agent never answers, so a daemon must check first.
 
@@ -360,6 +368,56 @@ State events, reactions, redacted events and the agent's own sends still in flig
 | =failed=        | The homeserver or the crypto layer refused, a direct chat that never arrived encrypted, a file-system error; =error= says how. Also a request the agent could not answer otherwise. |
 
 Implementation: =LcMatrixTools= (=src/channel/lc-matrix-tools.h=, liblc: the interface, the reasons and the file confinement) and the matrix-glib channel's implementation (=src/matrix/lc-matrix-glib-tools.c=, linked only into the =libreclaw= executable). =lc_clawtilla_channel_set_matrix_tools()= is what LcApp calls when its Matrix channel implements the interface. See docs/matrix-glib-channel.org, "Matrix tools".
+
+*** Calls (the clawtilla channel, since 0.50.0)
+A person can ring an agent in Matrix, and an agent can ring a person. The agent's libreclaw is the one in the call, because it holds the agent's encryption keys. It does not listen and does not speak: it hands the decrypted sound to clawtilla and puts clawtilla's sound into the call. What the call is about --- hearing, answering, limits --- is the daemon's.
+
+The parts: =LcCallCarrier= (=src/channel/lc-call-carrier.h=) is the interface a channel implements to carry calls; the matrix-glib channel is the one that does. =lc_clawtilla_channel_set_call_carrier()= joins it to the link, and =LcApp= calls that for the agent.
+
+An id in =call= is the daemon's, made up by it. An id in =ring= is the channel's (for Matrix, the ring's event id).
+
+**** =call.ring= (agent → daemon)
+| Member | Type | Meaning |
+|--------+------+---------|
+| =ring= | string | The ring, to name in =call.join= or =call.refuse=. |
+| =room=, =room_name= | string | Where it rings. The name is the room's own words. |
+| =sender=, =sender_name= | string | Who rings. The name is that person's own words. |
+| =video= | boolean | It was started as a video call. |
+| =group= | boolean | The room is not a direct chat. |
+| =trusted= | boolean | The sender is who the room says: false when the device that rang is not verified. |
+| =expires_ms= | int | When it stops ringing, Unix milliseconds. |
+
+Only a ring the agent would have answered as a message is reported ([[file:matrix-glib-channel.org::*Calls (since 0.50.0)][which ones]]). It starts no turn.
+
+**** =call.join=, =call.place=, =call.refuse=, =call.leave= (daemon → agent)
+| Frame | Members | Does |
+|-------+---------+------|
+| =call.join= | =call=, =token=, =ring= | With =ring=: takes it up, and opens the media connection. Without: opens the media connection of the call placed under =call=. |
+| =call.place= | =call=, =room= or =user= (or both), =video= | Joins the call in the room (for =user= alone, the direct chat with them) and rings. |
+| =call.refuse= | =ring=, =text= | Declines, so the person's client stops ringing, and says =text= in the room as a notice. |
+| =call.leave= | =call=, =reason= | Leaves. Without =call= it does nothing. |
+
+**** =call.state= (agent → daemon)
+Members: =call=, =state= and, for two of them, =reason=.
+
+| =state= | Meaning |
+|---------+---------|
+| =joined= | The agent is in the call it was rung to. |
+| =ringing= | The agent is in the call it placed, and it rings. |
+| =answered= | Somebody it can hear came into the call it placed. Send =call.join= now. |
+| =trouble= | The call goes on, but something is wrong with it: =reason= is a sentence for a person. An empty =reason= means it is over. |
+| =left= | It is over, once and last; =reason= says why. Also the answer to a =call.join= or =call.place= that could not be begun. |
+
+When the link is lost the agent leaves every call: nobody is left to hear it.
+
+**** The media connection
+A second connection to the same socket, for one call. Its first line is a frame like any other, with the token from =call.join=:
+
+#+begin_src json
+{"v":1,"kind":"call.media","id":"media","payload":{"call":"...","token":"..."}}
+#+end_src
+
+The daemon answers with one line, =call.media= or an error, and after that both sides send clawtilla's binary media frames (clawtilla's =docs/ipc-protocol.org=, "Call media"). The agent sends what it hears at 16000 Hz and takes speech at any rate, resampled to 24000 Hz. Pictures of source 1 and 2 are the callers' camera and screen; 3 and 4 are the agent's face and screen. Notes from the agent are JSON: ={"speaker": NAME}= before somebody else is heard, and ={"people": [NAME, ...]}= when who is there changes. The connection has threads of its own (=src/matrix/lc-matrix-call-media.c=), so a busy main loop does not make the sound stutter.
 
 *** What a turn tells the daemon about its conversation
 Each turn exports three variables to the AI CLI, and through it to the daemon's tools: =CLAWTILLA_ROOM_ID= (the room), and since 0.30.4 =CLAWTILLA_CHANNEL_ID= (the channel the room is on) and =CLAWTILLA_SESSION_PEER= (the counterparty the session is keyed on: the message's =session_peer=, or its sender). A room id alone does not name a session -- under the default routing a Matrix room is one session per sender -- so the last two are what let a daemon name this conversation again in a later =channel= frame.
@@ -923,5 +981,6 @@ The bridge subsystem ships a comprehensive test suite under =tests/=:
 | =test-bridge-tool-info.c=     | 11 cases --- =LcBridgeToolInfo= boxed type: construct, copy, free, qualified-name, NULL guards, autoptr                                                        |
 | =test-bridge-rest-api.c=      | 6 cases --- REST =GET /bridge/tools= and =POST /bridge/tools/call= end-to-end: listing, calling, scope/auth rejection, unknown tool, malformed body            |
 | =test-bridge-mcp-shim.c=      | 3 cases --- =libreclaw-bridge-mcp= subprocess: =--help=, missing-token usage error, full round-trip via stdio MCP (initialize → notifications/initialized → tools/list → tools/call) |
+| =test-clawtilla-channel.c= (=calls/*=) | The call frames, both ways, through a stand-in carrier; an agent without one |
 
 Run with =make test= from the libreclaw repo root.

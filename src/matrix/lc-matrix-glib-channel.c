@@ -66,6 +66,7 @@
 #include "util/lc-text-split.h"
 #include "util/lc-text-transform.h"
 
+#include <matrix-glib-rtc.h>
 #include <yaml-glib.h>
 #include <cmark.h>
 #include <glib/gstdio.h>
@@ -322,7 +323,9 @@ G_DEFINE_FINAL_TYPE_WITH_CODE(
     G_IMPLEMENT_INTERFACE(LC_TYPE_DEVICE_VERIFIER,
                           lc_matrix_glib_channel_verifier_init)
     G_IMPLEMENT_INTERFACE(LC_TYPE_MATRIX_TOOLS,
-                          lc_matrix_glib_channel_tools_iface_init))
+                          lc_matrix_glib_channel_tools_iface_init)
+    G_IMPLEMENT_INTERFACE(LC_TYPE_CALL_CARRIER,
+                          lc_matrix_glib_channel_carrier_iface_init))
 
 /* ========================================================================= */
 /* Text helpers                                                              */
@@ -1160,6 +1163,33 @@ created_room_trust(
     return trust;
 }
 
+MatrixCryptoMachine *
+lc_matrix_glib_channel_get_machine(LcMatrixGlibChannel *self)
+{
+    return self->machine;
+}
+
+/* A call's view of who is heard (VENTURE #1050). */
+gboolean
+lc_matrix_glib_channel_may_speak(
+    LcMatrixGlibChannel *self,
+    MatrixRoom          *room,
+    const gchar         *user_id
+){
+    const gchar *room_id = matrix_room_get_room_id(room);
+    MatrixRoomMember *member = matrix_room_get_member(room, user_id);
+    RoomHearing hearing = room_hearing(self, room_id);
+
+    if (hearing == HEARD_NO || strv_has(self->bot_users, user_id) ||
+        g_strcmp0(user_id, self->user_id) == 0 || member == NULL ||
+        matrix_room_member_get_membership(member) != MATRIX_MEMBERSHIP_JOIN)
+        return FALSE;
+    /* The verdict does not matter: who is in the call is judged by its
+     * keys, not by one event. */
+    return created_room_trust(self, hearing, room_id, user_id, TRUE,
+                              EVENT_TRUSTED) != EVENT_DROP;
+}
+
 /* The Matrix tools' view of the same verdicts (VENTURE #735). */
 gboolean
 lc_matrix_glib_channel_event_verified(
@@ -1813,6 +1843,7 @@ in_filter(
     const gchar *replied_id = NULL;
     const gchar *thread_root = NULL;
     gboolean has_reply = FALSE;
+    gboolean ringing;
     const gchar *why;
     const gchar *root;
     EventTrust trust;
@@ -1867,8 +1898,10 @@ in_filter(
         return FALSE;
 
     type = matrix_event_get_event_type(readable);
+    ringing = g_strcmp0(type, MATRIX_RTC_NOTIFICATION_TYPE) == 0 ||
+              g_strcmp0(type, "m.rtc.notification") == 0;
     if (g_strcmp0(type, "m.room.message") != 0 &&
-        g_strcmp0(type, "m.sticker") != 0)
+        g_strcmp0(type, "m.sticker") != 0 && !ringing)
         return FALSE;
 
     sender = matrix_event_get_sender(item->event);
@@ -1888,6 +1921,17 @@ in_filter(
     content = matrix_event_get_content(readable);
     if (content == NULL)
         return FALSE;
+
+    /* Judged as a message is up to here; it starts a call and no turn
+     * (VENTURE #1050). */
+    if (ringing) {
+        if (room != NULL)
+            lc_matrix_glib_channel_call_event(
+                self, room, readable,
+                mentions_list_has(content, self->user_id),
+                trust == EVENT_TRUSTED);
+        return FALSE;
+    }
 
     /* "Bots should not respond to m.notice", which is also what
      * clawtilla's cross-talk summaries are sent as. */
@@ -6257,6 +6301,9 @@ teardown(
     if (self->device_name_cancellable != NULL)
         g_cancellable_cancel(self->device_name_cancellable);
     g_clear_object(&self->device_name_cancellable);
+
+    /* Calls end with it too, while there is a client to leave with. */
+    lc_call_carrier_leave(LC_CALL_CARRIER(self), NULL, reason);
 
     /* Open verifications end with the machine: reported cancelled. */
     verify_detach(self, reason);
