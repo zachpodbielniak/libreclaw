@@ -163,6 +163,22 @@ G_BEGIN_DECLS
  *   "cancelled" (the turn was running), "dropped" (it had not started, and
  *   will end as it starts), "absent" (no such turn), "invalid" or
  *   "unsupported".  Since: 0.49.0
+ * @LC_BRIDGE_FRAME_CALL_RING: Client → server: somebody calls the agent:
+ *   what #LcCallCarrier::ring carries.  Answered with a call.join or a
+ *   call.refuse naming the same `ring`, or with nothing when it rings
+ *   out.  Since: 0.50.0
+ * @LC_BRIDGE_FRAME_CALL_JOIN: Server → client: join `call` and carry its
+ *   media: `token` opens it on a second connection to the link socket
+ *   (docs/bridge.org, "Calls"); `ring` when it answers one.  Only sent to
+ *   a peer whose control.hello listed "calls".  Since: 0.50.0
+ * @LC_BRIDGE_FRAME_CALL_REFUSE: Server → client: turn `ring` down, and
+ *   write `text`, when there is one, in its room.  Since: 0.50.0
+ * @LC_BRIDGE_FRAME_CALL_PLACE: Server → client: call somebody: `call`,
+ *   `room` or `user` or both, and `video`.  Since: 0.50.0
+ * @LC_BRIDGE_FRAME_CALL_LEAVE: Server → client: leave `call`; `reason`.
+ *   Since: 0.50.0
+ * @LC_BRIDGE_FRAME_CALL_STATE: Client → server: `call` moved on: what
+ *   #LcCallCarrier::state carries.  Since: 0.50.0
  *
  * Enumeration of bridge frame kinds, derived from the "kind" string
  * in the envelope.  Unknown kinds map to %LC_BRIDGE_FRAME_UNKNOWN so
@@ -200,7 +216,13 @@ typedef enum {
     LC_BRIDGE_FRAME_MATRIX_TOOL_RESULT,
     LC_BRIDGE_FRAME_CHAT_DELTA,
     LC_BRIDGE_FRAME_CHAT_CANCEL,
-    LC_BRIDGE_FRAME_CHAT_CANCELLED
+    LC_BRIDGE_FRAME_CHAT_CANCELLED,
+    LC_BRIDGE_FRAME_CALL_RING,
+    LC_BRIDGE_FRAME_CALL_JOIN,
+    LC_BRIDGE_FRAME_CALL_REFUSE,
+    LC_BRIDGE_FRAME_CALL_PLACE,
+    LC_BRIDGE_FRAME_CALL_LEAVE,
+    LC_BRIDGE_FRAME_CALL_STATE
 } LcBridgeFrameKind;
 
 /**

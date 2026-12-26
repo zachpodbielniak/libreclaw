@@ -22,6 +22,7 @@
 
 /* matrix-glib's test mocks (MATRIX_GLIB_DIR/tests). */
 #include "mock-e2ee.c"
+#include "mock-livekit.c"
 /* matrix_push_rules_load_internal(): what a /sync's m.push_rules does. */
 #include "notifications/matrix-push-private.h"
 /* matrix_store_sql_set_io_hook_for_testing(): a writer-thread stall. */
@@ -11269,6 +11270,390 @@ test_token_refused_during_backoff(void)
     fx_free(fx);
 }
 
+/* ========================================================================= */
+/* Calls (VENTURE #1050): which rings are the agent's                        */
+/* ========================================================================= */
+
+typedef struct {
+    Fx         *fx;
+    GPtrArray  *rings;     /* JsonObject */
+    GPtrArray  *states;    /* "call state: reason" */
+} CallFx;
+
+static void
+on_ring(
+    LcCallCarrier *carrier,
+    JsonObject    *ring,
+    gpointer       user_data
+){
+    CallFx *c = user_data;
+
+    (void)carrier;
+    g_ptr_array_add(c->rings, json_object_ref(ring));
+}
+
+static void
+on_call_state(
+    LcCallCarrier *carrier,
+    JsonObject    *state,
+    gpointer       user_data
+){
+    CallFx *c = user_data;
+
+    (void)carrier;
+    g_ptr_array_add(c->states, g_strdup_printf("%s %s: %s",
+        json_object_get_string_member(state, "call"),
+        json_object_get_string_member(state, "state"),
+        json_object_get_string_member_with_default(state, "reason", "")));
+}
+
+static void
+call_fx_watch(CallFx *c)
+{
+    c->rings = g_ptr_array_new_with_free_func(
+        (GDestroyNotify)json_object_unref);
+    c->states = g_ptr_array_new_with_free_func(g_free);
+    g_signal_connect(c->fx->bot, "ring", G_CALLBACK(on_ring), c);
+    g_signal_connect(c->fx->bot, "state", G_CALLBACK(on_call_state), c);
+}
+
+static void
+call_fx_clear(CallFx *c)
+{
+    g_ptr_array_unref(c->rings);
+    g_ptr_array_unref(c->states);
+}
+
+static gboolean
+call_told(
+    CallFx      *c,
+    const gchar *what
+){
+    guint i;
+
+    for (i = 0; i < c->states->len; i++)
+        if (g_str_has_prefix(g_ptr_array_index(c->states, i), what))
+            return TRUE;
+    return FALSE;
+}
+
+/* @sender rings, @age_ms ago, with these mentions. */
+static gchar *
+push_ring(
+    Fx          *fx,
+    const gchar *room_id,
+    const gchar *sender,
+    const gchar *kind,
+    const gchar *mentions,
+    gint64       age_ms
+){
+    g_autofree gchar *json = g_strdup_printf(
+        "{\"notification_type\":\"%s\",\"sender_ts\":%" G_GINT64_FORMAT ","
+        "\"lifetime\":30000,\"m.call.intent\":\"video\",\"m.mentions\":%s,"
+        "\"m.relates_to\":{\"rel_type\":\"m.reference\",\"event_id\":"
+        "\"$their-membership\"}}", kind,
+        g_get_real_time() / 1000 - age_ms, mentions);
+
+    return push_event(fx, room_id, sender, MATRIX_RTC_NOTIFICATION_TYPE,
+                      json);
+}
+
+#define NAMES_BOT  "{\"user_ids\":[\"" BOT "\"]}"
+#define NAMES_ALL  "{\"room\":true}"
+#define GROUP      "!group:example.org"
+
+/* A room of two and a room of three, and the bot in both. */
+static void
+call_fx_plain(
+    CallFx              *c,
+    const gchar * const *bots
+){
+    const gchar *two[] = { ALICE, BOT, NULL };
+    const gchar *three[] = { ALICE, BOT, CAROL, NULL };
+    const gchar *names[] = { "Alice", NULL };
+
+    c->fx = fx_new();
+    plain_room(c->fx, ROOM, two, names);
+    plain_room(c->fx, GROUP, three, NULL);
+    fx_bot(c->fx, TRUE);
+    if (bots != NULL)
+        lc_matrix_glib_channel_set_bot_users(c->fx->bot, bots);
+    call_fx_watch(c);
+    fx_connect(c->fx);
+}
+
+static void
+call_fx_free(CallFx *c)
+{
+    fx_free(c->fx);
+    call_fx_clear(c);
+}
+
+static const gchar *
+ring_word(
+    CallFx      *c,
+    guint        i,
+    const gchar *member
+){
+    g_assert_cmpuint(i, <, c->rings->len);
+    return json_object_get_string_member(g_ptr_array_index(c->rings, i),
+                                         member);
+}
+
+static void
+test_calls_direct(void)
+{
+    CallFx c = { 0 };
+    g_autofree gchar *id = NULL;
+
+    call_fx_plain(&c, NULL);
+    /* Nothing in it names the agent: there is nobody else to ring. */
+    id = push_ring(c.fx, ROOM, ALICE, "ring", NAMES_ALL, 0);
+    PUMP_UNTIL(c.rings->len == 1);
+    g_assert_cmpstr(ring_word(&c, 0, "ring"), ==, id);
+    g_assert_cmpstr(ring_word(&c, 0, "room"), ==, ROOM);
+    g_assert_cmpstr(ring_word(&c, 0, "sender"), ==, ALICE);
+    g_assert_cmpstr(ring_word(&c, 0, "sender_name"), ==, "Alice");
+    g_assert_true(json_object_get_boolean_member(
+        g_ptr_array_index(c.rings, 0), "video"));
+    g_assert_false(json_object_get_boolean_member(
+        g_ptr_array_index(c.rings, 0), "group"));
+    g_assert_true(json_object_get_boolean_member(
+        g_ptr_array_index(c.rings, 0), "trusted"));
+    /* It starts no turn. */
+    g_assert_cmpuint(c.fx->msgs->len, ==, 0);
+    call_fx_free(&c);
+}
+
+/* In a group only a ring that names the agent is one for it. */
+static void
+test_calls_group(void)
+{
+    CallFx c = { 0 };
+    g_autofree gchar *all = NULL;
+    g_autofree gchar *note = NULL;
+    g_autofree gchar *named = NULL;
+
+    call_fx_plain(&c, NULL);
+    all = push_ring(c.fx, GROUP, ALICE, "ring", NAMES_ALL, 0);
+    note = push_ring(c.fx, GROUP, ALICE, "notification", NAMES_BOT, 0);
+    named = push_ring(c.fx, GROUP, ALICE, "ring", NAMES_BOT, 0);
+    PUMP_UNTIL(c.rings->len > 0);
+    pump_for(100);
+    g_assert_cmpuint(c.rings->len, ==, 1);
+    g_assert_cmpstr(ring_word(&c, 0, "ring"), ==, named);
+    g_assert_true(json_object_get_boolean_member(
+        g_ptr_array_index(c.rings, 0), "group"));
+    call_fx_free(&c);
+}
+
+/* Rings that are over, another agent's, and ones that make no sense. */
+static void
+test_calls_not_answered(void)
+{
+    static const gchar *const bots[] = { CAROL, NULL };
+    CallFx c = { 0 };
+    g_autofree gchar *old = NULL;
+    g_autofree gchar *agent = NULL;
+    g_autofree gchar *junk = NULL;
+    g_autofree gchar *after = NULL;
+
+    call_fx_plain(&c, bots);
+    old = push_ring(c.fx, ROOM, ALICE, "ring", NAMES_BOT, 60 * 1000);
+    agent = push_ring(c.fx, GROUP, CAROL, "ring", NAMES_BOT, 0);
+    junk = push_event(c.fx, ROOM, ALICE, MATRIX_RTC_NOTIFICATION_TYPE,
+                      "{\"notification_type\":7}");
+    after = push_ring(c.fx, ROOM, ALICE, "ring", NAMES_BOT, 0);
+    PUMP_UNTIL(c.rings->len > 0);
+    pump_for(100);
+    g_assert_cmpuint(c.rings->len, ==, 1);
+    g_assert_cmpstr(ring_word(&c, 0, "ring"), ==, after);
+    call_fx_free(&c);
+}
+
+/* A refused ring is declined, and the room is told why. */
+static void
+test_calls_refused(void)
+{
+    CallFx c = { 0 };
+    LcCallCarrier *carrier;
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *id = NULL;
+    JsonArray *events;
+    gboolean declined = FALSE;
+    guint i;
+
+    call_fx_plain(&c, NULL);
+    carrier = LC_CALL_CARRIER(c.fx->bot);
+    id = push_ring(c.fx, ROOM, ALICE, "ring", NAMES_BOT, 0);
+    PUMP_UNTIL(c.rings->len == 1);
+    lc_call_carrier_refuse(carrier, id, "I am in another call.");
+    PUMP_UNTIL(last_from(c.fx, ROOM, BOT) != NULL &&
+               g_strcmp0(json_object_get_string_member_with_default(
+                             content_of(last_from(c.fx, ROOM, BOT)), "body",
+                             NULL), "I am in another call.") == 0);
+    g_assert_cmpstr(json_object_get_string_member(
+        content_of(last_from(c.fx, ROOM, BOT)), "msgtype"), ==, "m.notice");
+    events = e2ee_array(room_of(c.fx, ROOM), "events");
+    for (i = 0; i < json_array_get_length(events); i++) {
+        JsonObject *event = json_array_get_object_element(events, i);
+
+        if (g_strcmp0(json_object_get_string_member(event, "type"),
+                      MATRIX_RTC_DECLINE_TYPE) != 0)
+            continue;
+        declined = TRUE;
+        g_assert_cmpstr(json_object_get_string_member(
+            json_object_get_object_member(content_of(event), "m.relates_to"),
+            "event_id"), ==, id);
+    }
+    g_assert_true(declined);
+
+    /* It is over: it cannot be taken up, and a second no is nothing. */
+    lc_call_carrier_refuse(carrier, id, "again");
+    g_assert_false(lc_call_carrier_join(carrier, "call-1", id, "/nowhere",
+                                        "word", &error));
+    g_assert_error(error, LC_CALL_CARRIER_ERROR,
+                   LC_CALL_CARRIER_ERROR_NO_RING);
+    call_fx_free(&c);
+}
+
+/* Calls that cannot be placed: said at once, and why. */
+static void
+test_calls_cannot_place(void)
+{
+    static const gchar *const bots[] = { CAROL, NULL };
+    CallFx c = { 0 };
+    LcCallCarrier *carrier;
+    g_autoptr(GError) no_dm = NULL;
+    g_autoptr(GError) no_room = NULL;
+    g_autoptr(GError) agent = NULL;
+    g_autoptr(GError) stranger = NULL;
+
+    call_fx_plain(&c, bots);
+    carrier = LC_CALL_CARRIER(c.fx->bot);
+    g_assert_false(lc_call_carrier_place(carrier, "c1", NULL, CAROL, TRUE,
+                                         &no_dm));
+    g_assert_error(no_dm, LC_CALL_CARRIER_ERROR,
+                   LC_CALL_CARRIER_ERROR_NO_ROOM);
+    g_assert_nonnull(strstr(no_dm->message, "no direct chat"));
+    g_assert_false(lc_call_carrier_place(carrier, "c2", "!other:example.org",
+                                         NULL, TRUE, &no_room));
+    g_assert_error(no_room, LC_CALL_CARRIER_ERROR,
+                   LC_CALL_CARRIER_ERROR_NO_ROOM);
+    /* Two agents on the telephone have nobody to end it. */
+    g_assert_false(lc_call_carrier_place(carrier, "c3", GROUP, CAROL, TRUE,
+                                         &agent));
+    g_assert_nonnull(strstr(agent->message, "bot_users"));
+    g_assert_false(lc_call_carrier_place(carrier, "c4", ROOM,
+                                         "@eve:example.org", TRUE,
+                                         &stranger));
+    g_assert_cmpuint(c.states->len, ==, 0);
+    call_fx_free(&c);
+}
+
+/*
+ * A whole one: rung, joined, left when the channel goes.  And while it is
+ * going on, another ring in that room is nothing new.
+ */
+static void
+test_calls_join_and_teardown(void)
+{
+    CallFx c = { 0 };
+    LcCallCarrier *carrier;
+    MockLivekit *livekit;
+    g_autoptr(GError) error = NULL;
+    g_autoptr(GError) busy = NULL;
+    g_autofree gchar *first = NULL;
+    g_autofree gchar *second = NULL;
+
+    call_fx_plain(&c, NULL);
+    carrier = LC_CALL_CARRIER(c.fx->bot);
+    livekit = mock_livekit_new(c.fx->server->mock, ROOM, BOT, BOT_DEVICE);
+    first = push_ring(c.fx, ROOM, ALICE, "ring", NAMES_BOT, 0);
+    PUMP_UNTIL(c.rings->len == 1);
+    /* The socket is nowhere: the media end says so, on its own time.
+     * Joining is what this looks at. */
+    lc_call_carrier_place(carrier, "call-1", ROOM, ALICE, TRUE, &error);
+    g_assert_no_error(error);
+    PUMP_UNTIL(call_told(&c, "call-1 ringing"));
+    g_assert_false(lc_call_carrier_join(carrier, "call-2", first, "/nowhere",
+                                        "word", &busy));
+    g_assert_error(busy, LC_CALL_CARRIER_ERROR, LC_CALL_CARRIER_ERROR_BUSY);
+    second = push_ring(c.fx, ROOM, ALICE, "ring", NAMES_BOT, 0);
+    pump_for(300);
+    g_assert_cmpuint(c.rings->len, ==, 1);
+
+    lc_channel_disconnect_async(LC_CHANNEL(c.fx->bot), NULL, NULL, NULL);
+    g_assert_true(call_told(&c, "call-1 left"));
+    pump_for(300);
+    mock_livekit_free(livekit);
+    call_fx_free(&c);
+}
+
+/* Both state events of a device in the call: the room's and the server's. */
+static void
+device_joins_call(
+    EncFx       *e,
+    MockLivekit *livekit,
+    const gchar *user,
+    const gchar *device
+){
+    g_autofree gchar *key = g_strdup_printf("_%s_%s_m.call", user, device);
+    g_autofree gchar *content = g_strdup_printf(
+        "{\"application\":\"m.call\",\"call_id\":\"\",\"scope\":\"m.room\","
+        "\"device_id\":\"%s\",\"expires\":14400000}", device);
+    g_autofree gchar *id = push_state(e->fx, E2EE_ROOM, user,
+                                      "org.matrix.msc3401.call.member", key,
+                                      content);
+
+    mock_livekit_has(livekit, user, device, TRUE);
+}
+
+/*
+ * The silent call: somebody comes in from a device nobody verified, and
+ * neither side has the other's key.  They are told, in the room, and when
+ * the device is verified the trouble is over.
+ */
+static void
+test_calls_unverified_device(void)
+{
+    EncFx *e = enc_fx_new_full(TRUE);
+    CallFx c = { 0 };
+    LcCallCarrier *carrier = LC_CALL_CARRIER(e->fx->bot);
+    MockLivekit *livekit = mock_livekit_new(e->fx->server->mock, E2EE_ROOM,
+                                            BOT, BOT_DEVICE);
+    g_autoptr(MatrixCryptoPolicy) policy = matrix_crypto_policy_new();
+    g_autoptr(GError) error = NULL;
+
+    c.fx = e->fx;
+    call_fx_watch(&c);
+    alice_other_device(e, "PHONE");
+    /* What an operator gets without setting anything. */
+    matrix_crypto_policy_set_share_keys_with(policy,
+                                             MATRIX_KEY_SHARE_VERIFIED);
+    matrix_crypto_machine_set_policy(bot_machine(e->fx), policy);
+
+    lc_call_carrier_place(carrier, "call-1", E2EE_ROOM, ALICE, TRUE, &error);
+    g_assert_no_error(error);
+    PUMP_UNTIL(call_told(&c, "call-1 ringing"));
+    device_joins_call(e, livekit, ALICE, "PHONE");
+    PUMP_UNTIL(call_told(&c, "call-1 answered"));
+    PUMP_UNTIL(call_told(&c, "call-1 trouble: "));
+    g_assert_nonnull(strstr(g_ptr_array_index(c.states, c.states->len - 1),
+                            "PHONE is not verified"));
+
+    bot_trust(e->fx, ALICE, "PHONE");
+    PUMP_UNTIL(g_strcmp0(g_ptr_array_index(c.states, c.states->len - 1),
+                         "call-1 trouble: ") == 0);
+
+    lc_call_carrier_leave(carrier, "call-1", "hung up");
+    g_assert_true(call_told(&c, "call-1 left: hung up"));
+    pump_for(300);
+    mock_livekit_free(livekit);
+    enc_fx_free(e);
+    call_fx_clear(&c);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -11547,6 +11932,13 @@ main(int argc, char *argv[])
     g_test_add_func("/mg-channel/tools/media-upload", test_tool_media_upload);
     g_test_add_func("/mg-channel/tools/paths", test_tool_paths);
     g_test_add_func("/mg-channel/tools/e2ee-media", test_tool_e2ee_media);
+    g_test_add_func("/mg-channel/calls/direct", test_calls_direct);
+    g_test_add_func("/mg-channel/calls/group", test_calls_group);
+    g_test_add_func("/mg-channel/calls/not-answered", test_calls_not_answered);
+    g_test_add_func("/mg-channel/calls/refused", test_calls_refused);
+    g_test_add_func("/mg-channel/calls/cannot-place", test_calls_cannot_place);
+    g_test_add_func("/mg-channel/calls/join-and-teardown", test_calls_join_and_teardown);
+    g_test_add_func("/mg-channel/calls/unverified-device", test_calls_unverified_device);
     g_test_add_func("/mg-channel/tools/loop-responsive",
                     test_tool_loop_responsive);
     g_test_add_func("/mg-channel/e2ee/reply-attachment-off-loop",

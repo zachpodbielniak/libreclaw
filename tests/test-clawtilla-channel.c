@@ -5005,6 +5005,229 @@ test_cancel_is_answered(void)
     g_free(probe.message);
 }
 
+/* ========================================================================= */
+/* Calls (VENTURE #1050)                                                     */
+/* ========================================================================= */
+
+/* A channel that carries calls, as far as the link can tell. */
+#define FAKE_TYPE_CARRIER (fake_carrier_get_type())
+G_DECLARE_FINAL_TYPE(FakeCarrier, fake_carrier, FAKE, CARRIER, GObject)
+
+struct _FakeCarrier {
+    GObject  parent_instance;
+    GString *asked;       /* one line each */
+    gboolean refuses;
+};
+
+static gboolean
+fake_carrier_join(LcCallCarrier *carrier, const gchar *call,
+                  const gchar *ring, const gchar *socket_path,
+                  const gchar *token, GError **error)
+{
+    FakeCarrier *self = FAKE_CARRIER(carrier);
+
+    if (self->refuses) {
+        g_set_error_literal(error, LC_CALL_CARRIER_ERROR,
+                            LC_CALL_CARRIER_ERROR_NO_RING,
+                            "it is not ringing any more");
+        return FALSE;
+    }
+    g_string_append_printf(self->asked, "join %s %s %s %s\n", call,
+                           ring != NULL ? ring : "-", token,
+                           g_str_has_suffix(socket_path, "agents.sock")
+                               ? "here" : "elsewhere");
+    return TRUE;
+}
+
+static gboolean
+fake_carrier_place(LcCallCarrier *carrier, const gchar *call,
+                   const gchar *room, const gchar *user, gboolean video,
+                   GError **error)
+{
+    (void)error;
+    g_string_append_printf(FAKE_CARRIER(carrier)->asked,
+                           "place %s %s %s %s\n", call,
+                           room != NULL ? room : "-",
+                           user != NULL ? user : "-",
+                           video ? "video" : "voice");
+    return TRUE;
+}
+
+static void
+fake_carrier_refuse(LcCallCarrier *carrier, const gchar *ring,
+                    const gchar *text)
+{
+    g_string_append_printf(FAKE_CARRIER(carrier)->asked, "refuse %s %s\n",
+                           ring, text);
+}
+
+static void
+fake_carrier_leave(LcCallCarrier *carrier, const gchar *call,
+                   const gchar *reason)
+{
+    g_string_append_printf(FAKE_CARRIER(carrier)->asked, "leave %s %s\n",
+                           call != NULL ? call : "all",
+                           reason != NULL ? reason : "-");
+}
+
+static void
+fake_carrier_iface_init(LcCallCarrierInterface *iface)
+{
+    iface->join = fake_carrier_join;
+    iface->place = fake_carrier_place;
+    iface->refuse = fake_carrier_refuse;
+    iface->leave = fake_carrier_leave;
+}
+
+G_DEFINE_FINAL_TYPE_WITH_CODE(
+    FakeCarrier, fake_carrier, G_TYPE_OBJECT,
+    G_IMPLEMENT_INTERFACE(LC_TYPE_CALL_CARRIER, fake_carrier_iface_init))
+
+static void
+fake_carrier_finalize(GObject *object)
+{
+    g_string_free(FAKE_CARRIER(object)->asked, TRUE);
+    G_OBJECT_CLASS(fake_carrier_parent_class)->finalize(object);
+}
+
+static void
+fake_carrier_class_init(FakeCarrierClass *klass)
+{
+    G_OBJECT_CLASS(klass)->finalize = fake_carrier_finalize;
+}
+
+static void
+fake_carrier_init(FakeCarrier *self)
+{
+    self->asked = g_string_new(NULL);
+}
+
+static gboolean
+carrier_left(gpointer data)
+{
+    return strstr(FAKE_CARRIER(data)->asked->str, "leave c2") != NULL;
+}
+
+static gboolean
+something_to_read(gpointer data)
+{
+    return have_connection(data);
+}
+
+/* The daemon's requests reach the carrier as they were made, and what the
+ * carrier says reaches the daemon. */
+static void
+test_calls_over_the_link(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(LcClawtillaChannel) channel = NULL;
+    g_autoptr(FakeCarrier) carrier = g_object_new(FAKE_TYPE_CARRIER, NULL);
+    g_autoptr(JsonObject) hello = NULL;
+    g_autoptr(JsonObject) ring = json_object_new();
+    g_autoptr(JsonObject) told = NULL;
+    g_autoptr(JsonObject) state = NULL;
+    g_autoptr(JsonObject) failed = NULL;
+    g_autofree gchar *kind = NULL;
+    g_autofree gchar *state_kind = NULL;
+    g_autofree gchar *failed_kind = NULL;
+    JsonObject *payload;
+
+    fixture_setup(&fixture);
+    channel = lc_clawtilla_channel_new(fixture.socket_path, "chief");
+    lc_clawtilla_channel_set_call_carrier(channel, LC_CALL_CARRIER(carrier));
+    lc_channel_connect_async(LC_CHANNEL(channel), NULL, NULL, NULL);
+    g_assert_true(pump_until(have_connection, &fixture, 2000));
+    hello = read_frame(&fixture, NULL);
+    g_assert_true(hello_has_feature(hello, "calls"));
+    /* The daemon that knew of any call is gone. */
+    g_assert_cmpstr(carrier->asked->str, ==,
+                    "leave all the connection to clawtilla was lost\n");
+    g_string_truncate(carrier->asked, 0);
+
+    write_frame(&fixture, "{\"v\":1,\"kind\":\"call.join\",\"payload\":"
+                "{\"call\":\"c1\",\"ring\":\"$r\",\"token\":\"word\"}}");
+    write_frame(&fixture, "{\"v\":1,\"kind\":\"call.place\",\"payload\":"
+                "{\"call\":\"c2\",\"user\":\"@bob:x\",\"video\":true}}");
+    write_frame(&fixture, "{\"v\":1,\"kind\":\"call.place\",\"payload\":"
+                "{\"call\":\"c3\",\"room\":\"!r:x\"}}");
+    write_frame(&fixture, "{\"v\":1,\"kind\":\"call.refuse\",\"payload\":"
+                "{\"ring\":\"$q\",\"text\":\"busy\"}}");
+    /* With no call named it would be all of them: nothing. */
+    write_frame(&fixture, "{\"v\":1,\"kind\":\"call.leave\",\"payload\":"
+                "{\"reason\":\"oops\"}}");
+    write_frame(&fixture, "{\"v\":1,\"kind\":\"call.leave\",\"payload\":"
+                "{\"call\":\"c2\",\"reason\":\"hung up\"}}");
+    g_assert_true(pump_until(carrier_left, carrier, 2000));
+    g_assert_cmpstr(carrier->asked->str, ==,
+                    "join c1 $r word here\n"
+                    "place c2 - @bob:x video\n"
+                    "place c3 !r:x - voice\n"
+                    "refuse $q busy\n"
+                    "leave c2 hung up\n");
+
+    json_object_set_string_member(ring, "ring", "$new");
+    lc_call_carrier_emit_ring(LC_CALL_CARRIER(carrier), ring);
+    g_assert_true(pump_until(something_to_read, &fixture, 2000));
+    told = read_frame(&fixture, &kind);
+    g_assert_cmpstr(kind, ==, "call.ring");
+    g_assert_cmpstr(json_object_get_string_member(
+        json_object_get_object_member(told, "payload"), "ring"), ==, "$new");
+
+    lc_call_carrier_emit_state(LC_CALL_CARRIER(carrier), "c1", "joined", NULL);
+    g_assert_true(pump_until(something_to_read, &fixture, 2000));
+    state = read_frame(&fixture, &state_kind);
+    g_assert_cmpstr(state_kind, ==, "call.state");
+    payload = json_object_get_object_member(state, "payload");
+    g_assert_cmpstr(json_object_get_string_member(payload, "call"), ==, "c1");
+    g_assert_cmpstr(json_object_get_string_member(payload, "state"), ==,
+                    "joined");
+
+    /* What cannot be done is a call that is over, with the reason. */
+    carrier->refuses = TRUE;
+    write_frame(&fixture, "{\"v\":1,\"kind\":\"call.join\",\"payload\":"
+                "{\"call\":\"c9\",\"ring\":\"$old\",\"token\":\"word\"}}");
+    g_assert_true(pump_until(something_to_read, &fixture, 2000));
+    failed = read_frame(&fixture, &failed_kind);
+    g_assert_cmpstr(failed_kind, ==, "call.state");
+    payload = json_object_get_object_member(failed, "payload");
+    g_assert_cmpstr(json_object_get_string_member(payload, "call"), ==, "c9");
+    g_assert_cmpstr(json_object_get_string_member(payload, "state"), ==,
+                    "left");
+    g_assert_cmpstr(json_object_get_string_member(payload, "reason"), ==,
+                    "it is not ringing any more");
+    fixture_teardown(&fixture);
+}
+
+/* An agent whose channels carry none does not say it does, and answers. */
+static void
+test_calls_without_a_carrier(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(LcClawtillaChannel) channel = NULL;
+    g_autoptr(JsonObject) hello = NULL;
+    g_autoptr(JsonObject) answer = NULL;
+    g_autofree gchar *kind = NULL;
+    JsonObject *payload;
+
+    fixture_setup(&fixture);
+    channel = lc_clawtilla_channel_new(fixture.socket_path, "chief");
+    lc_channel_connect_async(LC_CHANNEL(channel), NULL, NULL, NULL);
+    g_assert_true(pump_until(have_connection, &fixture, 2000));
+    hello = read_frame(&fixture, NULL);
+    g_assert_false(hello_has_feature(hello, "calls"));
+    write_frame(&fixture, "{\"v\":1,\"kind\":\"call.place\",\"payload\":"
+                "{\"call\":\"c1\",\"user\":\"@bob:x\"}}");
+    g_assert_true(pump_until(something_to_read, &fixture, 2000));
+    answer = read_frame(&fixture, &kind);
+    g_assert_cmpstr(kind, ==, "call.state");
+    payload = json_object_get_object_member(answer, "payload");
+    g_assert_cmpstr(json_object_get_string_member(payload, "state"), ==,
+                    "left");
+    g_assert_nonnull(strstr(json_object_get_string_member(payload, "reason"),
+                            "no channel that carries calls"));
+    fixture_teardown(&fixture);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -5111,6 +5334,10 @@ main(int argc, char *argv[])
                     test_matrix_verify_secrets_wiped);
     g_test_add_func("/clawtilla-channel/frame-cap-bounds-the-buffer",
                     test_frame_cap_bounds_the_buffer);
+    g_test_add_func("/clawtilla-channel/calls/over-the-link",
+                    test_calls_over_the_link);
+    g_test_add_func("/clawtilla-channel/calls/without-a-carrier",
+                    test_calls_without_a_carrier);
     g_test_add_func("/clawtilla-channel/matrix-tool/answered",
                     test_matrix_tool_is_answered);
     g_test_add_func("/clawtilla-channel/connect/timeout-is-not-an-idle-timeout",

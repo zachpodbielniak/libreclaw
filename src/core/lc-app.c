@@ -5544,6 +5544,14 @@ lc_app_run(LcApp *self)
                         break;
                     }
                 }
+                /* The same for calls (VENTURE #1050): "calls". */
+                for (l = channels; l != NULL; l = l->next) {
+                    if (LC_IS_CALL_CARRIER(l->data)) {
+                        lc_clawtilla_channel_set_call_carrier(
+                            clawtilla, LC_CALL_CARRIER(l->data));
+                        break;
+                    }
+                }
             }
 
             /* chat.session_fork too, with a weak reference of its own */

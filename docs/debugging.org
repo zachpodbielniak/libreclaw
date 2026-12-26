@@ -344,6 +344,17 @@ The other reasons are =it is over 3750 kB=, =it is not a PNG, JPEG, GIF or WebP 
 
 A daemon that asked for a reply as it is written (=deltas: true=) and got only the =chat.message_out= is talking to a CLI that does not stream, or to one that wrote the whole reply as one message.  Claude Code is started with =--include-partial-messages= for such a turn; look for it on the running process's command line.  Without it the message did not ask, or the agent is older than 0.49.0 and its =control.hello= does not list =reply_deltas=.
 
+** A Matrix Call That Does Not Work (Since 0.50.0)
+Every step of a call is one log line, =matrix-glib: call ID: STATE=, and what went wrong is also said in the room.
+
+| What you see | Why | What to do |
+|--------------+-----+------------|
+| It rings and nothing happens; no log line | The ring is not the agent's: a group ring that does not name it, a sender it does not answer, or a client that sends its ring unencrypted into an encrypted room | See the table in [[file:matrix-glib-channel.org::*Calls (since 0.50.0)][Calls]] |
+| =left: the call could not be joined: ...= | The homeserver offers no LiveKit service, or it refused | The rest of the line is the server's reason. Ask it: =curl https://HOMESERVER/.well-known/matrix/client= should list =org.matrix.msc4143.rtc_foci= |
+| =trouble: ... device X is not verified with this agent= | The call's keys go only to verified devices | Verify the device; the call goes on by itself |
+| It connects, then ends after a minute | Nobody the agent listens to was in the call | Check =allowed_users= and the room's rules |
+| =left: ...= about the connection to clawtilla | clawtilla ended the call or refused its token | Look at the daemon's log for the same call |
+
 ** A Request Refused at a Redirect (Since 0.30.0)
 libreclaw never sends a credential across an HTTP redirect.  Every request that carries one --- Matrix (access token), the bridge client's WebSocket upgrade (bearer), the OpenAI-compatible STT and HTTP TTS providers (bearer, when configured), ElevenLabs (=xi-api-key=), =liblc-client= and =libreclaw-bridge-mcp= (API key) --- refuses to follow a 3xx, and the refusal is an error rather than a body read as the answer:
 

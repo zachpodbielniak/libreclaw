@@ -48,6 +48,7 @@
 
 #include "channel/lc-device-verifier.h"
 #include "channel/lc-matrix-tools.h"
+#include "channel/lc-call-carrier.h"
 
 G_BEGIN_DECLS
 
@@ -679,6 +680,24 @@ lc_clawtilla_channel_set_verify_func(LcClawtillaChannel    *self,
 void
 lc_clawtilla_channel_set_matrix_tools(LcClawtillaChannel *self,
                                       LcMatrixTools      *tools);
+
+/**
+ * lc_clawtilla_channel_set_call_carrier:
+ * @self: an #LcClawtillaChannel
+ * @carrier: (nullable): the channel the agent can be called through, or
+ *   %NULL for none
+ *
+ * Installs what carries calls (VENTURE #1050), held weakly.  With one set
+ * the `control.hello` lists the "calls" feature, its rings and states go to
+ * the daemon as `call.ring` and `call.state`, and the daemon's `call.join`,
+ * `call.place`, `call.refuse` and `call.leave` go to it (docs/bridge.org,
+ * "Calls").  Set it before connecting.
+ *
+ * Since: 0.50.0
+ */
+void
+lc_clawtilla_channel_set_call_carrier(LcClawtillaChannel *self,
+                                      LcCallCarrier      *carrier);
 
 /**
  * lc_clawtilla_channel_send_verification:

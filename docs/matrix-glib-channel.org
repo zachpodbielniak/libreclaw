@@ -8,7 +8,7 @@
 
 * Summary
 
-- A second implementation of the "matrix" channel, on [[https://git-ssh.podbielniak.com/zachpodbielniak/matrix-glib][matrix-glib]] v0.21.0 (=deps/matrix-glib=, acde110), beside the libsoup channel (=src/channel/lc-matrix-channel.c=) until it reaches parity. It reads and writes *encrypted rooms*.
+- A second implementation of the "matrix" channel, on [[https://git-ssh.podbielniak.com/zachpodbielniak/matrix-glib][matrix-glib]] v0.24.1 (=deps/matrix-glib=), beside the libsoup channel (=src/channel/lc-matrix-channel.c=) until it reaches parity. It reads and writes *encrypted rooms*.
 - Opt-in at build time: =make MATRIX_GLIB=1=. A default build is unchanged and does not need the submodule.
 - It exists *only in the =libreclaw= executable*. liblc --- what clawtilla's daemon and cmacs link --- never contains it and never references matrix-glib, so neither pulls in SQLCipher (decision 0b6f1393, [[file:design/sqlcipher-sqlite.org][design/sqlcipher-sqlite.org]], option 3).
 - Chosen per agent by =channels.matrix.encryption: true= or =channels.matrix.backend: matrix-glib=. Every other key keeps its meaning, so clawtilla's renderer needs no change for the swap.
@@ -23,13 +23,13 @@ make MATRIX_GLIB=1 test       # adds tests/matrix/*.c and the link-order check
 make link-order-check MATRIX_GLIB=1
 #+end_src
 
-Fedora packages, beyond libreclaw's own: =sqlcipher-devel=, =libsecret-devel=, =openssl-devel= and =cargo= (matrix-glib's vodozemac shim is Rust; its crates come from crates.io unless matrix-glib's =make vendor= has populated =crypto-shim/vendor=). matrix-glib is built with =GIR=0 RTC=0=: the channel needs neither introspection nor MatrixRTC.
+Fedora packages, beyond libreclaw's own: =sqlcipher-devel=, =libsecret-devel=, =openssl-devel= and =cargo= (matrix-glib's vodozemac shim is Rust; its crates come from crates.io unless matrix-glib's =make vendor= has populated =crypto-shim/vendor=). Calls (since 0.50.0) add =gstreamer1-devel=, =gstreamer1-plugins-base-devel= and =gstreamer1-plugins-bad-free-devel=; the build names what is missing before it compiles anything. To run, a call needs =libnice-gstreamer1=, =gstreamer1-plugins-good= and =gstreamer1-plugins-bad-free=. matrix-glib is built with =GIR=0=: MatrixRTC is in, introspection is not needed.
 
 What =MATRIX_GLIB=1= changes, and nothing else. There is one build layout for all of libreclaw's Matrix code with end-to-end encryption --- this channel (#472) and the per-agent crypto state it opens (#473, [[file:matrix-crypto-state.org][matrix-crypto-state.org]]):
 
 | Piece | Where |
 |-------+-------|
-| =deps/matrix-glib= | one submodule; built by one grouped make rule (=deps= and =libmatrix-glib-1.0.a=, =GIR=0 RTC=0=), which also makes its orm-glib (SQLCipher) and =libmvz.a=. The rule depends on =deps/matrix-glib/build/.libreclaw-source-stamp=: matrix-glib's, orm-glib's and vodozemac's HEAD and a hash of their uncommitted changes, recomputed every build and rewritten only when it differs. A moved gitlink (a pin bump, a checkout, a bisect) therefore removes the three archives and rebuilds them, though =make clean= leaves =deps/= alone (VENTURE #601; before it, an existing tree linked the old matrix-glib in silence). =tests/test-matrix-glib-rebuild.sh= drives the rule against a stand-in repository |
+| =deps/matrix-glib= | one submodule; built by one grouped make rule (=deps= and =libmatrix-glib-1.0.a=, =GIR=0=), which also makes its orm-glib (SQLCipher) and =libmvz.a=. The rule depends on =deps/matrix-glib/build/.libreclaw-source-stamp=: matrix-glib's, orm-glib's and vodozemac's HEAD and a hash of their uncommitted changes, recomputed every build and rewritten only when it differs. A moved gitlink (a pin bump, a checkout, a bisect) therefore removes the three archives and rebuilds them, though =make clean= leaves =deps/= alone (VENTURE #601; before it, an existing tree linked the old matrix-glib in silence). =tests/test-matrix-glib-rebuild.sh= drives the rule against a stand-in repository |
 | =build/release/liblc-matrix-1.0.a= | one archive: every =src/matrix/*.c= (the channel, the crypto state, the secret store, their helpers); never part of =LIB_SOURCES=, the GIR or the installed headers |
 | =obj/matrix/lc-sqlite-database-sqlcipher.o= | =src/db/lc-sqlite-database.c= compiled again against =/usr/include/sqlcipher/sqlite3.h= with =-DSQLITE_HAS_CODEC= (=MATRIX_SQLCIPHER_CFLAGS=). A loose object on the link line, not an archive member, so it always replaces liblc's copy |
 | =MATRIX_GLIB_CFLAGS= | matrix-glib's, its build directory's and its orm-glib's headers, plain =-I=, plus =-DLC_HAVE_MATRIX_GLIB=; only =src/matrix/=, =clients/cli/main.c= and =tests/matrix/= get them. The suites add =MATRIX_TEST_CFLAGS= (matrix-glib's =tests/= mocks, =MATRIX_COMPILATION=) |
@@ -203,6 +203,30 @@ and so is every attachment sent with it.  A reply to anything else keeps the pla
 *The libsoup channel* does none of this: it answers a thread message with a plain =m.in_reply_to= in the main timeline.
 
 Tests: =/mg-channel/thread/inbound= (the root recorded apart from the anchor, no quote for a fallback, a real reply in the thread quoted, =thread_sessions= keying the session), =/mg-channel/thread/require-mention= (an unaddressed thread message dropped, an addressed one answered without its fallback quoted), =/mg-channel/thread/outbound= (the words and an attachment in the thread, a non-thread reply unchanged) and =/mg-channel/e2ee/thread= (a decrypted thread message's root, and the answer's relation in the clear beside the ciphertext).
+
+** Calls (since 0.50.0)
+
+The agent can be called, by voice or video, from any client that speaks MatrixRTC with LiveKit (Element Call, lattice). This channel joins the call and passes sound and pictures on to clawtilla; see [[file:bridge.org::*Calls (the clawtilla channel, since 0.50.0)][Calls]] in the bridge documentation for the frames. Without clawtilla on the other end a ring is ignored.
+
+*Which rings are the agent's.* The same rules as for a message, and a few of its own:
+
+| Ring | Answered |
+|------+----------|
+| In a direct chat, from somebody the agent answers | yes |
+| In a group, naming the agent in =m.mentions= | yes |
+| In a group, naming the whole room or nobody | no |
+| From one of =bot_users= | never: two agents on the telephone have nobody to end it |
+| In a room the agent made, from somebody it did not invite | no |
+| Sent in the clear into an encrypted room | no |
+| Of kind =notification=, or older than its own lifetime | no |
+
+*Who is heard.* Only the people the agent would answer in that room. Everybody else in the call is not passed on, and does not count as company: the agent leaves 10 seconds after the last person it listens to has gone, and after a minute if nobody ever came. A ring it placed stops after 45 seconds.
+
+*Verified devices.* A call has keys of its own, and they go only to devices =encryption_share= allows: by default, verified ones. With an unverified device the call connects and is silent both ways. The agent notices after 4 seconds, says so in the room, naming the device, and reports it as =trouble=. Verify the device ([[*Device verification (VENTURE #595)][Device verification]]) and the call goes on by itself.
+
+*What it shows.* In a video call the agent sends its face as its camera, and its screen as a screen share, whenever clawtilla sends those pictures. In a voice call it sends sound only.
+
+*Code.* =lc-matrix-glib-calls.c= decides which rings count and keeps the calls; =lc-matrix-call.c= is one call; =lc-matrix-call-media.c= is its connection to clawtilla. Tests: =tests/matrix/test-matrix-calls.c= (the media connection, the GStreamer ends, a call against a stand-in LiveKit server) and =/mg-channel/calls/*= in =test-matrix-glib-channel.c= (which rings count, refusing, placing, unverified devices).
 
 ** Outbound
 

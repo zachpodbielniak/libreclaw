@@ -61,6 +61,7 @@ PUBLIC_HEADERS = \
 	$(SRCDIR)/channel/lc-matrix-backend.h \
 	$(SRCDIR)/channel/lc-device-verifier.h \
 	$(SRCDIR)/channel/lc-matrix-tools.h \
+	$(SRCDIR)/channel/lc-call-carrier.h \
 	$(SRCDIR)/channel/lc-local-channel.h \
 	$(SRCDIR)/channel/lc-cmacs-channel.h \
 	$(SRCDIR)/channel/lc-clawtilla-channel.h \
@@ -160,6 +161,7 @@ LIB_SOURCES = \
 	$(SRCDIR)/channel/lc-matrix-backend.c \
 	$(SRCDIR)/channel/lc-device-verifier.c \
 	$(SRCDIR)/channel/lc-matrix-tools.c \
+	$(SRCDIR)/channel/lc-call-carrier.c \
 	$(SRCDIR)/channel/lc-local-channel.c \
 	$(SRCDIR)/channel/lc-cmacs-channel.c \
 	$(SRCDIR)/channel/lc-clawtilla-channel.c \
@@ -269,7 +271,10 @@ MATRIX_SOURCES = \
 	$(SRCDIR)/matrix/lc-matrix-secret-store-file.c \
 	$(SRCDIR)/matrix/lc-matrix-crypto-state.c \
 	$(SRCDIR)/matrix/lc-matrix-glib-channel.c \
-	$(SRCDIR)/matrix/lc-matrix-glib-tools.c
+	$(SRCDIR)/matrix/lc-matrix-glib-tools.c \
+	$(SRCDIR)/matrix/lc-matrix-call-media.c \
+	$(SRCDIR)/matrix/lc-matrix-call.c \
+	$(SRCDIR)/matrix/lc-matrix-glib-calls.c
 MATRIX_OBJECTS = $(patsubst $(SRCDIR)/%.c,$(OBJDIR)/%.o,$(MATRIX_SOURCES))
 
 # lc-sqlite-database.c compiled a second time against SQLCipher's header,
@@ -730,18 +735,25 @@ $(MATRIX_GLIB_STAMP): matrix-glib-stamp-force
 
 # matrix-glib and what it links (orm-glib with SQLCipher, the vodozemac
 # shim), built by one recipe: a grouped target, so -j never runs it twice.
-# No GIR, no MatrixRTC: the channel needs neither.  The `rm` is what makes
+# No GIR; MatrixRTC because an agent can be called (VENTURE #1050).  The `rm` is what makes
 # a changed stamp a rebuild: see MATRIX_GLIB_STAMP above.
-$(MATRIX_GLIB_STATIC) $(MATRIX_ORM_GLIB_STATIC) $(MATRIX_MVZ_STATIC) &: $(MATRIX_GLIB_STAMP)
+$(MATRIX_GLIB_STATIC) $(MATRIX_RTC_STATIC) $(MATRIX_ORM_GLIB_STATIC) $(MATRIX_MVZ_STATIC) &: $(MATRIX_GLIB_STAMP)
 	@if [ ! -f $(MATRIX_GLIB_DIR)/Makefile ] || [ ! -f $(MATRIX_ORM_GLIB_DIR)/Makefile ]; then \
 	    echo "MATRIX_GLIB=1 needs $(MATRIX_GLIB_DIR) and its submodules:" \
 	         "git submodule update --init --recursive $(MATRIX_GLIB_DIR)" >&2; \
 	    exit 1; \
 	fi
+	@missing=""; for p in $(MATRIX_RTC_PKG_DEPS); do pkg-config --exists $$p || missing="$$missing $$p"; done; \
+	if [ -n "$$missing" ]; then \
+	    echo "MATRIX_GLIB=1 needs these pkg-config packages for calls:$$missing" >&2; \
+	    echo "Fedora: gstreamer1-devel gstreamer1-plugins-base-devel gstreamer1-plugins-bad-free-devel" >&2; \
+	    exit 1; \
+	fi
 	@echo "Building bundled matrix-glib..."
-	rm -f $(MATRIX_GLIB_STATIC) $(MATRIX_ORM_GLIB_STATIC) $(MATRIX_MVZ_STATIC)
+	rm -f $(MATRIX_GLIB_STATIC) $(MATRIX_RTC_STATIC) $(MATRIX_ORM_GLIB_STATIC) $(MATRIX_MVZ_STATIC)
 	$(MAKE) --no-print-directory -C $(MATRIX_GLIB_DIR) $(MATRIX_GLIB_MAKEVARS) \
-		deps build/release/libmatrix-glib-1.0.a
+		deps build/release/libmatrix-glib-1.0.a \
+		build/release/libmatrix-glib-rtc-1.0.a
 
 # The matrix objects see matrix-glib's headers; nothing else does.
 # liblc is order-only: it brings lc-version.h and every other bundled
@@ -764,14 +776,14 @@ $(MATRIX_LIB_STATIC): $(MATRIX_OBJECTS) | $(OUTDIR)
 # Everything MATRIX_LINK names, as prerequisites: a rebuilt archive
 # relinks the executable and the suites (the rules.mk rule's reasoning).
 MATRIX_LINK_DEPS = $(MATRIX_SQLITE_OBJECT) $(MATRIX_LIB_STATIC) $(LIB_STATIC) \
-                   $(MATRIX_GLIB_STATIC) $(MATRIX_ORM_GLIB_STATIC) $(MATRIX_MVZ_STATIC) \
+                   $(MATRIX_RTC_STATIC) $(MATRIX_GLIB_STATIC) $(MATRIX_ORM_GLIB_STATIC) $(MATRIX_MVZ_STATIC) \
                    $(AI_GLIB_STATIC) $(YAML_GLIB_STATIC) $(PODOMATION_STATIC) \
                    $(LR_CRISPY_STATIC) $(MCP_GLIB_STATIC) $(HTMX_GLIB_STATIC)
 
 # The suites of the matrix code link exactly what the executable links
 # (MATRIX_LINK, SQLCipher as the process's SQLite) and also see
 # matrix-glib's test mocks and private headers (MATRIX_TEST_CFLAGS).
-$(MATRIX_TEST_BINARIES): $(OUTDIR)/tests/%: $(TESTDIR)/matrix/%.c $(MATRIX_LINK_DEPS) | $(OUTDIR)/tests
+$(MATRIX_TEST_BINARIES): $(OUTDIR)/tests/%: $(TESTDIR)/matrix/%.c $(TESTDIR)/matrix/mock-livekit.c $(MATRIX_LINK_DEPS) | $(OUTDIR)/tests
 	$(CC) $(CFLAGS) $(MATRIX_GLIB_CFLAGS) $(MATRIX_TEST_CFLAGS) \
 		-I$(SRCDIR) -DBUILD_OUTDIR='"$(OUTDIR)"' \
 		$< $(MATRIX_SQLITE_OBJECT) -o $@ $(MATRIX_LINK)

@@ -17,6 +17,7 @@
 
 #pragma once
 
+#include "channel/lc-call-carrier.h"
 #include "matrix/lc-matrix-glib-channel.h"
 
 G_BEGIN_DECLS
@@ -78,6 +79,64 @@ gboolean
 lc_matrix_glib_channel_room_says_direct(
     MatrixRoom  *room,
     const gchar *own_user_id
+);
+
+/*
+ * lc_matrix_tools_existing_dm:
+ *
+ * The joined direct chat with @user_id, an encrypted one before a plain
+ * one; NULL when there is none.  Transfer none; no I/O.
+ */
+MatrixRoom *
+lc_matrix_tools_existing_dm(
+    MatrixClient *client,
+    const gchar  *user_id
+);
+
+/* The machine that holds the agent's keys; NULL without encryption. */
+MatrixCryptoMachine *
+lc_matrix_glib_channel_get_machine(LcMatrixGlibChannel *self);
+
+/*
+ * lc_matrix_glib_channel_may_speak:
+ *
+ * Whether what @user_id says aloud in @room may reach the agent: the
+ * same rule as for what they write there (channels.matrix.rooms, a room
+ * the agent created), except that `bot_users` are never heard: nothing
+ * counts two agents' turns in a call.
+ */
+gboolean
+lc_matrix_glib_channel_may_speak(
+    LcMatrixGlibChannel *self,
+    MatrixRoom          *room,
+    const gchar         *user_id
+);
+
+/*
+ * lc_matrix_glib_channel_carrier_iface_init:
+ *
+ * Fills in #LcCallCarrierInterface for the channel
+ * (lc-matrix-glib-calls.c).
+ */
+void
+lc_matrix_glib_channel_carrier_iface_init(LcCallCarrierInterface *iface);
+
+/*
+ * lc_matrix_glib_channel_call_event:
+ * @event: a call notification, decrypted, from a sender who may command
+ *   the agent in @room
+ * @named: whether it names the agent, and not only the whole room
+ * @trusted: whether the sender is known to be who the event says
+ *
+ * Reports a ring that is for the agent.
+ */
+void
+lc_matrix_glib_channel_call_event(
+    LcMatrixGlibChannel *self,
+    MatrixRoom          *room,
+    MatrixEvent         *event,
+    gboolean             named,
+    gboolean             trusted
 );
 
 /*

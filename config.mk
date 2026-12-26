@@ -6,7 +6,7 @@
 # Project information
 PROJECT_NAME = libreclaw
 VERSION_MAJOR = 0
-VERSION_MINOR = 49
+VERSION_MINOR = 50
 VERSION_MICRO = 0
 VERSION = $(VERSION_MAJOR).$(VERSION_MINOR).$(VERSION_MICRO)
 
@@ -275,7 +275,8 @@ LDFLAGS = $(LDFLAGS_SAN) $(AI_GLIB_LIBS) $(YAML_GLIB_LIBS) $(PODOMATION_LIBS) $(
 # clawtilla and cmacs, which link liblc, never pull matrix-glib, orm-glib,
 # the vodozemac shim or SQLCipher in (tests/test-embedded-no-matrix-glib.sh).
 #
-# Fedora: sqlcipher-devel libsecret-devel openssl-devel cargo (matrix-glib's
+# Fedora: sqlcipher-devel libsecret-devel openssl-devel
+# gstreamer1-plugins-bad-free-devel (calls) and cargo (matrix-glib's
 # vodozemac shim is Rust; its crates come from crates.io unless matrix-glib
 # has run `make vendor`).
 # ---------------------------------------------------------------------------
@@ -283,6 +284,16 @@ MATRIX_GLIB ?= 0
 MATRIX_GLIB_DIR       ?= deps/matrix-glib
 MATRIX_GLIB_OUTDIR     = $(MATRIX_GLIB_DIR)/build/release
 MATRIX_GLIB_STATIC     = $(MATRIX_GLIB_OUTDIR)/libmatrix-glib-1.0.a
+
+# MatrixRTC, matrix-glib's library of its own for calls (VENTURE #1050),
+# and what it and src/matrix/lc-matrix-call*.c need of the system: the
+# GStreamer libraries matrix-glib's config.mk lists (RTC_PKG_DEPS), and
+# gstreamer-audio for our resampler.  Fedora: gstreamer1-devel
+# gstreamer1-plugins-base-devel gstreamer1-plugins-bad-free-devel.
+MATRIX_RTC_STATIC      = $(MATRIX_GLIB_OUTDIR)/libmatrix-glib-rtc-1.0.a
+MATRIX_RTC_PKG_DEPS    = gstreamer-1.0 gstreamer-base-1.0 gstreamer-app-1.0 \
+                         gstreamer-audio-1.0 gstreamer-rtp-1.0 \
+                         gstreamer-sdp-1.0 gstreamer-webrtc-1.0
 
 # matrix-glib's own vendored orm-glib (one copy per process) and the
 # vodozemac shim, named as matrix-glib's config.mk names them.  orm-glib
@@ -293,16 +304,19 @@ MATRIX_ORM_GLIB_API    = $(shell sed -n 's/^VERSION_MAJOR *:= *//p' $(MATRIX_ORM
 MATRIX_ORM_GLIB_STATIC = $(MATRIX_ORM_GLIB_DIR)/build/release/liborm-glib-$(MATRIX_ORM_GLIB_API).a
 MATRIX_MVZ_STATIC      = $(MATRIX_GLIB_DIR)/build/cargo/release/libmvz.a
 
-# matrix-glib is always a release build without GIR or MatrixRTC here:
-# only the core library is linked, and only into one executable.
-MATRIX_GLIB_MAKEVARS   = GIR=0 RTC=0 DEBUG=0 ASAN=0 UBSAN=0
+# matrix-glib is always a release build without GIR here: its two static
+# libraries are linked, and only into one executable.  RTC=1 rather than
+# matrix-glib's own detection: an agent that cannot take a call because a
+# -devel package was missing is a build that should have failed.
+MATRIX_GLIB_MAKEVARS   = GIR=0 RTC=1 DEBUG=0 ASAN=0 UBSAN=0
 
 # Headers for src/matrix/, clients/cli/main.c and tests/matrix/ only, never
 # the global CFLAGS.  Plain -I, not -isystem: matrix-glib is ours, and its
 # headers get the same warnings as everything else (zero of them).
 MATRIX_GLIB_CFLAGS     = -I$(MATRIX_GLIB_DIR)/src -I$(MATRIX_GLIB_OUTDIR) \
                          -I$(MATRIX_ORM_GLIB_DIR)/src \
-                         $(shell pkg-config --cflags libcrypto 2>/dev/null) \
+                         -I$(MATRIX_GLIB_DIR)/src/rtc \
+                         $(shell pkg-config --cflags libcrypto $(MATRIX_RTC_PKG_DEPS) 2>/dev/null) \
                          -DLC_HAVE_MATRIX_GLIB
 
 # The matrix suites also see matrix-glib's test mocks (its tests/mock-*.c
@@ -334,14 +348,16 @@ MATRIX_MVZ_NATIVE_LIBS = -lgcc_s -lutil -lrt -lpthread -lm -ldl -lc
 MATRIX_LIB_NAME        = liblc-matrix-1.0
 MATRIX_PKG_DEPS        = $(filter-out sqlite3,$(PKG_DEPS)) libsecret-1
 MATRIX_PKG_LIBS        = $(shell pkg-config --libs $(MATRIX_PKG_DEPS) 2>/dev/null)
+MATRIX_RTC_PKG_LIBS    = $(shell pkg-config --libs $(MATRIX_RTC_PKG_DEPS) 2>/dev/null)
 MATRIX_SQLCIPHER_LIBS  = $(shell pkg-config --libs sqlcipher libcrypto 2>/dev/null)
 MATRIX_LINK            = -Wl,--start-group $(MATRIX_LIB_STATIC) $(LIB_STATIC) \
-                         $(MATRIX_GLIB_STATIC) $(MATRIX_ORM_GLIB_STATIC) $(MATRIX_MVZ_STATIC) \
+                         $(MATRIX_RTC_STATIC) $(MATRIX_GLIB_STATIC) \
+                         $(MATRIX_ORM_GLIB_STATIC) $(MATRIX_MVZ_STATIC) \
                          -Wl,--end-group \
                          $(MATRIX_SQLCIPHER_LIBS) $(PODOMATION_HOST_LIBS) \
                          $(LDFLAGS_SAN) $(AI_GLIB_LIBS) $(YAML_GLIB_LIBS) \
                          $(PODOMATION_LIBS) $(MCP_GLIB_LIBS) $(HTMX_GLIB_LIBS) \
-                         $(MATRIX_PKG_LIBS) $(EXECINFO_LIBS) -lm \
+                         $(MATRIX_PKG_LIBS) $(MATRIX_RTC_PKG_LIBS) $(EXECINFO_LIBS) -lm \
                          $(MATRIX_MVZ_NATIVE_LIBS)
 
 # Append OTEL flag after CFLAGS is fully defined (ifeq before = would be overwritten)

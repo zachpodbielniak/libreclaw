@@ -153,6 +153,7 @@ struct _LcClawtillaChannel {
     /* What answers matrix.tool (Since 0.44.0, VENTURE #735): the Matrix
      * channel, held weakly -- the channel manager owns it. */
     GWeakRef                   matrix_tools;
+    GWeakRef                   call_carrier;
 };
 
 static void lc_clawtilla_channel_iface_init(LcChannelInterface *iface);
@@ -808,6 +809,23 @@ send_hello(LcClawtillaChannel *self, GTask *task, GError **error)
 
             if (tools != NULL)
                 json_array_add_string_element(features, "matrix_tools");
+        }
+
+        /*
+         * "calls": it reports rings, and joins, places and leaves calls
+         * (Since 0.50.0, VENTURE #1050).
+         *
+         * A daemon that is met anew knows of no call: whatever was going
+         * on ended with the connection before this one.
+         */
+        {
+            g_autoptr(GObject) carrier = g_weak_ref_get(&self->call_carrier);
+
+            if (carrier != NULL) {
+                json_array_add_string_element(features, "calls");
+                lc_call_carrier_leave(LC_CALL_CARRIER(carrier), NULL,
+                                      "the connection to clawtilla was lost");
+            }
         }
         json_object_set_array_member(payload, "features", features);
     }
@@ -2007,6 +2025,101 @@ handle_matrix_tool(LcClawtillaChannel  *self,
                                on_matrix_tool_done, call);
 }
 
+/* ── call.*: being called, and calling (Since 0.50.0) ─────────── */
+
+/* A frame about a call, best effort: a daemon that is not there has no
+ * call either. */
+static void
+send_call_frame(LcClawtillaChannel *self,
+                LcBridgeFrameKind   kind,
+                JsonObject         *payload)
+{
+    g_autoptr(GError) error = NULL;
+
+    if (self->connected && !send_frame(self, kind, NULL, payload, &error))
+        g_warning("clawtilla: %s not sent: %s",
+                  lc_bridge_frame_kind_to_string(kind), error->message);
+}
+
+static void
+on_carrier_ring(LcCallCarrier *carrier, JsonObject *ring, gpointer user_data)
+{
+    (void)carrier;
+    send_call_frame(user_data, LC_BRIDGE_FRAME_CALL_RING, ring);
+}
+
+static void
+on_carrier_state(LcCallCarrier *carrier, JsonObject *state, gpointer user_data)
+{
+    (void)carrier;
+    send_call_frame(user_data, LC_BRIDGE_FRAME_CALL_STATE, state);
+}
+
+/* What could not be begun has ended, and the daemon waits to hear it. */
+static void
+send_call_failed(LcClawtillaChannel *self, const gchar *call,
+                 const gchar *reason)
+{
+    g_autoptr(JsonObject) state = json_object_new();
+
+    json_object_set_string_member(state, "call", call != NULL ? call : "");
+    json_object_set_string_member(state, "state", "left");
+    json_object_set_string_member(state, "reason", reason);
+    send_call_frame(self, LC_BRIDGE_FRAME_CALL_STATE, state);
+}
+
+static void
+handle_call(LcClawtillaChannel *self, const LcBridgeFrame *frame)
+{
+    g_autoptr(GObject) object = g_weak_ref_get(&self->call_carrier);
+    g_autoptr(GError) error = NULL;
+    LcCallCarrier *carrier = (LcCallCarrier *)object;
+    const gchar *call = payload_string(frame->payload, "call");
+    const gchar *ring = payload_string(frame->payload, "ring");
+    gboolean begun = TRUE;
+
+    switch (frame->kind) {
+    case LC_BRIDGE_FRAME_CALL_REFUSE:
+        if (carrier != NULL)
+            lc_call_carrier_refuse(carrier, ring,
+                                   payload_string(frame->payload, "text"));
+        return;
+    case LC_BRIDGE_FRAME_CALL_LEAVE:
+        /* With no id it would be every call. */
+        if (carrier != NULL && call != NULL)
+            lc_call_carrier_leave(carrier, call,
+                                  payload_string(frame->payload, "reason"));
+        return;
+    case LC_BRIDGE_FRAME_CALL_JOIN:
+        begun = carrier != NULL &&
+                lc_call_carrier_join(carrier, call, ring, self->socket_path,
+                                     payload_string(frame->payload, "token"),
+                                     &error);
+        break;
+    case LC_BRIDGE_FRAME_CALL_PLACE: {
+        JsonNode *video =
+            frame->payload != NULL &&
+            json_object_has_member(frame->payload, "video")
+                ? json_object_get_member(frame->payload, "video") : NULL;
+
+        begun = carrier != NULL &&
+                lc_call_carrier_place(carrier, call,
+                                      payload_string(frame->payload, "room"),
+                                      payload_string(frame->payload, "user"),
+                                      video != NULL &&
+                                          JSON_NODE_HOLDS_VALUE(video) &&
+                                          json_node_get_boolean(video),
+                                      &error);
+        break;
+    }
+    default:
+        return;
+    }
+    if (!begun)
+        send_call_failed(self, call, error != NULL
+            ? error->message : "this agent has no channel that carries calls");
+}
+
 /* After a hello: every open flow's last snapshot, again. */
 static void
 resend_verifications(LcClawtillaChannel *self)
@@ -2068,6 +2181,13 @@ handle_frame(LcClawtillaChannel *self, const LcBridgeFrame *frame)
 
     case LC_BRIDGE_FRAME_MATRIX_TOOL:
         handle_matrix_tool(self, frame);
+        break;
+
+    case LC_BRIDGE_FRAME_CALL_JOIN:
+    case LC_BRIDGE_FRAME_CALL_PLACE:
+    case LC_BRIDGE_FRAME_CALL_REFUSE:
+    case LC_BRIDGE_FRAME_CALL_LEAVE:
+        handle_call(self, frame);
         break;
 
     case LC_BRIDGE_FRAME_CONTROL_ERROR: {
@@ -3550,6 +3670,7 @@ lc_clawtilla_channel_finalize(GObject *object)
     self->verify_notify = NULL;
     g_clear_pointer(&self->verifications, g_hash_table_unref);
     g_weak_ref_clear(&self->matrix_tools);
+    g_weak_ref_clear(&self->call_carrier);
 
     /*
      * The token is a shared secret, so it is wiped rather than merely
@@ -3582,6 +3703,7 @@ lc_clawtilla_channel_init(LcClawtillaChannel *self)
     self->verifications = g_hash_table_new_full(
         g_str_hash, g_str_equal, g_free, (GDestroyNotify)json_object_unref);
     g_weak_ref_init(&self->matrix_tools, NULL);
+    g_weak_ref_init(&self->call_carrier, NULL);
 }
 
 LcClawtillaChannel *
@@ -3845,6 +3967,27 @@ lc_clawtilla_channel_set_matrix_tools(LcClawtillaChannel *self,
     g_return_if_fail(tools == NULL || LC_IS_MATRIX_TOOLS(tools));
 
     g_weak_ref_set(&self->matrix_tools, tools);
+}
+
+void
+lc_clawtilla_channel_set_call_carrier(LcClawtillaChannel *self,
+                                      LcCallCarrier      *carrier)
+{
+    g_autoptr(GObject) old = NULL;
+
+    g_return_if_fail(LC_IS_CLAWTILLA_CHANNEL(self));
+    g_return_if_fail(carrier == NULL || LC_IS_CALL_CARRIER(carrier));
+
+    old = g_weak_ref_get(&self->call_carrier);
+    if (old != NULL)
+        g_signal_handlers_disconnect_by_data(old, self);
+    g_weak_ref_set(&self->call_carrier, carrier);
+    if (carrier == NULL)
+        return;
+    g_signal_connect_object(carrier, "ring", G_CALLBACK(on_carrier_ring),
+                            self, 0);
+    g_signal_connect_object(carrier, "state", G_CALLBACK(on_carrier_state),
+                            self, 0);
 }
 
 void

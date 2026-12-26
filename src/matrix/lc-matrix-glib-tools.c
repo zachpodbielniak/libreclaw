@@ -513,14 +513,14 @@ joined_dm(
 }
 
 /*
- * existing_dm:
+ * lc_matrix_tools_existing_dm:
  *
  * A joined direct chat with @user_id from the account's own m.direct,
  * preferring an encrypted one; failing that, a joined room that is one
  * by its member events (joined_dm()); NULL when there is none.  No I/O.
  */
-static MatrixRoom *
-existing_dm(
+MatrixRoom *
+lc_matrix_tools_existing_dm(
     MatrixClient *client,
     const gchar  *user_id
 ){
@@ -760,7 +760,7 @@ resolve_room(
                             "with itself", target);
             return;
         }
-        dm = existing_dm(client, target);
+        dm = lc_matrix_tools_existing_dm(client, target);
         if (dm != NULL) {
             call->room = g_object_ref(dm);
             next(call);
