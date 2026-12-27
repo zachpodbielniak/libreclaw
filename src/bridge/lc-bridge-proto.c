@@ -52,7 +52,8 @@ static const gchar * const KIND_STRINGS[] = {
     "call.refuse",
     "call.place",
     "call.leave",
-    "call.state"
+    "call.state",
+    "chat.turn"
 };
 
 #define KIND_COUNT G_N_ELEMENTS (KIND_STRINGS)

@@ -59,6 +59,10 @@
 	"{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":" \
 	"[{\"type\":\"tool_result\",\"tool_use_id\":\"" tool "\"," \
 	"\"content\":\"ok\"}]}}\n"
+#define TOOL_FAILED(tool, said) \
+	"{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":" \
+	"[{\"type\":\"tool_result\",\"tool_use_id\":\"" tool "\"," \
+	"\"is_error\":true,\"content\":\"" said "\"}]}}\n"
 #define REFUSED \
 	"{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":" \
 	"[{\"type\":\"text\",\"text\":\"Stop hook feedback:\\ngate: no\"}]}}\n"
@@ -73,6 +77,7 @@ typedef struct {
 	LcSession *session;
 	GPtrArray *deltas;          /* LcReplyDelta */
 	guint      steps;
+	GString   *failures;        /* "tool: text" of each failed call */
 	gboolean   done;
 	guint      deltas_at_done;  /* how many had come when the reply did */
 	gchar     *reply;           /* the reply's text, or NULL */
@@ -91,9 +96,14 @@ on_delta(LcSession *session, LcReplyDelta *delta, gpointer data)
 static void
 on_step(LcSession *session, LcTurnStep *step, gpointer data)
 {
+	Fixture *fx = data;
+
 	(void)session;
-	(void)step;
-	((Fixture *)data)->steps++;
+	fx->steps++;
+	if (lc_turn_step_get_failed(step))
+		g_string_append_printf(fx->failures, "%s: %s\n",
+			lc_turn_step_get_tool_name(step),
+			lc_turn_step_get_text(step));
 }
 
 static void
@@ -153,6 +163,7 @@ fixture_setup(Fixture *fx, gconstpointer data)
 	fx->old_path = g_strdup(g_getenv("CLAUDE_CODE_PATH"));
 	g_setenv("CLAUDE_CODE_PATH", cli, TRUE);
 
+	fx->failures = g_string_new(NULL);
 	fx->deltas = g_ptr_array_new_with_free_func(
 		(GDestroyNotify)lc_reply_delta_free);
 	fx->session = lc_session_new("clawtilla:call:user", "sonnet", "sys",
@@ -173,6 +184,7 @@ fixture_teardown(Fixture *fx, gconstpointer data)
 	while (g_main_context_iteration(NULL, FALSE))
 		;
 	g_ptr_array_unref(fx->deltas);
+	g_string_free(fx->failures, TRUE);
 	g_clear_error(&fx->error);
 	g_free(fx->reply);
 	if (fx->old_path != NULL)
@@ -635,6 +647,30 @@ test_picture_by_path(Fixture *fx, gconstpointer data)
 	g_assert_null(strstr(sent, "[image"));
 }
 
+/*
+ * A failed call's step says which tool it was and what it said.  Claude
+ * Code names a result by the call's id alone, so two different failures
+ * were the same nameless one (VENTURE #1036).
+ */
+static void
+test_failures_are_told_apart(Fixture *fx, gconstpointer data)
+{
+	g_autoptr(LcInboundMessage) msg = message(FALSE);
+
+	(void)data;
+	put(fx, "turn.1", INIT TOOL("a1", "t1", "Read") TOOL("a1", "t2", "Bash")
+	    TOOL_FAILED("t2", "make: *** [all]\\nError 2")
+	    TOOL_FAILED("t1", "No such file") TEXT("a2", "Neither worked.")
+	    RESULT("Neither worked."));
+	lc_session_set_steps_enabled(fx->session, TRUE);
+	start(fx, msg);
+	wait_for(fx, &fx->done, 0);
+	g_assert_no_error(fx->error);
+	g_assert_cmpstr(fx->failures->str, ==,
+	                "Bash: make: *** [all] Error 2\n"
+	                "Read: No such file\n");
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -647,6 +683,7 @@ main(int argc, char *argv[])
 	           fixture_teardown)
 	ADD("add-up", test_pieces_add_up);
 	ADD("only-when-asked", test_only_when_asked);
+	ADD("failures-are-told-apart", test_failures_are_told_apart);
 	ADD("non-answer-asked-again", test_non_answer_is_asked_again);
 	ADD("next-model-takes-back", test_next_model_takes_back);
 	ADD("process-is-kept", test_process_is_kept);

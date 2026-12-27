@@ -35,6 +35,7 @@ struct _LcInboundMessage
     gchar     *message_id;  /* the sender's own id for it (Since 0.30.0) */
     gboolean   steer;       /* fold into a running turn if one can take it */
     gboolean   reactions;   /* the reply may be a reaction (Since 0.32.0) */
+    gboolean   relayed;     /* put here by the daemon (Since 0.51.0) */
     gboolean   deltas;      /* send the reply as it is written (0.49.0) */
     gboolean   keep_process; /* another turn follows soon (0.49.0) */
     gchar     *effort;      /* for this turn only (0.49.0) */
@@ -110,6 +111,7 @@ lc_inbound_message_copy(const LcInboundMessage *msg)
     copy->message_id = g_strdup(msg->message_id);
     copy->steer = msg->steer;
     copy->reactions = msg->reactions;
+    copy->relayed = msg->relayed;
     copy->deltas = msg->deltas;
     copy->keep_process = msg->keep_process;
     copy->effort = g_strdup(msg->effort);
@@ -554,6 +556,21 @@ lc_inbound_message_get_reactions(const LcInboundMessage *msg)
 {
     g_return_val_if_fail(msg != NULL, FALSE);
     return msg->reactions;
+}
+
+void
+lc_inbound_message_set_relayed(LcInboundMessage *msg,
+                               gboolean          relayed)
+{
+    g_return_if_fail(msg != NULL);
+    msg->relayed = relayed;
+}
+
+gboolean
+lc_inbound_message_get_relayed(const LcInboundMessage *msg)
+{
+    g_return_val_if_fail(msg != NULL, FALSE);
+    return msg->relayed;
 }
 
 void

@@ -70,6 +70,7 @@ Receivers must *tolerate unknown fields* at the top level for forward compatibil
 |           | =chat.session_fork=             | S → C     | Start a session as a copy of another at one of its messages (since 0.31.0) |
 |           | =chat.session_forked=           | C → S     | The answer to a =chat.session_fork=, echoing its envelope =id= (since 0.31.0) |
 |           | =chat.reaction=                 | both      | An emoji reaction on a message, put on or taken back (since 0.32.0) |
+|           | =chat.turn=                     | C → S     | A turn somebody started on another channel, Matrix say, began or ended (since 0.51.0) |
 | agent.*   | =agent.failover=                | C → S     | The agent moved to a fallback backend, or came back (since 0.29.0); or every turn is refused and it is held (since 0.30.16) |
 | matrix.* | =matrix.verification=           | C → S     | A Matrix device verification opened, moved on or ended (since 0.42.0) |
 |           | =matrix.verify=                 | S → C     | The operator lists, starts or answers a verification, or bootstraps cross-signing (since 0.42.0) |
@@ -103,6 +104,19 @@ Sent whether or not =ai.fallbacks= is set, when a turn ends refused for a reason
 The payload has =state=, =reason=, =reset_at= and =retry_at= (the reset when the error named one, else =0=: nobody can say when a login that is gone comes back), =context_lost= (=false=) and =message= (the refusal's own words). There is no =primary= or =active=. It is sent once when the hold begins, and again only when its reason or reset changes, so a dozen sessions behind one dead login are one frame. It is repeated after every =control.hello=, like a fallback. The first answered turn ends it with =state: primary= and =reason: none= -- or with the list's own state, when the list has the agent on a fallback. A turn that fails for a reason of its own (a crash, a timeout, a cancel) neither starts nor ends a hold.
 
 =lc_session_get_last_refusal()= and =lc_session_manager_get_hold()= are the same facts in-process, and =LcSessionManager::hold-changed= is emitted each time the frame would be.
+
+*** =chat.turn= payload (the clawtilla channel, since 0.51.0)
+Tells the daemon of a turn it had no part in. A message on Matrix, a webhook or any other channel starts a turn here, and the daemon sees neither the message nor a typing frame for it. A tool call from that turn was therefore judged by whichever turn of the daemon's own the agent also had: a person's decision was refused for being six hops down a chain it did not belong to (VENTURE #1017).
+
+| Member    | Type    | Meaning |
+|-----------+---------+---------|
+| =turn=    | string  | The turn's name, unique to it. The frame that ends it carries the same one. |
+| =running= | boolean | =true= as it begins, =false= when it is over. |
+| =room_id= | string  | The room it answers in, as its channel names it. It is what the turn's CLI has in =CLAWTILLA_ROOM_ID=. Only when it begins. |
+| =channel= | string  | That channel's id, never =clawtilla=. Only when it begins. |
+| =sender=  | string  | Who wrote the message. Only when it begins. |
+
+It is sent when the turn starts and not when the message arrives, so a message waiting behind another turn is not told of. While it runs it is repeated after every =control.hello=, as =agent.failover= is; one that ended while there was no link is not mentioned again. A message the daemon itself put into a channel's conversation (=channel= on =chat.message_in=, see =inject_channels=) is the daemon's own, at the depth it came with, and has no =chat.turn=.
 
 *** =chat.message_in= payload (the clawtilla channel)
 | Member         | Type    | Meaning |
@@ -440,7 +454,7 @@ The channels a =chat.message_in= may name. Empty (the default) refuses all of th
 | =reason=     | string | Why, when =refused= (="no turn is running"=, ="the running turn is another room's"=, ="this session does not steer"=, ="the running turn's backend cannot take input"=, or the engine's own refusal). |
 | =asked=      | bool   | Whether the running turn's engine was asked. =false= for a refusal decided before asking (and for an answer from the journal): a refused message was queued the moment it arrived, in arrival order. =true= for the engine's answer: a refused message joins the queue's tail, behind anything that arrived while the engine was deciding. A daemon that keeps its own list in the session's queue order reads its position from this. |
 
-A =refused= answer is sent *before* the message is queued, so on the one ordered socket it always precedes the =chat.typing= that starts the message's own turn. When the turn a message was steered into then runs again -- on a fallback after a usage limit, or on the next model of a chain -- the new run's prompt carries the steered words after its own (since 0.48.0). A message steered once and delivered again -- either end restarted, or a rescue handed the turn it joined back to be rerun -- is answered from the steer journal with its first outcome (=asked: false=) and is not delivered twice, whether or not the new delivery asks to steer: the conversation the CLI resumes already holds the words.
+A =refused= answer is sent *before* the message is queued, so on the one ordered socket it always precedes the =chat.typing= that starts the message's own turn. When the turn a message was steered into then runs again -- on a fallback after a usage limit, or on the next model of a chain -- the new run's prompt carries the steered words after its own (since 0.48.0). A message steered once and delivered again -- either end restarted, or a rescue handed the turn it joined back to be rerun -- is answered from the steer journal with its first outcome (=asked: false=) and is not delivered twice, whether or not the new delivery asks to steer: the conversation the CLI resumes already holds the words. A steered message's attachments are named in the words the turn is given, with the path of each file that was saved (since 0.51.0).
 
 *** A reply as it is written: =chat.delta= (the clawtilla channel, since 0.49.0)
 Sent only for a =chat.message_in= that said =deltas: true=, while its turn runs. It is for a listener that has to start before the turn is over: a voice call speaks the first sentence while the model writes the third.
@@ -472,6 +486,8 @@ The reply is still sent as =chat.message_out=, after every piece, and it is the 
 How soon words come is the CLI's doing. Claude Code is asked for partial messages (=--include-partial-messages=) and sends a few words at a time. Another CLI that streams sends what it streams, often a whole message at once, and one that does not stream sends no =text= at all: the listener has to be ready to say the =chat.message_out=.
 
 In-process this is =LcSession::reply-delta= with an =LcReplyDelta=, asked for with =lc_inbound_message_set_deltas()=. It does not depend on =steps_enabled=, and leaves out nothing that =chat.step= would leave out: a step has no closing text, because the reply has it.
+
+A =chat.step= is sent for a tool that starts and for one that failed, not for one that worked. A failed one carries =failed=, the name of the tool, and in =text= what the tool said, on one line and cut at 160 characters. clawtilla tells one failure from another by it. A failure without words has no =text=.
 
 *** Ending one room's turn: =chat.cancel= / =chat.cancelled= (the clawtilla channel, since 0.49.0)
 Ends one turn and leaves the agent's others alone. (=!stop= ends the turn of the session it is said in, which under =routing_mode: agent= is every room's.)

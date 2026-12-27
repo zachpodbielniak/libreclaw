@@ -1347,6 +1347,45 @@ test_pg_token_usage_legacy_totals_restated(void)
     g_object_unref(db);
 }
 
+/* A sessions table of an older release gets its columns, and keeps its rows */
+static void
+test_pg_sessions_older_columns(void)
+{
+    LcDatabase *db = create_test_db();
+    GPtrArray  *rows;
+    GError     *error = NULL;
+
+    if (db == NULL) return;
+
+    g_assert_true(lc_database_exec(db,
+        "ALTER TABLE sessions DROP COLUMN last_activity, "
+        "DROP COLUMN generation, DROP COLUMN ai_logins", NULL));
+    g_assert_true(lc_database_exec(db,
+        "ALTER TABLE archived_sessions DROP COLUMN ai_logins", NULL));
+    g_assert_true(lc_database_exec(db,
+        "INSERT INTO sessions (session_key, ai_session_id) "
+        "VALUES ('old', 'cli-old')", NULL));
+    lc_database_close(db);
+    g_object_unref(db);
+
+    db = open_test_db();
+    rows = lc_database_load_sessions(db, &error);
+    g_assert_no_error(error);
+    g_assert_cmpuint(rows->len, ==, 1);
+    g_assert_cmpstr(((LcDbSession *)g_ptr_array_index(rows, 0))->ai_session_id,
+                    ==, "cli-old");
+    g_ptr_array_unref(rows);
+    g_assert_true(lc_database_save_session(db, "new", "cli-new", "@u",
+                                           "matrix", "!r", "label", 1000,
+                                           &error));
+    g_assert_no_error(error);
+    rows = lc_database_load_archived_sessions(db, &error);
+    g_assert_no_error(error);
+    g_ptr_array_unref(rows);
+    lc_database_close(db);
+    g_object_unref(db);
+}
+
 static void
 test_pg_new_tables_query_empty(void)
 {
@@ -1440,6 +1479,8 @@ main(int argc, char *argv[])
                     test_pg_token_usage_totals);
     g_test_add_func("/database/postgres/token-usage/legacy-totals-restated",
                     test_pg_token_usage_legacy_totals_restated);
+    g_test_add_func("/database/postgres/sessions/older-columns",
+                    test_pg_sessions_older_columns);
     g_test_add_func("/database/postgres/new-tables/query-empty",
                     test_pg_new_tables_query_empty);
 

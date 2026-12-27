@@ -34,6 +34,7 @@
 
 static gchar *config_path = NULL;
 static gboolean show_version = FALSE;
+static gboolean show_features = FALSE;
 static gboolean opt_generate_config = FALSE;
 static gboolean opt_generate_systemd = FALSE;
 static gchar   *opt_generate_credential_yaml = NULL;
@@ -49,6 +50,11 @@ static GOptionEntry entries[] = {
     {
         "version", 'V', 0, G_OPTION_ARG_NONE, &show_version,
         "Show version information", NULL
+    },
+    {
+        "features", 0, 0, G_OPTION_ARG_NONE, &show_features,
+        "Print what this build knows that not every one does, a line each",
+        NULL
     },
     {
         "generate-config", 0, 0, G_OPTION_ARG_NONE, &opt_generate_config,
@@ -524,6 +530,7 @@ main(
         "Examples:\n"
         "  libreclaw -c config.yaml           Start with config file\n"
         "  libreclaw -c config.yaml --version  Show version\n"
+        "  libreclaw --features                What this build knows\n"
         "\n"
         "  libreclaw --generate-config > ~/.libreclaw/config.yaml\n"
         "  libreclaw --generate-systemd-service > ~/.config/systemd/user/libreclaw.service\n"
@@ -563,6 +570,20 @@ main(
     if (show_version) {
         g_print("libreclaw %d.%d.%d (git: %s, built " __DATE__ " " __TIME__ ")\n",
                 LC_VERSION_MAJOR, LC_VERSION_MINOR, LC_VERSION_MICRO, LC_GIT_SHA);
+        return EXIT_SUCCESS;
+    }
+
+    /*
+     * For a supervisor that may run this program and not read it: a file
+     * nobody can read keeps its processes' /proc closed to the user's
+     * others, and clawtilla otherwise looks for these in its bytes
+     * (VENTURE #1064).  Configuration keys and commands, by name.
+     */
+    if (show_features) {
+        g_print("ai.mcp_config\n");
+#ifdef LC_HAVE_MATRIX_GLIB
+        g_print("matrix-forget\n");
+#endif
         return EXIT_SUCCESS;
     }
 

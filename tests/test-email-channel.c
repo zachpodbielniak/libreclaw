@@ -14,6 +14,7 @@
 
 #include <glib/gstdio.h>
 #include <string.h>
+#include <time.h>
 #include <signal.h>
 
 /**
@@ -1744,14 +1745,15 @@ test_mime_many_words(gconstpointer data)
 {
     g_autoptr(GString) value = g_string_new(NULL);
     g_autofree gchar *text = NULL;
-    gint64 start;
+    clock_t start;
     guint i;
 
     for (i = 0; i < 400000; i++)
         g_string_append(value, data);
-    start = g_get_monotonic_time();
+    /* Processor time: a busy machine is no fault of the decoder's. */
+    start = clock();
     text = lc_email_decode_text(value->str);
-    g_assert_cmpint(g_get_monotonic_time() - start, <, 10 * G_USEC_PER_SEC);
+    g_assert_cmpint((clock() - start) / CLOCKS_PER_SEC, <, 10);
     g_assert_cmpuint(strlen(text), >, 0);
 }
 

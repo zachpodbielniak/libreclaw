@@ -118,6 +118,7 @@ struct _LcSessionManager
     GQueue         *waiters;          /* LcSessionWaiter* (owned) */
     guint           retry_source_id;
     guint           retry_late_source_id;
+    gboolean        startup_loading;  /* the parked rows are not read yet */
     const gchar    *answering_key;    /* the waiter being answered, or
                                        * NULL; borrowed from it */
 
@@ -788,7 +789,10 @@ static gboolean session_retry_waiters_late(gpointer user_data);
 static void
 session_schedule_retry(LcSessionManager *self)
 {
-    if (self->retry_source_id != 0 || g_queue_is_empty(self->waiters))
+    /* What a load ends is what its waiters wait for; see
+     * startup_load_settled(). */
+    if (self->retry_source_id != 0 || self->startup_loading ||
+        g_queue_is_empty(self->waiters))
         return;
 
     /*
@@ -1304,6 +1308,14 @@ lc_session_manager_get_for_message(
     g_return_val_if_fail(session_key != NULL, NULL);
 
     /*
+     * Its conversation may be among the rows still being read.  A session
+     * made now would be a new one under the same key, and the one it had
+     * would stay parked behind it.
+     */
+    if (self->startup_loading)
+        return NULL;
+
+    /*
      * Behind a message of its own that is still waiting, live or not --
      * unless this is that message, being answered.
      */
@@ -1489,12 +1501,18 @@ lc_session_manager_process_when_free(
         return;
     }
 
-    g_message("Session limit (%d) reached and every session is busy; "
-              "message from '%s' in room '%s' for '%s' waits for a free "
-              "one (%u already waiting)",
-              self->max_sessions,
-              pending_sender(message), pending_room(message),
-              session_key, g_queue_get_length(self->waiters));
+    if (self->startup_loading)
+        g_message("Message from '%s' in room '%s' for '%s' waits until the "
+                  "stored sessions are read",
+                  pending_sender(message), pending_room(message),
+                  session_key);
+    else
+        g_message("Session limit (%d) reached and every session is busy; "
+                  "message from '%s' in room '%s' for '%s' waits for a free "
+                  "one (%u already waiting)",
+                  self->max_sessions,
+                  pending_sender(message), pending_room(message),
+                  session_key, g_queue_get_length(self->waiters));
 
     p = g_slice_new0(LcPendingTurn);
     p->message   = lc_inbound_message_copy(message);
@@ -4225,6 +4243,22 @@ lc_session_manager_load_sessions_finish(
     return TRUE;
 }
 
+/* The stored sessions are in the table, or will not be: go on. */
+static void
+startup_load_settled(LcSessionManager *self)
+{
+    self->startup_loading = FALSE;
+    session_schedule_retry(self);
+}
+
+gboolean
+lc_session_manager_is_loading(LcSessionManager *self)
+{
+    g_return_val_if_fail(LC_IS_SESSION_MANAGER(self), FALSE);
+
+    return self->startup_loading;
+}
+
 void
 lc_session_manager_startup_load_async(
     LcSessionManager    *self,
@@ -4237,6 +4271,7 @@ lc_session_manager_startup_load_async(
 ){
     g_return_if_fail(LC_IS_SESSION_MANAGER(self));
 
+    self->startup_loading = TRUE;
     session_load_submit(self, database, persist_dir, allow_yaml_migrate,
                         cancellable, callback, user_data, NULL);
 }
@@ -4252,7 +4287,12 @@ lc_session_manager_startup_load_finish(
     g_return_val_if_fail(LC_IS_SESSION_MANAGER(self), FALSE);
     g_return_val_if_fail(g_task_is_valid(result, self), FALSE);
 
-    return session_load_task_ok(result, from_yaml, migrate_failed, error);
+    if (session_load_task_ok(result, from_yaml, migrate_failed, error))
+        return TRUE;
+
+    /* Nothing will be applied, so nothing is worth waiting for */
+    startup_load_settled(self);
+    return FALSE;
 }
 
 void
@@ -4268,6 +4308,7 @@ lc_session_manager_startup_load_apply(
     loaded = session_load_result_from_task(result);
     if (loaded != NULL)
         session_apply_load_result(self, loaded);
+    startup_load_settled(self);
 }
 
 void

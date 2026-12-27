@@ -446,6 +446,17 @@ struct _LcApp {
      * to wait for.
      */
     gboolean          sessions_loaded;
+
+    /*
+     * The ids of the messages the last run left unanswered, taken before
+     * any channel connects.  The first channel to connect may bring a new
+     * message while a slow one still connects, and that one is not left
+     * over from anything.
+     */
+    GHashTable       *left_over;
+
+    /* The replies whose audio is being made: GTask of a #TtsJob each */
+    GPtrArray        *speaking;
     gboolean          channel_connect_ready;
     gboolean          channels_connect_started;
     gboolean          channels_stopped;   /* the app is quitting or stopped */
@@ -1356,6 +1367,21 @@ resume_tell_room(
 }
 
 /*
+ * A session is made with a Claude Code client, whatever ai.providers says.
+ * The turns of a channel, a job and a webhook put the default on it before
+ * they run; the API's and the dashboard's messages go to the session
+ * directly, so it is put on here for them.
+ */
+static void
+on_session_created_baseline(LcSessionManager *manager, const gchar *key,
+                            LcSession *session, gpointer user_data)
+{
+    (void)manager;
+    (void)key;
+    session_put_baseline(LC_APP(user_data), session);
+}
+
+/*
  * resume_refused:
  *
  * A resumed turn the wait queue refused: tell the room it came from,
@@ -1803,9 +1829,44 @@ typedef struct {
      * the indicator says so as it drops (VENTURE #975).
      */
     gboolean  capped;
+
+    /*
+     * What clawtilla was told this turn is called, when somebody on
+     * another channel started it; NULL otherwise.  It ends with this.
+     */
+    gchar    *announced;
 } TurnTyping;
 
 #define TURN_TYPING_KEY "lc-app-turn-typing"
+
+/*
+ * Tells every clawtilla link that @tt's turn began, answering @msg, or --
+ * with no @msg -- that it is over.
+ */
+static void
+tell_channel_turn(LcApp *app, TurnTyping *tt, LcInboundMessage *msg)
+{
+    GList *channels;
+    GList *l;
+
+    if (app->channel_manager == NULL)
+        return;
+
+    channels = lc_channel_manager_list_channels(app->channel_manager);
+    for (l = channels; l != NULL; l = l->next) {
+        if (!LC_IS_CLAWTILLA_CHANNEL(l->data))
+            continue;
+
+        if (msg != NULL)
+            lc_clawtilla_channel_begin_channel_turn(
+                LC_CLAWTILLA_CHANNEL(l->data), tt->announced, tt->room_id,
+                tt->channel_id, lc_inbound_message_get_sender_id(msg));
+        else
+            lc_clawtilla_channel_end_channel_turn(
+                LC_CLAWTILLA_CHANNEL(l->data), tt->announced);
+    }
+    g_list_free(channels);
+}
 
 static void
 turn_typing_free(gpointer boxed)
@@ -1820,8 +1881,16 @@ turn_typing_free(gpointer boxed)
         g_source_unref(tt->refresh);
     }
 
+    if (tt->announced != NULL) {
+        g_autoptr(LcApp) app = (LcApp *)g_weak_ref_get(&tt->app);
+
+        if (app != NULL)
+            tell_channel_turn(app, tt, NULL);
+    }
+
     g_weak_ref_clear(&tt->app);
     g_weak_ref_clear(&tt->session);
+    g_free(tt->announced);
     g_free(tt->channel_id);
     g_free(tt->room_id);
     g_free(tt->message_id);
@@ -2029,6 +2098,16 @@ on_session_turn_started(
     tt->message_id = g_strdup(lc_inbound_message_get_message_id(msg));
 
     turn_typing_raise(self, tt, channel);
+
+    /*
+     * A turn the daemon put into the channel is its own, at the depth the
+     * daemon gave it, so it is not announced as a person's.
+     */
+    if (!LC_IS_CLAWTILLA_CHANNEL(channel) &&
+        !lc_inbound_message_get_relayed(msg)) {
+        tt->announced = g_uuid_string_random();
+        tell_channel_turn(self, tt, msg);
+    }
 
     /*
      * Attached to the context this drain is dispatching on -- captured
@@ -3031,6 +3110,25 @@ app_weak_ref_free(gpointer data)
     g_free(ref);
 }
 
+/* Remembers what the last run left unanswered; see #LcApp.left_over. */
+static void
+app_note_left_over(LcApp *self)
+{
+    g_autoptr(GList) pending = NULL;
+    GList *iter;
+
+    g_clear_pointer(&self->left_over, g_hash_table_unref);
+    if (self->message_tracker == NULL)
+        return;
+
+    self->left_over = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
+                                            NULL);
+    pending = lc_message_tracker_list(self->message_tracker);
+    for (iter = pending; iter != NULL; iter = iter->next)
+        g_hash_table_add(self->left_over,
+                         g_strdup(lc_tracked_message_get_id(iter->data)));
+}
+
 /*
  * Channels connect once, after startup load has settled and after
  * step 10.  Whichever happens second connects.
@@ -3045,6 +3143,7 @@ app_maybe_connect_channels(LcApp *self)
         return;
 
     self->channels_connect_started = TRUE;
+    app_note_left_over(self);
     /* Weak: the slowest connect may take as long as its server's timeout,
      * and an app its owner let go of must not live on until then. */
     lc_channel_manager_connect_all_async(self->channel_manager,
@@ -3238,6 +3337,8 @@ lc_app_save_sessions_for_shutdown(LcApp *self)
     g_clear_error(&error);
 }
 
+static void app_send_unspoken(LcApp *self);
+
 /*
  * app_answer_held_turns:
  *
@@ -3257,6 +3358,7 @@ app_answer_held_turns(LcApp *self)
         return;
 
     g_main_context_push_thread_default(self->main_context);
+    app_send_unspoken(self);
     lc_session_manager_close(self->session_manager);
     g_main_context_pop_thread_default(self->main_context);
 }
@@ -3295,6 +3397,8 @@ lc_app_dispose(GObject *object)
     g_clear_object(&self->session_manager);
     g_clear_object(&self->channel_manager);
     g_clear_object(&self->message_tracker);
+    g_clear_pointer(&self->left_over, g_hash_table_unref);
+    g_clear_pointer(&self->speaking, g_ptr_array_unref);
     g_clear_object(&self->steer_journal);
     g_clear_object(&self->router);
 
@@ -5032,6 +5136,9 @@ lc_app_run(LcApp *self)
         lc_agent_context_get_system_prompt(self->agent_context),
         workspace
     );
+
+    g_signal_connect_object(self->session_manager, "session-created",
+                            G_CALLBACK(on_session_created_baseline), self, 0);
 
     g_info("Session manager created: model='%s', max=%d, timeout=%dmin",
            model, max_sessions, timeout_minutes);
@@ -6938,6 +7045,11 @@ on_channels_connected(
             msg_room         = lc_tracked_message_get_room(tmsg);
             msg_id           = lc_tracked_message_get_id(tmsg);
 
+            /* It came while the channels connected, and is being answered */
+            if (self->left_over == NULL ||
+                !g_hash_table_contains(self->left_over, msg_id))
+                continue;
+
             /* Look up the originating channel */
             chan = lc_channel_manager_get_channel(self->channel_manager,
                                                   msg_channel);
@@ -7001,6 +7113,7 @@ on_channels_connected(
         }
 
         g_list_free(pending);
+        g_clear_pointer(&self->left_over, g_hash_table_unref);
 
         if (resumed > 0)
             g_info("Resumed %u in-flight message(s) from previous run",
@@ -7934,6 +8047,7 @@ on_message_received(
             return;
         }
 
+        lc_inbound_message_set_relayed(msg, TRUE);
         channel = target;
     }
 
@@ -11848,7 +11962,16 @@ on_tts_job_done(
     session       = g_steal_pointer(&job->session);
     audio_manager = g_steal_pointer(&job->audio_manager);
 
+    /* A stop sent the text already: this audio has no message to go on */
+    if (data == NULL) {
+        if (job->tmp_path != NULL)
+            g_unlink(job->tmp_path);
+        return;
+    }
+
     app = (LcApp *)g_weak_ref_get(&data->app);
+    if (app != NULL && app->speaking != NULL)
+        g_ptr_array_remove(app->speaking, result);
     if (app == NULL) {
         g_debug("TTS: the app went away during synthesis; reply dropped");
         lc_otel_span_end(data->otel_span);
@@ -11964,10 +12087,42 @@ app_start_tts(
     task = g_task_new(NULL, NULL, on_tts_job_done, NULL);
     g_task_set_source_tag(task, app_start_tts);
     g_task_set_task_data(task, job, tts_job_free);
+    if (app->speaking == NULL)
+        app->speaking = g_ptr_array_new_with_free_func(g_object_unref);
+    g_ptr_array_add(app->speaking, g_object_ref(task));
     g_task_run_in_thread(task, tts_job_run);
     g_object_unref(task);
 
     return TRUE;
+}
+
+/*
+ * The app is stopping and a synthesis may take a minute more: its reply
+ * goes out as text now, while there is a channel.  It used to be dropped
+ * with the audio.  The worker keeps what it reads; only the reply, which
+ * is this thread's, is taken out of the job.
+ */
+static void
+app_send_unspoken(LcApp *self)
+{
+    g_autoptr(GPtrArray) speaking = g_steal_pointer(&self->speaking);
+    guint i;
+
+    for (i = 0; speaking != NULL && i < speaking->len; i++) {
+        TtsJob *job = g_task_get_task_data(g_ptr_array_index(speaking, i));
+        g_autoptr(LcOutboundMessage) outbound =
+            g_steal_pointer(&job->outbound);
+        g_autoptr(LcSession) session = g_steal_pointer(&job->session);
+        MessageHandlerData *data = g_steal_pointer(&job->data);
+
+        if (data == NULL)
+            continue;
+        g_info("TTS: stopping, so the reply goes out as text");
+        app_send_reply(self, session, data, outbound);
+        lc_otel_span_end(data->otel_span);
+        data->otel_span = NULL;
+        message_handler_data_free(data);
+    }
 }
 
 /*
@@ -12497,7 +12652,13 @@ cron_ai_prepare(LcSession *session, gpointer user_data)
     CronFinishData   *data = (CronFinishData *)user_data;
     g_autoptr(LcApp)  app = (LcApp *)g_weak_ref_get(&data->app_ref);
 
-    if (app == NULL || data->model == NULL)
+    if (app == NULL)
+        return;
+
+    /* The configured default first: a session is made with a client of its
+     * own, and a job with no model ran on that whatever the config said. */
+    session_put_baseline(app, session);
+    if (data->model == NULL)
         return;
 
     apply_provider_to_session(app, session, data->model);
@@ -12529,6 +12690,7 @@ heartbeat_ai_prepare(LcSession *session, gpointer user_data)
     if (app == NULL)
         return;
 
+    session_put_baseline(app, session);
     hb_model = lc_config_get_heartbeat_model(app->config);
     if (hb_model != NULL)
         apply_provider_to_session(app, session, hb_model);
@@ -13524,6 +13686,18 @@ typedef struct {
     GPtrArray *targets;     /* (element-type LcWebhookTarget) */
 } WebhookFinishData;
 
+/* The configured default, which a webhook's prompt has no say in; its
+ * session is made with a client that knows nothing of the config. */
+static void
+webhook_ai_prepare(LcSession *session, gpointer user_data)
+{
+    WebhookFinishData *data = user_data;
+    g_autoptr(LcApp)   app = (LcApp *)g_weak_ref_get(&data->app_ref);
+
+    if (app != NULL)
+        session_put_baseline(app, session);
+}
+
 static WebhookFinishData *
 webhook_finish_data_new(
     LcApp       *app,
@@ -13833,7 +14007,7 @@ on_webhook_request_received(
         /* Now, or once a session is free -- never dropped silently */
         lc_session_manager_process_when_free(
             self->session_manager, session_key, msg,
-            NULL, NULL,
+            webhook_ai_prepare, NULL,
             on_webhook_ai_finish, data,
             (GDestroyNotify)webhook_finish_data_free);
 

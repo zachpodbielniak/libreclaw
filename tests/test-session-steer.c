@@ -376,7 +376,19 @@ test_steer_delivered(Fixture *fx, gconstpointer data)
     send(fx, "room-a", "m-1", FALSE, "do the thing", &first);
     pump_until_steerable(fx);
 
-    send(fx, "room-a", "m-2", TRUE, "use the staging DB", &steered);
+    {
+        g_autoptr(LcInboundMessage) msg = message_new("room-a", "m-2", TRUE,
+                                                      "use the staging DB");
+        g_autoptr(LcAttachment) file = lc_attachment_new(LC_ATTACHMENT_KIND_FILE,
+            "hosts.txt", "text/plain", NULL, "/downloads/hosts.txt", 12);
+        g_autoptr(LcAttachment) lost = lc_attachment_new(LC_ATTACHMENT_KIND_FILE,
+            "never-came.txt", "text/plain", NULL, NULL, 12);
+
+        lc_inbound_message_add_attachment(msg, file);
+        lc_inbound_message_add_attachment(msg, lost);
+        lc_session_process_message_async(fx->session, msg, NULL,
+                                         on_turn_finish, &steered);
+    }
     pump_until(&steered.done);
     pump_until(&first.done);
 
@@ -400,6 +412,9 @@ test_steer_delivered(Fixture *fx, gconstpointer data)
     stdin_log = read_file(fx, "stdin.log");
     g_assert_cmpuint(count_lines(stdin_log), ==, 2);
     g_assert_nonnull(strstr(stdin_log, "use the staging DB"));
+    /* And its file, where the CLI can open it. */
+    g_assert_nonnull(strstr(stdin_log, "path: /downloads/hosts.txt"));
+    g_assert_null(strstr(stdin_log, "never-came.txt"));
     g_assert_nonnull(strstr(strstr(stdin_log, "\n") + 1, "\"uuid\":\""));
     g_assert_nonnull(strstr(strstr(stdin_log, "\n") + 1, "Chief"));
 

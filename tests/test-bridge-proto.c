@@ -475,7 +475,9 @@ test_every_frame_kind_round_trips (void)
                      ==, LC_BRIDGE_FRAME_CALL_LEAVE);
     g_assert_cmpstr (lc_bridge_frame_kind_to_string (LC_BRIDGE_FRAME_CALL_STATE),
                      ==, "call.state");
-    g_assert_cmpstr (lc_bridge_frame_kind_to_string ((LcBridgeFrameKind) (LC_BRIDGE_FRAME_CALL_STATE + 1)),
+    g_assert_cmpstr (lc_bridge_frame_kind_to_string (LC_BRIDGE_FRAME_CHAT_TURN),
+                     ==, "chat.turn");
+    g_assert_cmpstr (lc_bridge_frame_kind_to_string ((LcBridgeFrameKind) (LC_BRIDGE_FRAME_CHAT_TURN + 1)),
                      ==, "unknown");
 }
 

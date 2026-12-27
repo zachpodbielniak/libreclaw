@@ -82,6 +82,7 @@ run () {
 	shift
 	local reached
 	local rc
+	local tmp
 	local -a unset_args=()
 	local var
 
@@ -95,8 +96,18 @@ run () {
 		unset_args+=(-u "${var}")
 	done < <(variables)
 
-	env "${unset_args[@]}" PATH="${dir}:${PATH}" "$@"
+	# A temporary directory of its own, gone with a test that passed: the
+	# fixtures left theirs in /tmp, hundreds of them in a day.
+	tmp="$(mktemp -d "${TMPDIR:-/tmp}/lct-XXXXXX")" || return 2
+	env "${unset_args[@]}" PATH="${dir}:${PATH}" TMPDIR="${tmp}" "$@"
 	rc=$?
+	if [[ "${rc}" -eq 0 ]]
+	then
+		chmod -R u+rwX "${tmp}" 2>/dev/null
+		rm -rf -- "${tmp}"
+	else
+		echo "cli-guard: ${1} failed; its files are in ${tmp}" >&2
+	fi
 
 	if [[ -s "${reached}" ]]
 	then

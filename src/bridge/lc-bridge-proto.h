@@ -179,6 +179,10 @@ G_BEGIN_DECLS
  *   Since: 0.50.0
  * @LC_BRIDGE_FRAME_CALL_STATE: Client → server: `call` moved on: what
  *   #LcCallCarrier::state carries.  Since: 0.50.0
+ * @LC_BRIDGE_FRAME_CHAT_TURN: Client → server: a turn that somebody on
+ *   another channel started began or ended: `turn`, `running`,
+ *   `room_id`, `channel` and `sender`.  Sent again after every
+ *   control.hello for each still running.  Since: 0.51.0
  *
  * Enumeration of bridge frame kinds, derived from the "kind" string
  * in the envelope.  Unknown kinds map to %LC_BRIDGE_FRAME_UNKNOWN so
@@ -222,7 +226,8 @@ typedef enum {
     LC_BRIDGE_FRAME_CALL_REFUSE,
     LC_BRIDGE_FRAME_CALL_PLACE,
     LC_BRIDGE_FRAME_CALL_LEAVE,
-    LC_BRIDGE_FRAME_CALL_STATE
+    LC_BRIDGE_FRAME_CALL_STATE,
+    LC_BRIDGE_FRAME_CHAT_TURN
 } LcBridgeFrameKind;
 
 /**

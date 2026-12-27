@@ -996,6 +996,58 @@ test_failover_sent_and_repeated_on_connect(void)
 }
 
 /*
+ * A turn somebody started on another channel is told as chat.turn, again
+ * after the next hello while it runs, and once more when it is over.
+ */
+static void
+test_channel_turn_sent_and_repeated_on_connect(void)
+{
+    Fixture fixture = { 0 };
+    g_autoptr(LcClawtillaChannel) channel = NULL;
+    g_autoptr(JsonObject) hello = NULL;
+    g_autoptr(JsonObject) repeated = NULL;
+    g_autoptr(JsonObject) over = NULL;
+    g_autofree gchar *kind = NULL;
+    g_autofree gchar *over_kind = NULL;
+    JsonObject *payload;
+
+    fixture_setup(&fixture);
+
+    channel = lc_clawtilla_channel_new(fixture.socket_path, "chief");
+    lc_clawtilla_channel_begin_channel_turn(channel, "gone", "!a:x", "matrix",
+                                            "@p:x");
+    lc_clawtilla_channel_end_channel_turn(channel, "gone");
+    lc_clawtilla_channel_begin_channel_turn(channel, "t-1", "!a:x", "matrix",
+                                            "@p:x");
+
+    lc_channel_connect_async(LC_CHANNEL(channel), NULL, NULL, NULL);
+    g_assert_true(pump_until(have_connection, &fixture, 2000));
+    hello = read_frame(&fixture, NULL);
+
+    repeated = read_frame(&fixture, &kind);
+    g_assert_cmpstr(kind, ==, "chat.turn");
+    payload = json_object_get_object_member(repeated, "payload");
+    g_assert_cmpstr(json_object_get_string_member(payload, "turn"), ==, "t-1");
+    g_assert_cmpstr(json_object_get_string_member(payload, "room_id"), ==,
+                    "!a:x");
+    g_assert_cmpstr(json_object_get_string_member(payload, "channel"), ==,
+                    "matrix");
+    g_assert_cmpstr(json_object_get_string_member(payload, "sender"), ==,
+                    "@p:x");
+    g_assert_true(json_object_get_boolean_member(payload, "running"));
+
+    lc_clawtilla_channel_end_channel_turn(channel, "t-1");
+    lc_clawtilla_channel_end_channel_turn(channel, "t-1");
+    over = read_frame(&fixture, &over_kind);
+    g_assert_cmpstr(over_kind, ==, "chat.turn");
+    payload = json_object_get_object_member(over, "payload");
+    g_assert_cmpstr(json_object_get_string_member(payload, "turn"), ==, "t-1");
+    g_assert_false(json_object_get_boolean_member(payload, "running"));
+
+    fixture_teardown(&fixture);
+}
+
+/*
  * A hold is repeated after the next hello too.  A daemon restarted while
  * every turn is refused -- a login that is gone -- would otherwise go on
  * delivering into it, since nothing else would ever tell it again.
@@ -5245,6 +5297,8 @@ main(int argc, char *argv[])
                     test_inbound_model_and_overrides_reach_the_message);
     g_test_add_func("/clawtilla-channel/steer", test_steer_request_and_answer);
     g_test_add_func("/clawtilla-channel/outbound", test_outbound_message_is_sent);
+    g_test_add_func("/clawtilla-channel/channel-turn-repeated-on-connect",
+                    test_channel_turn_sent_and_repeated_on_connect);
     g_test_add_func("/clawtilla-channel/typing-names-the-cli-session",
                     test_typing_names_the_cli_session);
     g_test_add_func("/clawtilla-channel/failed-reply-is-marked",

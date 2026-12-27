@@ -215,6 +215,7 @@ struct _LcSession
     guint                delta_said;      /* the last block still standing */
     guint                delta_turn_first; /* the first a refusal takes back */
     GHashTable          *delta_tools;     /* ids of the calls reported */
+    GHashTable          *step_tools;      /* a call's id -> the tool's name */
 
     /* Model fallback chain */
     GStrv                model_chain;     /* NULL = use single model only */
@@ -1566,6 +1567,7 @@ lc_session_finalize(GObject *object)
     g_queue_free_full(self->delta_queue, (GDestroyNotify)lc_reply_delta_free);
     g_string_free(self->delta_held, TRUE);
     g_hash_table_unref(self->delta_tools);
+    g_hash_table_unref(self->step_tools);
     g_clear_pointer(&self->step_context, g_main_context_unref);
     g_mutex_clear(&self->step_lock);
     g_cond_clear(&self->worker_cond);
@@ -1913,6 +1915,8 @@ lc_session_init(LcSession *self)
     self->step_queue            = g_queue_new();
     self->delta_queue           = g_queue_new();
     self->delta_held            = g_string_new(NULL);
+    self->step_tools            = g_hash_table_new_full(g_str_hash, g_str_equal,
+                                                         g_free, g_free);
     self->delta_tools           = g_hash_table_new_full(g_str_hash, g_str_equal,
                                                         g_free, NULL);
     self->step_text             = g_string_new(NULL);
@@ -2741,6 +2745,42 @@ static const gchar * const STEP_DETAIL_KEYS[] = {
 };
 
 /*
+ * What a failed call said, on one line and no longer than a preview.
+ *
+ * It is what tells one failure from another: clawtilla stops a task whose
+ * calls fail the same way again and again, and without the words every
+ * failure was the same one (VENTURE #1036).
+ */
+static gchar *
+step_text_for_failure(AiToolResult *result)
+{
+    const gchar *said = ai_tool_result_get_content(result);
+    g_autofree gchar *line = NULL;
+    gchar *p;
+
+    if (said == NULL)
+        return NULL;
+
+    line = g_utf8_make_valid(said, -1);
+    for (p = line; *p != '\0'; p++)
+        if (g_ascii_iscntrl(*p))
+            *p = ' ';
+    g_strstrip(line);
+
+    if (*line == '\0')
+        return NULL;
+
+    if (g_utf8_strlen(line, -1) > LC_SESSION_STEP_DETAIL_MAX) {
+        const gchar *end = g_utf8_offset_to_pointer(line,
+                                                    LC_SESSION_STEP_DETAIL_MAX);
+
+        return g_strdup_printf("%.*s...", (int)(end - line), line);
+    }
+
+    return g_steal_pointer(&line);
+}
+
+/*
  * A one-line preview of what a tool was asked to do.
  *
  * Runs on the worker thread, so it touches nothing but its argument.
@@ -3236,6 +3276,13 @@ on_ai_event(AiEventSource *source, AiEvent *event, gpointer user_data)
          */
         step_flush_text_locked(self);
 
+        /* Most backends name a call's result by the call's id alone. */
+        if (tool_use != NULL && ai_tool_use_get_id(tool_use) != NULL &&
+            ai_tool_use_get_name(tool_use) != NULL)
+            g_hash_table_replace(self->step_tools,
+                                 g_strdup(ai_tool_use_get_id(tool_use)),
+                                 g_strdup(ai_tool_use_get_name(tool_use)));
+
         step_enqueue_locked(self, lc_turn_step_new(
             LC_TURN_STEP_TOOL, NULL,
             tool_use != NULL ? ai_tool_use_get_name(tool_use) : NULL,
@@ -3254,9 +3301,15 @@ on_ai_event(AiEventSource *source, AiEvent *event, gpointer user_data)
          * of the turn means.
          */
         if (result != NULL && ai_tool_result_get_is_error(result)) {
+            const gchar *name = ai_tool_result_get_tool_name(result);
+            const gchar *id = ai_tool_result_get_tool_use_id(result);
+            g_autofree gchar *text = step_text_for_failure(result);
+
+            if ((name == NULL || *name == '\0') && id != NULL)
+                name = g_hash_table_lookup(self->step_tools, id);
+
             step_enqueue_locked(self, lc_turn_step_new(
-                LC_TURN_STEP_TOOL, NULL,
-                ai_tool_result_get_tool_name(result), NULL, TRUE));
+                LC_TURN_STEP_TOOL, text, name, NULL, TRUE));
         }
         break;
     }
@@ -4194,6 +4247,47 @@ session_show_image(
 }
 
 /*
+ * Lists @att in @note, for the CLI to open with its Read tool, under one
+ * heading for all.  One with no file (the download failed, or the feature
+ * is off) is left out: there is no path to read.  @shown says the picture
+ * itself is in the message too.
+ */
+static void
+attachment_note_add(
+    GString      *note,
+    LcAttachment *att,
+    guint        *listed,
+    gboolean      shown
+){
+    const gchar *path = lc_attachment_get_file_path(att);
+    const gchar *name = lc_attachment_get_filename(att);
+    const gchar *mime = lc_attachment_get_mime_type(att);
+
+    if (path == NULL || path[0] == '\0')
+        return;
+
+    if ((*listed)++ == 0)
+        g_string_append(note,
+            "\n\n"
+            "The user's message included one or more "
+            "attachments.  Each file has been downloaded "
+            "locally and is available for you to open with "
+            "the Read tool:\n");
+
+    g_string_append_printf(note,
+        "  - path: %s\n"
+        "    filename: %s\n"
+        "    mime: %s\n"
+        "    size_bytes: %" G_GINT64_FORMAT "\n"
+        "%s",
+        path,
+        name != NULL ? name : "(unknown)",
+        mime != NULL ? mime : "application/octet-stream",
+        lc_attachment_get_size(att),
+        shown ? "    shown: yes, this picture is in the message\n" : "");
+}
+
+/*
  * Thread function for processing a message synchronously via the
  * AI CLI client. Runs in a GTask worker thread to avoid blocking
  * the main loop.
@@ -4337,43 +4431,14 @@ process_message_thread_func(
                 for (i = 0; i < atts->len; i++) {
                     LcAttachment *att  = g_ptr_array_index(atts, i);
                     const gchar  *path = lc_attachment_get_file_path(att);
-                    gboolean      shown;
-                    const gchar  *name;
-                    const gchar  *mime;
-                    gint64        size;
 
                     if (path == NULL || path[0] == '\0')
                         continue;
 
-                    name = lc_attachment_get_filename(att);
-                    mime = lc_attachment_get_mime_type(att);
-                    size = lc_attachment_get_size(att);
-                    shown = session_show_image(self, cli_client, att, images,
-                                               &shown_bytes);
-
-                    if (listed == 0) {
-                        g_string_append(note,
-                            "\n\n"
-                            "The user's message included one or more "
-                            "attachments.  Each file has been downloaded "
-                            "locally and is available for you to open with "
-                            "the Read tool:\n");
-                    }
-
-                    g_string_append_printf(
-                        note,
-                        "  - path: %s\n"
-                        "    filename: %s\n"
-                        "    mime: %s\n"
-                        "    size_bytes: %" G_GINT64_FORMAT "\n"
-                        "%s",
-                        path,
-                        name ? name : "(unknown)",
-                        mime ? mime : "application/octet-stream",
-                        size,
-                        shown ? "    shown: yes, this picture is in the "
-                                "message\n" : "");
-                    listed++;
+                    attachment_note_add(note, att, &listed,
+                                        session_show_image(self, cli_client,
+                                                           att, images,
+                                                           &shown_bytes));
                 }
 
                 if (listed > 0) {
@@ -6058,6 +6123,7 @@ drain_next_message(LcSession *self)
     g_mutex_lock(&self->step_lock);
     if (self->step_text != NULL)
         g_string_truncate(self->step_text, 0);
+    g_hash_table_remove_all(self->step_tools);
     /* What was steered into a turn stays with it on another backend. */
     if (!qm->continuation)
         g_ptr_array_set_size(self->turn_steers, 0);
@@ -6251,13 +6317,22 @@ typedef struct {
  * header a turn's prompt gets, so the running turn can tell who is
  * speaking -- a correction from the delegator and one from a peer read
  * very differently.  No pre_prompt hook output and no prompt suffix:
- * both belong to a turn, and this is part of somebody else's.
+ * both belong to a turn, and this is part of somebody else's.  Its files
+ * are listed as a turn's are; a picture is named and not shown, because a
+ * steer carries text alone.
  */
 static gchar *
 session_steer_text(LcInboundMessage *msg)
 {
     g_autofree gchar *header = NULL;
     const gchar *body = lc_inbound_message_get_body(msg);
+    GPtrArray *atts = lc_inbound_message_get_attachments(msg);
+    g_autoptr(GString) note = g_string_new(NULL);
+    guint listed = 0;
+    guint i;
+
+    for (i = 0; atts != NULL && i < atts->len; i++)
+        attachment_note_add(note, g_ptr_array_index(atts, i), &listed, FALSE);
 
     header = lc_session_build_sender_header(
         lc_inbound_message_get_channel_id(msg),
@@ -6265,10 +6340,9 @@ session_steer_text(LcInboundMessage *msg)
         lc_inbound_message_get_sender_name(msg),
         lc_inbound_message_get_room_id(msg));
 
-    if (header == NULL)
-        return g_strdup(body);
-
-    return g_strdup_printf("%s: %s", header, body);
+    return g_strconcat(header != NULL ? header : "",
+                       header != NULL ? ": " : "",
+                       body != NULL ? body : "", note->str, NULL);
 }
 
 /* Says what became of a steer, to whoever reports it onwards. */

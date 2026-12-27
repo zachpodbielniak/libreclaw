@@ -14,13 +14,14 @@
 
 #include "util/lc-audio-compress.h"
 
+#include <glib/gstdio.h>
 #include <unistd.h>
 #include <string.h>
 
 GBytes *
 lc_audio_compress_to_opus(GBytes *wav_audio, GError **error)
 {
-    gint          in_fd      = -1;
+    gchar        *dir        = NULL;
     gchar        *in_path    = NULL;
     gchar        *out_path   = NULL;
     gchar        *ffmpeg_err = NULL;
@@ -32,7 +33,6 @@ lc_audio_compress_to_opus(GBytes *wav_audio, GError **error)
     gint          exit_status;
     gconstpointer wav_data;
     gsize         wav_size;
-    gssize        written;
     const gchar  *argv[14];
 
     if (wav_audio == NULL)
@@ -40,25 +40,20 @@ lc_audio_compress_to_opus(GBytes *wav_audio, GError **error)
 
     wav_data = g_bytes_get_data(wav_audio, &wav_size);
 
-    /* --- write input to a temp file --- */
-    in_fd = g_file_open_tmp("lc_tts_XXXXXX", &in_path, error);
-    if (in_fd < 0)
+    /*
+     * Both files are in a directory only this user can enter.  ffmpeg
+     * opens the output by name and follows a link, and beside the input in
+     * a shared /tmp that name could be read off the input's.
+     */
+    dir = g_dir_make_tmp("lc-opus-XXXXXX", error);
+    if (dir == NULL)
         return NULL;
+    in_path  = g_build_filename(dir, "in.wav", NULL);
+    out_path = g_build_filename(dir, "out.ogg", NULL);
 
-    written = write(in_fd, wav_data, wav_size);
-    close(in_fd);
-    in_fd = -1;
-
-    if ((gsize)written != wav_size) {
-        g_set_error(error, G_FILE_ERROR, G_FILE_ERROR_IO,
-                    "lc-audio-compress: short write to '%s' (%"
-                    G_GSSIZE_FORMAT " of %" G_GSIZE_FORMAT " bytes)",
-                    in_path, written, wav_size);
+    if (!g_file_set_contents_full(in_path, wav_data, (gssize)wav_size,
+                                  G_FILE_SET_CONTENTS_NONE, 0600, error))
         goto out;
-    }
-
-    /* --- build output path alongside the input temp file --- */
-    out_path = g_strconcat(in_path, ".ogg", NULL);
 
     /* --- run ffmpeg --- */
     argv[0]  = "ffmpeg";
@@ -111,6 +106,7 @@ lc_audio_compress_to_opus(GBytes *wav_audio, GError **error)
 out:
     if (in_path)  { unlink(in_path);  g_free(in_path); }
     if (out_path) { unlink(out_path); g_free(out_path); }
+    if (dir)      { g_rmdir(dir);     g_free(dir); }
     g_free(ffmpeg_err);
     g_free(out_buf);
     return result;

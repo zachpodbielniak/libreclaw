@@ -465,6 +465,30 @@ void          lc_inbound_message_set_reactions(LcInboundMessage *msg,
 gboolean      lc_inbound_message_get_reactions(const LcInboundMessage *msg);
 
 /**
+ * lc_inbound_message_set_relayed:
+ * @msg: an #LcInboundMessage
+ * @relayed: whether the clawtilla link delivered it for another channel
+ *
+ * Marks a message that runs in a channel's conversation though nobody
+ * wrote it there: the daemon put it in (see `inject_channels`).  The turn
+ * it starts is the daemon's, and not one a person on that channel started.
+ *
+ * Since: 0.51.0
+ */
+void          lc_inbound_message_set_relayed(LcInboundMessage *msg,
+                                             gboolean          relayed);
+
+/**
+ * lc_inbound_message_get_relayed:
+ * @msg: an #LcInboundMessage
+ *
+ * Returns: %TRUE when the clawtilla link delivered @msg for another channel
+ *
+ * Since: 0.51.0
+ */
+gboolean      lc_inbound_message_get_relayed(const LcInboundMessage *msg);
+
+/**
  * lc_inbound_message_set_task:
  * @msg: an #LcInboundMessage
  * @task_id: (nullable): the id of the task this message is a turn of

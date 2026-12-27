@@ -123,6 +123,7 @@ struct _LcClawtillaChannel {
     gboolean shutting_down;
 
     JsonObject *failover;      /* last agent.failover payload, for reconnects */
+    GHashTable *channel_turns; /* turn id -> its chat.turn payload, likewise */
 
     guint reconnect_backoff;   /* base, seconds; 0 disables reconnection */
     guint reconnect_attempts;
@@ -265,7 +266,8 @@ wipe_buffer(const gchar *what,
             gpointer     data,
             gsize        length)
 {
-    explicit_bzero(data, length);
+    if (length > 0)
+        explicit_bzero(data, length);
     if (wipe_hook != NULL)
         wipe_hook(what, data, length);
 }
@@ -2404,7 +2406,8 @@ on_chunk_read(GObject *source, GAsyncResult *result, gpointer user_data)
                 g_byte_array_set_size(self->inbuf, 0);
             } else {
                 line = g_malloc(length + 1);
-                memcpy(line, self->inbuf->data, self->inbuf->len);
+                if (self->inbuf->len > 0)
+                    memcpy(line, self->inbuf->data, self->inbuf->len);
                 memcpy(line + self->inbuf->len, self->chunk + start, piece);
                 line[length] = '\0';
                 wipe_buffer("partial", self->inbuf->data, self->inbuf->len);
@@ -2680,6 +2683,16 @@ connect_established(LcClawtillaChannel *self,
 
         send_frame(self, LC_BRIDGE_FRAME_AGENT_FAILOVER, NULL,
                    self->failover, &failover_error);
+    }
+
+    /* The turns other channels started that still run, likewise. */
+    {
+        GHashTableIter iter;
+        gpointer turn;
+
+        g_hash_table_iter_init(&iter, self->channel_turns);
+        while (g_hash_table_iter_next(&iter, NULL, &turn))
+            send_frame(self, LC_BRIDGE_FRAME_CHAT_TURN, NULL, turn, NULL);
     }
 
     /* Open verifications, likewise: a level the daemon must not miss. */
@@ -3638,6 +3651,7 @@ lc_clawtilla_channel_finalize(GObject *object)
     g_clear_pointer(&self->agent_name, g_free);
     g_clear_pointer(&self->token_file, g_free);
     g_clear_pointer(&self->failover, json_object_unref);
+    g_clear_pointer(&self->channel_turns, g_hash_table_unref);
     if (self->inbuf != NULL) {
         wipe_buffer("partial", self->inbuf->data, self->inbuf->len);
         g_byte_array_unref(self->inbuf);
@@ -3700,6 +3714,8 @@ lc_clawtilla_channel_init(LcClawtillaChannel *self)
     self->connect_timeout_ms = DEFAULT_CONNECT_TIMEOUT_MS;
     self->max_queued_bytes = DEFAULT_MAX_QUEUED_BYTES;
     self->connected = FALSE;
+    self->channel_turns = g_hash_table_new_full(
+        g_str_hash, g_str_equal, g_free, (GDestroyNotify)json_object_unref);
     self->verifications = g_hash_table_new_full(
         g_str_hash, g_str_equal, g_free, (GDestroyNotify)json_object_unref);
     g_weak_ref_init(&self->matrix_tools, NULL);
@@ -3867,6 +3883,54 @@ lc_clawtilla_channel_send_failover(LcClawtillaChannel *self,
                     &error))
         g_debug("clawtilla channel: agent.failover not sent: %s",
                 error->message);
+}
+
+void
+lc_clawtilla_channel_begin_channel_turn(LcClawtillaChannel *self,
+                                        const gchar        *turn_id,
+                                        const gchar        *room_id,
+                                        const gchar        *channel_id,
+                                        const gchar        *sender)
+{
+    JsonObject *payload;
+
+    g_return_if_fail(LC_IS_CLAWTILLA_CHANNEL(self));
+    g_return_if_fail(turn_id != NULL);
+    g_return_if_fail(room_id != NULL);
+    g_return_if_fail(channel_id != NULL);
+
+    payload = json_object_new();
+    json_object_set_string_member(payload, "turn", turn_id);
+    json_object_set_boolean_member(payload, "running", TRUE);
+    json_object_set_string_member(payload, "room_id", room_id);
+    json_object_set_string_member(payload, "channel", channel_id);
+    if (sender != NULL)
+        json_object_set_string_member(payload, "sender", sender);
+
+    /* Kept until it ends, for a daemon that is not there now. */
+    g_hash_table_replace(self->channel_turns, g_strdup(turn_id), payload);
+
+    if (self->connected)
+        send_frame(self, LC_BRIDGE_FRAME_CHAT_TURN, NULL, payload, NULL);
+}
+
+void
+lc_clawtilla_channel_end_channel_turn(LcClawtillaChannel *self,
+                                      const gchar        *turn_id)
+{
+    g_autoptr(JsonObject) payload = NULL;
+
+    g_return_if_fail(LC_IS_CLAWTILLA_CHANNEL(self));
+    g_return_if_fail(turn_id != NULL);
+
+    if (!g_hash_table_remove(self->channel_turns, turn_id) ||
+        !self->connected)
+        return;
+
+    payload = json_object_new();
+    json_object_set_string_member(payload, "turn", turn_id);
+    json_object_set_boolean_member(payload, "running", FALSE);
+    send_frame(self, LC_BRIDGE_FRAME_CHAT_TURN, NULL, payload, NULL);
 }
 
 void

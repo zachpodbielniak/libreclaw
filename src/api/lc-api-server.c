@@ -14,6 +14,7 @@
 #include "util/lc-source.h"
 #include "util/lc-secret.h"
 #include "util/lc-http.h"
+#include "session/lc-session-manager-private.h"
 
 #include <libsoup/soup.h>
 #include <json-glib/json-glib.h>
@@ -3953,6 +3954,12 @@ handle_inject(LcApiServer *self, SoupServerMessage *msg,
     /* Build session key using the channel+room pattern */
     session_key = g_strdup_printf("%s:%s",
         channel_id, room_id ? room_id : "");
+
+    if (lc_session_manager_is_loading(self->session_manager)) {
+        send_json_error(msg, 503,
+                        "Still reading the stored sessions; try again");
+        return;
+    }
 
     session = lc_session_manager_get_or_create(
         self->session_manager, session_key);

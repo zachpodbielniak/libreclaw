@@ -70,8 +70,10 @@ resolve_skills_dir(LcConfig *config)
     const gchar *dir;
     const gchar *workspace;
 
+    /* Absolute, since the drafting CLI is started in it: a relative one
+     * was looked for again from there. */
     if (skill_dir_override != NULL)
-        return g_strdup(skill_dir_override);
+        return g_canonicalize_filename(skill_dir_override, NULL);
 
     dir = lc_config_get_agent_skills_dir(config);
     if (dir == NULL || dir[0] == '\0')

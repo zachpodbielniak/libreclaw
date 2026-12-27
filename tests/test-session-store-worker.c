@@ -234,6 +234,66 @@ test_load_yaml(void)
     remove_temp_dir(dir);
 }
 
+/* The conversation an early message was given. */
+static void
+on_early_session(LcSessionManager *mgr, LcSession *session, gpointer data)
+{
+    gchar **id = data;
+
+    (void)mgr;
+    g_assert_null(*id);
+    *id = g_strdup(lc_session_get_ai_session_id(session));
+}
+
+/*
+ * A message that is there before the stored sessions are read waits for
+ * them, and goes on with the conversation its room had.  It used to begin
+ * a new one, with the old one parked behind it for good.
+ */
+static void
+test_early_message_waits(void)
+{
+    g_autoptr(LcSessionManager) writer = NULL;
+    g_autoptr(LcSessionManager) mgr = NULL;
+    g_autofree gchar *dir = NULL;
+    g_autofree gchar *id = NULL;
+    gint64 until;
+    Beat beat;
+
+    store_test_begin();
+    dir = create_temp_dir();
+    writer = create_test_manager(10);
+    lc_session_manager_set_persist_dir(writer, dir);
+    give_id(writer, "room-load", "uuid-loaded");
+    g_assert_true(lc_session_manager_save_sessions(writer, NULL));
+    g_clear_object(&writer);
+
+    memset(&beat, 0, sizeof(beat));
+    mgr = create_test_manager(10);
+    lc_session_manager_set_persist_dir(mgr, dir);
+    lc_session_manager_test_set_store_delay_ms(STORE_DELAY_MS);
+    lc_session_manager_startup_load_async(mgr, NULL, dir, FALSE, NULL,
+                                          on_startup_loaded, &beat);
+    g_assert_true(lc_session_manager_is_loading(mgr));
+    g_assert_null(lc_session_manager_get_for_message(mgr, "room-load"));
+    lc_session_manager_wait_for_session(mgr, "room-load", on_early_session,
+                                        &id, NULL);
+    while (g_main_context_iteration(NULL, FALSE))
+        ;
+    g_assert_null(id);
+
+    beat_run(&beat);
+    g_assert_true(beat.load_ok);
+    g_assert_false(lc_session_manager_is_loading(mgr));
+    until = g_get_monotonic_time() + 10 * G_USEC_PER_SEC;
+    while (id == NULL && g_get_monotonic_time() < until)
+        g_main_context_iteration(NULL, FALSE);
+    g_assert_cmpstr(id, ==, "uuid-loaded");
+
+    store_test_end();
+    remove_temp_dir(dir);
+}
+
 static void
 test_load_db(void)
 {
@@ -814,6 +874,8 @@ main(int argc, char **argv)
 
     g_test_add_func("/session/store-worker/load-yaml", test_load_yaml);
     g_test_add_func("/session/store-worker/load-db", test_load_db);
+    g_test_add_func("/session/store-worker/early-message-waits",
+                    test_early_message_waits);
     g_test_add_func("/session/store-worker/evict-yaml", test_evict_yaml);
     g_test_add_func("/session/store-worker/evict-db", test_evict_db);
     g_test_add_func("/session/store-worker/archive-yaml", test_archive_yaml);

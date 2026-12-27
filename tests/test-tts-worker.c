@@ -280,14 +280,27 @@ find_audio_file(void)
 	return NULL;
 }
 
+static gboolean
+probe_was_called(void)
+{
+	gboolean called;
+
+	g_mutex_lock(&probe_lock);
+	called = probe_calls > 0;
+	g_mutex_unlock(&probe_lock);
+	return called;
+}
+
 /*
  * The reply's synthesis runs on a worker, the main loop keeps turning
  * while the synthesiser takes its time, and the reply goes out after,
  * with its audio in a file.
  */
 static void
-test_synthesis_is_off_the_main_loop(void)
+test_synthesis_is_off_the_main_loop(gconstpointer data)
 {
+	/* Stop the app while the synthesiser works: the text still goes out */
+	gboolean stop_early = GPOINTER_TO_INT(data);
 	Wire wire = { 0 };
 	Ticker ticker = { 0 };
 	g_autofree gchar *stream_path = NULL;
@@ -308,6 +321,9 @@ test_synthesis_is_off_the_main_loop(void)
 
 	stream_path = g_build_filename(test_dir, "stream.jsonl", NULL);
 	script_path = g_build_filename(test_dir, "grok.sh", NULL);
+	g_mutex_lock(&probe_lock);
+	probe_calls = 0;
+	g_mutex_unlock(&probe_lock);
 	/*
 	 * Take the whole prompt before answering.  A stub that answered
 	 * and exited without reading stdin raced libreclaw's write of the
@@ -392,11 +408,27 @@ test_synthesis_is_off_the_main_loop(void)
 	g_assert_true(g_output_stream_write_all(out, inbound, strlen(inbound),
 		NULL, NULL, &error));
 
+	if (stop_early) {
+		PUMP_UNTIL(probe_was_called());
+		lc_app_stop_embedded(app);
+	}
+
 	/* The reply still goes out, after the synthesis. */
 	PUMP_UNTIL(wire.bodies->len >= 1);
 	g_source_remove(tick_id);
 
 	g_assert_cmpstr(g_ptr_array_index(wire.bodies, 0), ==, "all done");
+	if (stop_early) {
+		gint64 until = g_get_monotonic_time() +
+			3 * PROBE_DELAY_MS * G_TIME_SPAN_MILLISECOND;
+
+		/* Once, and the late audio is left nowhere. */
+		while (g_get_monotonic_time() < until)
+			g_main_context_iteration(NULL, FALSE);
+		g_assert_cmpuint(wire.bodies->len, ==, 1);
+		g_assert_null(find_audio_file());
+		goto out;
+	}
 
 	/* Synthesis was asked for once, and not on the main thread. */
 	g_mutex_lock(&probe_lock);
@@ -416,6 +448,7 @@ test_synthesis_is_off_the_main_loop(void)
 	g_unlink(audio_path);
 
 	lc_app_stop_embedded(app);
+out:
 	g_cancellable_cancel(wire.cancellable);
 	g_socket_service_stop(wire.service);
 	g_clear_object(&wire.service);
@@ -423,6 +456,7 @@ test_synthesis_is_off_the_main_loop(void)
 	g_clear_object(&wire.accepted);
 	g_clear_object(&wire.cancellable);
 	g_clear_pointer(&wire.bodies, g_ptr_array_unref);
+	g_unlink(wire.socket_path);
 	g_free(wire.socket_path);
 }
 
@@ -444,8 +478,10 @@ main(int argc, char *argv[])
 
 	g_test_init(&argc, &argv, NULL);
 
-	g_test_add_func("/tts-worker/synthesis-is-off-the-main-loop",
-		test_synthesis_is_off_the_main_loop);
+	g_test_add_data_func("/tts-worker/synthesis-is-off-the-main-loop",
+		GINT_TO_POINTER(FALSE), test_synthesis_is_off_the_main_loop);
+	g_test_add_data_func("/tts-worker/a-stop-sends-the-text",
+		GINT_TO_POINTER(TRUE), test_synthesis_is_off_the_main_loop);
 
 	return g_test_run();
 }

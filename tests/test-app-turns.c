@@ -872,6 +872,81 @@ test_usage_of_a_cron_turn(void)
 	fx_clear(&fx);
 }
 
+/*
+ * A cron job that names no model, a webhook's prompt and a message of the
+ * API run on the provider the config names.  Their sessions are made with
+ * a Claude Code client, and nothing put the default on them.
+ */
+static void
+test_a_turn_without_a_model_uses_the_default(void)
+{
+	Fx fx = { 0 };
+	g_autoptr(GPtrArray) rows = NULL;
+	LcDbTokenUsage *row;
+	LcSession *session;
+	guint finished = 0;
+
+	fx.dir = g_dir_make_tmp("lc-turns-XXXXXX", NULL);
+	write_codex(fx.dir);
+	fx_init(&fx, CODEX_AI
+		"cron:\n"
+		"  - name: check\n"
+		"    interval_seconds: 1\n"
+		"    payload_kind: ai_prompt\n"
+		"    prompt: look around\n");
+	g_signal_connect(lc_app_get_session_manager(fx.app), "session-created",
+	                 G_CALLBACK(watch_session), &finished);
+	PUMP_UNTIL(finished >= 1);
+
+	/* As the API and the dashboard make one. */
+	session = lc_session_manager_get_or_create(
+		lc_app_get_session_manager(fx.app), "api:room");
+	g_assert_nonnull(session);
+	g_assert_true(AI_IS_CODEX_CLI_CLIENT(lc_session_get_ai_client(session)));
+
+	rows = usage_rows(&fx);
+	g_assert_cmpuint(rows->len, >=, 1);
+	row = g_ptr_array_index(rows, 0);
+	g_assert_cmpstr(row->channel, ==, "cron");
+	g_assert_cmpstr(row->provider, ==, "codex-cli");
+	g_assert_false(flagged(&fx, "turns"));
+	fx_clear(&fx);
+}
+
+/*
+ * A message one channel brings while another still connects is new, and is
+ * answered once.  It was taken for one the last run had left: its sender
+ * was asked to send it again, and it was forgotten if the agent restarted.
+ */
+static void
+test_a_message_while_connecting_is_new(void)
+{
+	Fx fx = { 0 };
+	g_autoptr(GTask) connecting = NULL;
+
+	fx_init(&fx, FLAT_AI
+		"channels:\n  sink:\n    track_messages: true\n");
+	fx_drop_app(&fx);
+	flag(&fx, "hold", TRUE);
+	fx.sink->slow = TRUE;
+	fx_start(&fx);
+	PUMP_UNTIL(fx.sink->connecting != NULL);
+	connecting = g_steal_pointer(&fx.sink->connecting);
+
+	say(&fx, "room", "hello");
+	PUMP_UNTIL(count_lines(fx.dir, "turns") == 1);
+	g_task_return_boolean(connecting, TRUE);
+	PUMP_UNTIL(g_task_get_completed(connecting));
+
+	flag(&fx, "hold", FALSE);
+	PUMP_UNTIL(fx.sink->sent->len >= 1);
+	g_assert_cmpstr(g_ptr_array_index(fx.sink->sent, 0), ==,
+	                "answer from opus");
+	g_assert_cmpstr(ask(&fx, "room", "again"), ==, "answer from opus");
+	g_assert_cmpuint(count_lines(fx.dir, "turns"), ==, 2);
+	fx_clear(&fx);
+}
+
 /* ── cost_budget ─────────────────────────────────────────────────── */
 
 /*
@@ -1413,6 +1488,16 @@ wire_on_line(GObject *source, GAsyncResult *result, gpointer user_data)
 #define WIRE_MEMBER(name) (payload == NULL ? "" : \
 	json_object_get_string_member_with_default(payload, name, ""))
 
+		if (g_strcmp0(kind, "chat.turn") == 0) {
+			g_ptr_array_add(wire->frames, g_strdup_printf(
+				"%s %s %s%s%s%s%s", kind, WIRE_MEMBER("room_id"), " ",
+				WIRE_MEMBER("channel"), WIRE_MEMBER("channel")[0] ? " " : "",
+				WIRE_MEMBER("sender"),
+				json_object_get_boolean_member(payload, "running")
+					? " begun" : "over"));
+			wire_read(wire);
+			return;
+		}
 		g_ptr_array_add(wire->frames, g_strdup_printf("%s %s %s %s%s%s",
 			kind, WIRE_MEMBER("room_id"), WIRE_MEMBER("message_id"),
 			WIRE_MEMBER("outcome"), WIRE_MEMBER("kind"),
@@ -1516,6 +1601,7 @@ typedef struct {
 	Wire                wire;
 	GSocketService     *service;
 	const gchar        *session; /* more lines of "session:", or NULL */
+	const gchar        *inject;  /* one more line of "clawtilla:", or NULL */
 } Linked;
 
 /* An app with a daemon at the other end of its clawtilla channel */
@@ -1592,7 +1678,8 @@ linked_start(Linked *l, const gchar *rest)
 		"  clawtilla:\n"
 		"    enabled: true\n"
 		"    socket: %s/agents.sock\n"
-		"    agent_id: chief\n", rest, l->fx.dir);
+		"    agent_id: chief\n"
+		"%s", rest, l->fx.dir, l->inject != NULL ? l->inject : "");
 	l->fx.session = l->session;
 	write_config(&l->fx, with);
 	fx_start(&l->fx);
@@ -1728,6 +1815,38 @@ test_effort_and_deltas_of_one_message(void)
 			reply = i;
 	}
 	g_assert_cmpuint(delta, <, reply);
+
+	linked_clear(&l);
+}
+
+/*
+ * The daemon is told of a turn somebody started on another channel, as it
+ * begins and as it ends, and by its id both times.  A turn of its own it
+ * is not told of, nor one it put into that channel itself.
+ */
+static void
+test_the_daemon_hears_of_another_channels_turn(void)
+{
+	Linked l = { 0 };
+	Wire *w = &l.wire;
+	const gchar *rest = NAMED_AI;
+
+	linked_init(&l, rest);
+	l.inject = "    inject_channels: [sink]\n";
+	linked_start(&l, rest);
+
+	flag(&l.fx, "hold", TRUE);
+	say(&l.fx, "!room:x", "one");
+	PUMP_UNTIL(wire_count(w, "chat.turn !room:x  sink someone begun") == 1);
+	g_assert_cmpuint(wire_count(w, "chat.turn"), ==, 1);
+	flag(&l.fx, "hold", FALSE);
+	PUMP_UNTIL(wire_count(w, "chat.turn   over") == 1);
+
+	wire_say(w, "desk", "m-1", "two", "");
+	PUMP_UNTIL(wire_count(w, "chat.message_out desk") == 1);
+	wire_say(w, "!room:x", "m-2", "three", ",\"channel\":\"sink\"");
+	PUMP_UNTIL(l.fx.sink->sent->len == 2);
+	g_assert_cmpuint(wire_count(w, "chat.turn"), ==, 2);
 
 	linked_clear(&l);
 }
@@ -1920,6 +2039,8 @@ main(int argc, char *argv[])
 	/* A refused turn and a reload both log at WARNING. */
 	g_log_set_always_fatal(G_LOG_FATAL_MASK | G_LOG_LEVEL_CRITICAL);
 
+	g_test_add_func("/app-turns/link/hears-of-another-channels-turn",
+	                test_the_daemon_hears_of_another_channels_turn);
 	g_test_add_func("/app-turns/link/cancel-is-one-rooms",
 	                test_cancel_is_one_rooms);
 	g_test_add_func("/app-turns/link/cancel-in-a-shared-session",
@@ -1934,6 +2055,10 @@ main(int argc, char *argv[])
 	                test_usage_of_a_silent_turn);
 	g_test_add_func("/app-turns/usage/cron-turn",
 	                test_usage_of_a_cron_turn);
+	g_test_add_func("/app-turns/default-provider/no-model-named",
+	                test_a_turn_without_a_model_uses_the_default);
+	g_test_add_func("/app-turns/start/message-while-connecting",
+	                test_a_message_while_connecting_is_new);
 	g_test_add_func("/app-turns/budget/refuses-a-turn",
 	                test_budget_refuses_a_turn);
 	g_test_add_func("/app-turns/reload/whoever-asked",

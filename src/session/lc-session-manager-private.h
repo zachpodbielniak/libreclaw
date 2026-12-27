@@ -99,6 +99,18 @@ gboolean lc_session_manager_rename_file_finish(
     GError          **error
 );
 
+/*
+ * lc_session_manager_is_loading:
+ *
+ * Whether the stored sessions are still being read at start.  A channel
+ * message and lc_session_manager_process_when_free() wait for it by
+ * themselves; a caller that makes a session directly asks first, or the
+ * conversation the key already has is replaced by a new one.
+ *
+ * Since: 0.51.0
+ */
+gboolean lc_session_manager_is_loading(LcSessionManager *self);
+
 /**
  * LcSessionPrepareFunc:
  * @session: (transfer none): the session about to take the message

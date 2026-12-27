@@ -17,6 +17,7 @@
 #include <json-glib/json-glib.h>
 #include <string.h>
 #include "util/lc-source.h"
+#include "session/lc-session-manager-private.h"
 
 /* ------------------------------------------------------------------ */
 /* Private instance structure                                          */
@@ -1213,6 +1214,12 @@ handle_api_chat_send(
     if (session_key == NULL || session_key[0] == '\0')
         session_key = self->active_session_key;
 
+    if (lc_session_manager_is_loading(self->session_manager)) {
+        send_json_error(msg, 503,
+                        "Still reading the stored sessions; try again");
+        return;
+    }
+
     session = lc_session_manager_get_or_create(
         self->session_manager, session_key);
     if (session == NULL) {
@@ -1863,6 +1870,12 @@ handle_api_commands_run(
         }
 
         sess_key = g_strdup_printf("command::%s", cmd_name);
+        if (lc_session_manager_is_loading(self->session_manager)) {
+            send_json_error(msg, 503,
+                            "Still reading the stored sessions; try again");
+            return;
+        }
+
         session = lc_session_manager_get_or_create(
             self->session_manager, sess_key);
         if (session == NULL) {

@@ -210,6 +210,43 @@ lc_clawtilla_channel_send_failover(LcClawtillaChannel *self,
                                    JsonObject         *payload);
 
 /**
+ * lc_clawtilla_channel_begin_channel_turn:
+ * @self: an #LcClawtillaChannel
+ * @turn_id: a name for the turn, this agent's own
+ * @room_id: the room it answers in, as its channel names it
+ * @channel_id: that channel, never this one
+ * @sender: (nullable): who wrote the message it answers
+ *
+ * Tells clawtilla, with a `chat.turn` frame, that somebody on another
+ * channel started a turn.  The daemon sees nothing of a Matrix
+ * conversation, so it judged what such a turn sends by whichever other
+ * turn the agent had (clawtilla's VENTURE #1017).  Repeated after every
+ * reconnect until lc_clawtilla_channel_end_channel_turn().
+ *
+ * Since: 0.51.0
+ */
+void
+lc_clawtilla_channel_begin_channel_turn(LcClawtillaChannel *self,
+                                        const gchar        *turn_id,
+                                        const gchar        *room_id,
+                                        const gchar        *channel_id,
+                                        const gchar        *sender);
+
+/**
+ * lc_clawtilla_channel_end_channel_turn:
+ * @self: an #LcClawtillaChannel
+ * @turn_id: the name given to lc_clawtilla_channel_begin_channel_turn()
+ *
+ * Tells clawtilla that the turn is over.  Does nothing for one that was
+ * never begun.
+ *
+ * Since: 0.51.0
+ */
+void
+lc_clawtilla_channel_end_channel_turn(LcClawtillaChannel *self,
+                                      const gchar        *turn_id);
+
+/**
  * LcClawtillaSessionDrop:
  *
  * One `chat.session_drop` request waiting for its answer (Since
