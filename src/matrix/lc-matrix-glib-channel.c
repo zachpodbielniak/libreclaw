@@ -3081,6 +3081,30 @@ on_send_failed(
                 error->message);
 }
 
+/*
+ * drop_held_sends:
+ *
+ * What the last run had not sent, matrix-glib keeps in the encrypted
+ * store and shows as failed until the application decides.  A person
+ * would be asked; an agent has nobody to ask, and sending it is wrong
+ * twice over: the caller was told it failed and may have sent it again,
+ * and an answer that turns up a day later answers nothing.  Left alone
+ * they would pile up, in the store and at the end of every timeline.
+ */
+static void
+drop_held_sends(LcMatrixGlibChannel *self)
+{
+    MatrixSendQueue *queue = matrix_client_get_send_queue(self->client);
+    g_autoptr(GPtrArray) held = matrix_send_queue_get_held(queue);
+    guint i;
+
+    for (i = 0; i < held->len; i++)
+        g_warning("matrix-glib: a message to %s was not sent before the "
+                  "last stop, and is dropped",
+                  matrix_event_get_room_id(g_ptr_array_index(held, i)));
+    matrix_send_queue_discard_held(queue);
+}
+
 /* ========================================================================= */
 /* Invites, knocks and room upgrades (VENTURE #478)                          */
 /*                                                                           */
@@ -6053,6 +6077,7 @@ connect_complete(GTask *task)
     self->send_failed_id = g_signal_connect(
         matrix_client_get_send_queue(self->client), "failed",
         G_CALLBACK(on_send_failed), self);
+    drop_held_sends(self);
 
     /* Rooms the store already knew. */
     rooms = matrix_client_get_rooms(self->client);

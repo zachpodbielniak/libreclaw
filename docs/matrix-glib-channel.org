@@ -8,7 +8,7 @@
 
 * Summary
 
-- A second implementation of the "matrix" channel, on [[https://git-ssh.podbielniak.com/zachpodbielniak/matrix-glib][matrix-glib]] v0.24.1 (=deps/matrix-glib=), beside the libsoup channel (=src/channel/lc-matrix-channel.c=) until it reaches parity. It reads and writes *encrypted rooms*.
+- A second implementation of the "matrix" channel, on [[https://git-ssh.podbielniak.com/zachpodbielniak/matrix-glib][matrix-glib]] v0.26.0 (=deps/matrix-glib=), beside the libsoup channel (=src/channel/lc-matrix-channel.c=) until it reaches parity. It reads and writes *encrypted rooms*.
 - Opt-in at build time: =make MATRIX_GLIB=1=. A default build is unchanged and does not need the submodule.
 - It exists *only in the =libreclaw= executable*. liblc --- what clawtilla's daemon and cmacs link --- never contains it and never references matrix-glib, so neither pulls in SQLCipher (decision 0b6f1393, [[file:design/sqlcipher-sqlite.org][design/sqlcipher-sqlite.org]], option 3).
 - Chosen per agent by =channels.matrix.encryption: true= or =channels.matrix.backend: matrix-glib=. Every other key keeps its meaning, so clawtilla's renderer needs no change for the swap.
@@ -248,6 +248,8 @@ Attachments first, one at a time --- loaded, uploaded (encrypted in an encrypted
 The Matrix tools' =send= does not split: one call is one event.  When the body and its HTML together are too large it sends the body alone, and one that is still too large is refused with an error the agent reads.
 
 *A send the server refuses does not stop the room* (VENTURE #1000).  matrix-glib keeps an event it gave up on at the head of its room's queue until somebody retries or cancels it.  The channel cancels it as soon as its caller has been told (or, for a failure that may pass, once its retries are used up), so the next reply goes out; before, one refused message (too large, a permission missing) held back every later one until a restart.  The same holds for reactions and the Matrix tools' sends, which use the same queue.
+
+*What was not sent when the agent stopped is dropped.*  matrix-glib (0.25.0+) keeps an unsent message in the encrypted store and, after a restart, holds it until the application sends or discards it.  The channel discards: the caller was told that the send failed and may have sent it again, and an old answer in a room that went on helps nobody.  Each one is a warning naming the room, never the text.  Test: =/mg-channel/e2ee/restart-drops-held=.
 
 * Creating rooms (VENTURE #478, Since 0.43.0)
 

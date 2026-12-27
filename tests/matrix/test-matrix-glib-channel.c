@@ -2294,7 +2294,7 @@ test_sync_errors_recover(void)
 }
 
 /* Has @path answered by @handler instead. */
-static void
+static MockHandler
 swap_handler(
     Fx                 *fx,
     const gchar        *path,
@@ -2307,11 +2307,14 @@ swap_handler(
         MockRoute *route = g_ptr_array_index(mock->routes, i);
 
         if (g_strcmp0(route->path, path) == 0) {
+            MockHandler before = route->handler;
+
             route->handler = handler;
-            return;
+            return before;
         }
     }
     g_assert_not_reached();
+    return NULL;
 }
 
 /* whoami is answered 404 while this is above zero: a proxy whose
@@ -2982,6 +2985,8 @@ test_send_the_line_is_bounded(void)
     for (i = 0; i < G_N_ELEMENTS(results); i++)
         start_send(fx, "hello", NULL, &results[i]);
     PUMP_UNTIL(results[1].done && results[2].done);
+    /* the queue's five tries, however long a busy machine takes */
+    PUMP_UNTIL(script.puts >= 5);
     pump_for(50);
     for (i = 0; i < G_N_ELEMENTS(results); i++)
         g_assert_true(results[i].done == (i == 1 || i == 2));
@@ -3705,6 +3710,85 @@ bot_identity_key(Fx *fx)
         json_object_get_object_member(devices, BOT_DEVICE), "keys");
     return g_strdup(json_object_get_string_member(keys,
                                                   "curve25519:" BOT_DEVICE));
+}
+
+/* Counts the warnings about a dropped message; logs all of them. */
+static void
+count_dropped(
+    const gchar    *domain,
+    GLogLevelFlags  level,
+    const gchar    *text,
+    gpointer        user_data
+){
+    if ((level & G_LOG_LEVEL_WARNING) != 0 &&
+        strstr(text, "a message to " E2EE_ROOM " was not sent") != NULL)
+        (*(guint *)user_data)++;
+    g_log_default_handler(domain, level, text, NULL);
+}
+
+/*
+ * A reply that was on its way when the agent stopped.  matrix-glib keeps
+ * it for the next run and waits to be told what to do with it: the agent
+ * drops it, and the room goes on.
+ */
+static void
+test_e2ee_restart_drops_held(void)
+{
+    EncFx *e = enc_fx_new();
+    g_autoptr(GPtrArray) held = NULL;
+    g_autoptr(GError) error = NULL;
+    MatrixSendQueue *queue;
+    LcOutboundMessage *out;
+    SendResult result;
+    GLogFunc logger;
+    MockHandler served;
+    guint dropped = 0;
+    guint puts;
+
+    allow_warnings();
+    memset(&script, 0, sizeof script);
+    memset(&result, 0, sizeof result);
+    script.failures = 1000;
+    script.status = 502;
+    script.answer = "{\"errcode\":\"M_UNKNOWN\"}";
+    served = swap_handler(e->fx, "/_matrix/client/v3/rooms/" E2EE_ROOM
+                          "/send/*", h_send_scripted);
+    out = lc_outbound_message_new("matrix", E2EE_ROOM, NULL,
+                                  "yesterday's answer", NULL, NULL);
+    lc_channel_send_message_async(LC_CHANNEL(e->fx->bot), out, NULL, on_sent,
+                                  &result);
+    lc_outbound_message_free(out);
+    PUMP_UNTIL(script.puts >= 1);
+
+    lc_channel_disconnect_async(LC_CHANNEL(e->fx->bot), NULL, NULL, NULL);
+    PUMP_UNTIL(result.done);
+    g_assert_error(result.error, LC_ERROR, LC_ERROR_CHANNEL_SEND);
+    g_clear_error(&result.error);
+    g_clear_object(&e->fx->bot);
+    e->fx->connected = FALSE;
+    pump_for(100);
+
+    puts = script.puts;
+    logger = g_log_set_default_handler(count_dropped, &dropped);
+    enc_bot(e->fx);
+    fx_connect(e->fx);
+    g_log_set_default_handler(logger, NULL);
+    queue = matrix_client_get_send_queue(
+        lc_matrix_glib_channel_get_client(e->fx->bot));
+    held = matrix_send_queue_get_held(queue);
+    g_assert_cmpuint(held->len, ==, 0);
+    pump_for(200);
+    g_assert_cmpuint(script.puts, ==, puts);
+    g_assert_cmpuint(dropped, ==, 1);
+
+    swap_handler(e->fx, "/_matrix/client/v3/rooms/" E2EE_ROOM "/send/*",
+                 served);
+    out = lc_outbound_message_new("matrix", E2EE_ROOM, NULL, "today's",
+                                  NULL, NULL);
+    g_assert_true(bot_send(e->fx, out, &error));
+    g_assert_no_error(error);
+    lc_outbound_message_free(out);
+    enc_fx_free(e);
 }
 
 /*
@@ -11794,6 +11878,8 @@ main(int argc, char *argv[])
                     test_e2ee_key_never_comes);
     g_test_add_func("/mg-channel/e2ee/restart-keeps-device",
                     test_e2ee_restart_keeps_device);
+    g_test_add_func("/mg-channel/e2ee/restart-drops-held",
+                    test_e2ee_restart_drops_held);
     g_test_add_func("/mg-channel/e2ee/needs-state", test_e2ee_needs_state);
     g_test_add_func("/mg-channel/e2ee/plaintext-never-sent",
                     test_plaintext_never_sent_to_encrypted_room);
