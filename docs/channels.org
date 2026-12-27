@@ -165,6 +165,8 @@ Task: "Can you analyze the entire libreclaw source and tell me..."
 2. *Channel-level config* -- =progress_enabled= / =progress_interval= at the channel level (e.g. =channels.matrix.progress_enabled=)
 3. *Channel-type default* -- Matrix defaults to *enabled* at 300 s. Email defaults to *disabled* (progress spam in a mailbox would be annoying).
 
+A room that is listed without =progress_enabled= or =progress_interval= takes the channel's value for the key it leaves out. Before 0.51.2 a listed room was always at =true= and =300=, whatever the channel said.
+
 If the original message was sent in a thread, the progress message replies in the same thread to keep noise contained.
 
 The timer is cancelled the moment the AI response completes, errors out, or is stopped via =!stop= / =!kill=.

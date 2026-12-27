@@ -994,8 +994,8 @@ Each entry in =rooms= is an object with the following fields:
 | =room_id=           | string  | yes      | Matrix room ID to monitor (e.g., =!abc123:example.com=).                                                                                                                             |
 | =model=             | string  | no       | AI model to use for sessions in this room. Overrides the global =ai.model=. Useful for running cheaper models in low-priority rooms.                                                 |
 | =routing_profile=   | string  | no       | Routing profile override for this room. One of ="off"=, ="eco"=, ="auto"=, ="premium"=, ="free"=. Overrides the global =routing.default_profile=. See [[#section-routing][Routing]]. |
-| =progress_enabled=  | boolean | no       | Inherits from channel                                                                                                                                                                |
-| =progress_interval= | integer | no       | Inherits from channel                                                                                                                                                                |
+| =progress_enabled=  | boolean | no       | Inherits from channel (since 0.51.2; it was =true= whatever the channel said)                                                                                                        |
+| =progress_interval= | integer | no       | Inherits from channel (since 0.51.2; it was =300= whatever the channel said)                                                                                                         |
 
 #+begin_src yaml
 channels:

@@ -4873,6 +4873,7 @@ lc_config_get_matrix_room_configs(LcConfig *self)
             YamlNode      *audio_node;
             gboolean       progress_on;
             guint          progress_sec;
+            gint64         interval;
 
             audio_node = yaml_mapping_get_member(entry, "audio");
             if (audio_node != NULL &&
@@ -4882,17 +4883,25 @@ lc_config_get_matrix_room_configs(LcConfig *self)
                     yaml_node_get_mapping(audio_node));
             }
 
-            /* Progress messages: default enabled at 300 s */
+            /*
+             * Progress messages: what the room says, else what the
+             * channel does.  A fixed default here replaced the channel's
+             * setting in every listed room (VENTURE #1076).
+             */
             progress_on = yaml_mapping_get_member(entry,
                               "progress_enabled") != NULL
                           ? yaml_mapping_get_boolean_member(
                                 entry, "progress_enabled")
-                          : TRUE;
-            progress_sec = yaml_mapping_get_member(entry,
-                               "progress_interval") != NULL
-                           ? (guint)yaml_mapping_get_int_member(
-                                 entry, "progress_interval")
-                           : 300;
+                          : lc_config_get_channel_boolean(
+                                self, "matrix", "progress_enabled", TRUE);
+            interval = yaml_mapping_get_member(entry,
+                           "progress_interval") != NULL
+                       ? yaml_mapping_get_int_member(
+                             entry, "progress_interval")
+                       : lc_config_get_channel_int(
+                             self, "matrix", "progress_interval", 300);
+            /* Zero is the default, to LcRoomConfig. */
+            progress_sec = (guint)CLAMP(interval, 0, (gint64)G_MAXINT);
 
             g_ptr_array_add(self->room_configs,
                             lc_room_config_new(room_id, model,

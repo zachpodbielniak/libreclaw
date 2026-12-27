@@ -3046,6 +3046,67 @@ test_config_progress_room_override(void)
 }
 
 /**
+ * test_config_progress_room_inherits_channel:
+ *
+ * A listed room with no progress keys of its own takes the channel's,
+ * each key by itself, and its own keys still win.
+ */
+static void
+test_config_progress_room_inherits_channel(void)
+{
+    static const gchar *yaml =
+        "agent:\n"
+        "  name: test-agent\n"
+        "  workspace: /tmp/test-workspace\n"
+        "channels:\n"
+        "  matrix:\n"
+        "    enabled: true\n"
+        "    progress_enabled: false\n"
+        "    progress_interval: 60\n"
+        "    rooms:\n"
+        "      - room_id: \"!plain:example.com\"\n"
+        "      - room_id: \"!on:example.com\"\n"
+        "        progress_enabled: true\n"
+        "      - room_id: \"!slow:example.com\"\n"
+        "        progress_interval: 900\n"
+        "      - room_id: \"!odd:example.com\"\n"
+        "        progress_interval: -5\n";
+    g_autoptr(LcConfig) config = NULL;
+    g_autoptr(GError)   error  = NULL;
+    g_autofree gchar   *path   = NULL;
+    GPtrArray          *rooms;
+    LcRoomConfig       *rc;
+
+    g_assert_true(write_temp_config_str(yaml, &path, &error));
+    g_assert_no_error(error);
+    config = lc_config_new();
+    g_assert_true(lc_config_load_from_path(config, path, &error));
+    g_assert_no_error(error);
+
+    rooms = lc_config_get_matrix_room_configs(config);
+    g_assert_nonnull(rooms);
+    g_assert_cmpuint(rooms->len, ==, 4);
+
+    rc = g_ptr_array_index(rooms, 0);
+    g_assert_false(lc_room_config_get_progress_enabled(rc));
+    g_assert_cmpuint(lc_room_config_get_progress_interval(rc), ==, 60);
+
+    rc = g_ptr_array_index(rooms, 1);
+    g_assert_true(lc_room_config_get_progress_enabled(rc));
+    g_assert_cmpuint(lc_room_config_get_progress_interval(rc), ==, 60);
+
+    rc = g_ptr_array_index(rooms, 2);
+    g_assert_false(lc_room_config_get_progress_enabled(rc));
+    g_assert_cmpuint(lc_room_config_get_progress_interval(rc), ==, 900);
+
+    /* Never four thousand million seconds. */
+    rc = g_ptr_array_index(rooms, 3);
+    g_assert_cmpuint(lc_room_config_get_progress_interval(rc), ==, 300);
+
+    g_unlink(path);
+}
+
+/**
  * test_config_progress_defaults_no_key:
  *
  * When no progress_enabled / progress_interval keys exist at any
@@ -3920,6 +3981,8 @@ main(int argc, char *argv[])
                     test_config_progress_channel_level);
     g_test_add_func("/config/progress-room-override",
                     test_config_progress_room_override);
+    g_test_add_func("/config/progress-room-inherits-channel",
+                    test_config_progress_room_inherits_channel);
     g_test_add_func("/config/progress-defaults-no-key",
                     test_config_progress_defaults_no_key);
     g_test_add_func("/config/progress-existing-rooms-get-defaults",
