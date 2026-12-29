@@ -6,6 +6,7 @@
  */
 
 #include "libreclaw.h"
+#include "bridge/lc-bridge-private.h"
 
 #include <mcp-mux-transport.h>
 #include <mcp-client.h>
@@ -115,6 +116,8 @@ struct _LcBridgeChannel
 
     gulong                   on_message_id;
     gulong                   on_closed_id;
+    gulong                   on_error_id;
+    gchar                   *too_large;     /* owned; what we refused */
 };
 
 static void lc_bridge_channel_iface_channel_init (LcChannelInterface *iface);
@@ -776,6 +779,20 @@ on_ws_message (SoupWebsocketConnection *conn,
         dispatch_frame_root (self, root);
 }
 
+/* Emitted before "closed" when this end refuses a frame. */
+static void
+on_ws_error (SoupWebsocketConnection *conn, GError *error, gpointer user_data)
+{
+    LcBridgeChannel *self = user_data;
+
+    if (self->too_large != NULL)
+        return;
+    self->too_large = lc_bridge_too_large_reason (conn, error);
+    if (self->too_large != NULL)
+        g_warning ("Bridge %s: closing: %s", self->bridge_id,
+                   self->too_large);
+}
+
 static void
 on_ws_closed (SoupWebsocketConnection *conn, gpointer user_data)
 {
@@ -790,9 +807,11 @@ on_ws_closed (SoupWebsocketConnection *conn, gpointer user_data)
      * it now rather than leave the callers waiting for ever.  That
      * covers calls queued behind a handshake and calls on the wire. */
     {
-        g_autoptr(GError) gone = g_error_new_literal (
+        g_autoptr(GError) gone = g_error_new (
             LC_BRIDGE_ERROR, LC_BRIDGE_ERROR_TRANSPORT,
-            "bridge disconnected before the endpoint answered");
+            "bridge disconnected before the endpoint answered%s%s",
+            self->too_large != NULL ? ": " : "",
+            self->too_large != NULL ? self->too_large : "");
         GHashTableIter it;
         gpointer key, value;
 
@@ -1104,6 +1123,11 @@ lc_bridge_channel_dispose (GObject *object)
         g_signal_handler_disconnect (self->connection, self->on_closed_id);
         self->on_closed_id = 0;
     }
+    if (self->on_error_id != 0 && self->connection != NULL)
+    {
+        g_signal_handler_disconnect (self->connection, self->on_error_id);
+        self->on_error_id = 0;
+    }
     g_clear_object (&self->connection);
     G_OBJECT_CLASS (lc_bridge_channel_parent_class)->dispose (object);
 }
@@ -1116,6 +1140,7 @@ lc_bridge_channel_finalize (GObject *object)
     g_clear_pointer (&self->endpoints,     g_hash_table_unref);
     g_clear_pointer (&self->pending_calls, g_hash_table_unref);
     g_free (self->bridge_id);
+    g_free (self->too_large);
     g_free (self->agent_name);
     G_OBJECT_CLASS (lc_bridge_channel_parent_class)->finalize (object);
 }
@@ -1153,13 +1178,7 @@ lc_bridge_channel_new_for_connection (const gchar             *bridge_id,
     self = g_object_new (LC_TYPE_BRIDGE_CHANNEL, NULL);
     self->bridge_id  = g_strdup (bridge_id);
     self->connection = g_object_ref (connection);
-    soup_websocket_connection_set_max_incoming_payload_size (
-        connection, LC_BRIDGE_MAX_MESSAGE_BYTES);
-#if SOUP_CHECK_VERSION (3, 8, 0)
-    /* A message is limited apart from its frames there. */
-    soup_websocket_connection_set_max_total_message_size (
-        connection, LC_BRIDGE_MAX_MESSAGE_BYTES);
-#endif
+    lc_bridge_accept_large_messages (connection);
     return self;
 }
 
@@ -1190,5 +1209,7 @@ lc_bridge_channel_start (LcBridgeChannel *self)
     self->on_closed_id  = g_signal_connect (self->connection, "closed",
                                              G_CALLBACK (on_ws_closed),
                                              self);
+    self->on_error_id   = g_signal_connect (self->connection, "error",
+                                             G_CALLBACK (on_ws_error), self);
     g_signal_emit_by_name (self, "connection-changed", TRUE);
 }

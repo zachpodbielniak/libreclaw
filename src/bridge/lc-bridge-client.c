@@ -6,6 +6,7 @@
  */
 
 #include "libreclaw.h"
+#include "bridge/lc-bridge-private.h"
 #include "util/lc-http.h"
 
 #include <libsoup/soup.h>
@@ -58,6 +59,7 @@ struct _LcBridgeClient
     SoupWebsocketConnection *connection;     /* owned */
     gulong                   on_message_id;
     gulong                   on_closed_id;
+    gulong                   on_error_id;
 
     gchar                   *url;
     gchar                   *bearer_token;
@@ -382,6 +384,17 @@ on_ws_message (SoupWebsocketConnection *conn,
     dispatch_envelope (self, json_parser_get_root (parser));
 }
 
+/* Emitted before "closed" when this end refuses a frame. */
+static void
+on_ws_error (SoupWebsocketConnection *conn, GError *error, gpointer user_data)
+{
+    LcBridgeClient *self = user_data;
+    g_autofree gchar *reason = lc_bridge_too_large_reason (conn, error);
+
+    if (reason != NULL)
+        g_warning ("Bridge to %s: closing: %s", self->url, reason);
+}
+
 static void
 on_ws_closed (SoupWebsocketConnection *conn, gpointer user_data)
 {
@@ -431,19 +444,15 @@ on_connect_ready (GObject *source, GAsyncResult *result, gpointer user_data)
 
     g_clear_object (&self->connection);
     self->connection   = conn;
-    soup_websocket_connection_set_max_incoming_payload_size (
-        conn, LC_BRIDGE_MAX_MESSAGE_BYTES);
-#if SOUP_CHECK_VERSION (3, 8, 0)
-    /* A message is limited apart from its frames there. */
-    soup_websocket_connection_set_max_total_message_size (
-        conn, LC_BRIDGE_MAX_MESSAGE_BYTES);
-#endif
+    lc_bridge_accept_large_messages (conn);
     self->is_connected = TRUE;
 
     self->on_message_id = g_signal_connect (conn, "message",
                                              G_CALLBACK (on_ws_message), self);
     self->on_closed_id  = g_signal_connect (conn, "closed",
                                              G_CALLBACK (on_ws_closed),  self);
+    self->on_error_id   = g_signal_connect (conn, "error",
+                                             G_CALLBACK (on_ws_error),   self);
 
     reset_endpoint_sessions (self);
     send_hello (self);
@@ -735,6 +744,11 @@ lc_bridge_client_dispose (GObject *object)
     {
         g_signal_handler_disconnect (self->connection, self->on_closed_id);
         self->on_closed_id = 0;
+    }
+    if (self->on_error_id != 0 && self->connection != NULL)
+    {
+        g_signal_handler_disconnect (self->connection, self->on_error_id);
+        self->on_error_id = 0;
     }
     g_clear_object (&self->connection);
     g_clear_object (&self->session);

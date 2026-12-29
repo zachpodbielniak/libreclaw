@@ -12,7 +12,8 @@
  *   2. Chat round trip (client → server, server → client)
  *   3. MCP tool call from the server side that runs on the client
  *      and returns a result
- *   4. Clean teardown
+ *   4. A tool result larger than libsoup's default message limit
+ *   5. Clean teardown
  *
  * This is the highest-fidelity check for the bridge subsystem — if it
  * passes, every layer (proto codec, mux transport, channel, server,
@@ -25,6 +26,7 @@
 #include <libsoup/soup.h>
 
 #include <string.h>
+#include <sys/socket.h>
 
 /* ── echo tool on the client side ─────────────────────────────────── */
 
@@ -434,20 +436,6 @@ test_full_round_trip (void)
         g_assert_true (pump_until (mctx, call_done_pred, &two, 5000));
         assert_echoed (&one, "first");
         assert_echoed (&two, "second");
-    }
-
-    /* ── a result past libsoup's 128 KiB limit: it arrives, and the
-     * bridge is still there ── */
-    {
-        CallCtx big = { NULL, NULL, FALSE };
-        g_autofree gchar *text = g_strnfill (300 * 1024, 'x');
-        g_autoptr(JsonNode) request = echo_request (text);
-
-        lc_bridge_call_mcp_async (LC_BRIDGE (sctx->the_channel), "echoer",
-                                   request, NULL, on_call_mcp_done, &big);
-        g_assert_true (pump_until (mctx, call_done_pred, &big, 5000));
-        assert_echoed (&big, text);
-        g_assert_true (lc_bridge_client_is_connected (cli));
     }
 
     /* ── teardown ── */
@@ -1280,6 +1268,262 @@ test_malformed_frame_answer (void)
     listener_close (&l);
 }
 
+/* ── a result past libsoup's 128 KiB default (VENTURE #1001) ─────── */
+
+#define LARGE_RESULT_BYTES (300 * 1024)
+
+typedef struct
+{
+    gboolean  arrived;
+    GError   *error;
+} LargeProbe;
+
+static void
+on_probe_message (SoupWebsocketConnection *conn,
+                  gint                     type,
+                  GBytes                  *message,
+                  gpointer                 user_data)
+{
+    LargeProbe *probe = user_data;
+
+    (void) conn;
+    (void) type;
+    probe->arrived = g_bytes_get_size (message) == LARGE_RESULT_BYTES;
+}
+
+static void
+on_probe_error (SoupWebsocketConnection *conn,
+                GError                  *error,
+                gpointer                 user_data)
+{
+    LargeProbe *probe = user_data;
+
+    (void) conn;
+    if (probe->error == NULL)
+        probe->error = g_error_copy (error);
+}
+
+static gboolean
+probe_done (gpointer data)
+{
+    LargeProbe *probe = data;
+
+    return probe->arrived || probe->error != NULL;
+}
+
+/* One end of a WebSocket on @fd, taking messages as large as a bridge's. */
+static SoupWebsocketConnection *
+probe_end_new (int                         fd,
+               SoupWebsocketConnectionType type)
+{
+    g_autoptr(GError) error = NULL;
+    g_autoptr(GSocket) socket = g_socket_new_from_fd (fd, &error);
+    g_autoptr(GSocketConnection) stream = NULL;
+    g_autoptr(GUri) uri = NULL;
+    SoupWebsocketConnection *conn;
+
+    g_assert_no_error (error);
+    stream = g_socket_connection_factory_create_connection (socket);
+    uri = g_uri_parse ("ws://127.0.0.1/", SOUP_HTTP_URI_FLAGS, &error);
+    g_assert_no_error (error);
+    conn = soup_websocket_connection_new (G_IO_STREAM (stream), uri, type,
+                                          NULL, NULL, NULL);
+    soup_websocket_connection_set_max_incoming_payload_size (
+        conn, LC_BRIDGE_MAX_MESSAGE_BYTES);
+    return conn;
+}
+
+/*
+ * Whether this libsoup closes a server's WebSocket on a large message
+ * and leaves a program no way to ask otherwise.
+ *
+ * libsoup 3.8 limits a whole message to 128 KiB on a server's connection
+ * and has the property "max-total-message-size" to raise it, which the
+ * bridge does.  Fedora 44's 3.6.6 has the limit, as part of its patch for
+ * CVE-2026-15709, with the number compiled in and no property.  A version
+ * number does not tell its packages apart, so a connection is asked: two
+ * ends on a socketpair, none of them the bridge's.
+ *
+ * With the property there, the answer is always no: the bridge has to
+ * have raised it.
+ */
+static gboolean
+libsoup_limit_is_fixed (GMainContext *mctx)
+{
+    g_autoptr(SoupWebsocketConnection) server = NULL;
+    g_autoptr(SoupWebsocketConnection) client = NULL;
+    g_autofree gchar *text = g_strnfill (LARGE_RESULT_BYTES, 'x');
+    LargeProbe probe = { FALSE, NULL };
+    gboolean fixed;
+    int fds[2];
+
+    g_assert_cmpint (socketpair (AF_UNIX, SOCK_STREAM, 0, fds), ==, 0);
+    server = probe_end_new (fds[0], SOUP_WEBSOCKET_CONNECTION_SERVER);
+    client = probe_end_new (fds[1], SOUP_WEBSOCKET_CONNECTION_CLIENT);
+    if (g_object_class_find_property (G_OBJECT_GET_CLASS (server),
+                                      "max-total-message-size") != NULL)
+        return FALSE;
+
+    g_signal_connect (server, "message", G_CALLBACK (on_probe_message),
+                      &probe);
+    g_signal_connect (server, "error", G_CALLBACK (on_probe_error), &probe);
+    soup_websocket_connection_send_text (client, text);
+    g_assert_true (pump_until (mctx, probe_done, &probe, 5000));
+    fixed = g_error_matches (probe.error, SOUP_WEBSOCKET_ERROR,
+                             SOUP_WEBSOCKET_CLOSE_TOO_BIG);
+    g_clear_error (&probe.error);
+    g_signal_handlers_disconnect_by_data (server, &probe);
+    return fixed;
+}
+
+/* @cli, offering @server as "echoer", connected to @l. */
+static void
+connect_large (Listener       *l,
+               LcBridgeClient *cli,
+               ClientCtx      *cctx,
+               McpServer      *server)
+{
+    g_autofree gchar *url = g_strdup_printf (
+        "ws://127.0.0.1:%u/api/v1/bridge", l->port);
+
+    lc_bridge_client_set_url (cli, url);
+    lc_bridge_client_set_bearer_token (cli, "rmsecret");
+    lc_bridge_client_add_mcp_endpoint (cli, "echoer", NULL, server);
+    lc_bridge_client_connect_async (cli, NULL, on_client_connect_done, cctx);
+    g_assert_true (pump_until (l->mctx, client_connected, cctx, 5000));
+    g_assert_true (pump_until (l->mctx, server_has_endpoints, l->sctx,
+                               5000));
+}
+
+/* A result of 300 KiB arrives, and the bridge is still there. */
+static void
+test_large_result (void)
+{
+    Listener l = { 0 };
+    g_autoptr(LcBridgeClient) cli = NULL;
+    g_autoptr(McpServer) server = echo_server_new ("large");
+    g_autofree gchar *text = g_strnfill (LARGE_RESULT_BYTES, 'x');
+    g_autoptr(JsonNode) request = echo_request (text);
+    ClientCtx *cctx;
+    CallCtx big = { NULL, NULL, FALSE };
+
+    listener_open (&l);
+    if (libsoup_limit_is_fixed (l.mctx))
+    {
+        g_autofree gchar *why = g_strdup_printf (
+            "this libsoup (%u.%u.%u) closes a server's WebSocket on a "
+            "message over 128 KiB and has no setting for it, as Fedora "
+            "44's libsoup3-3.6.6-11 does (CVE-2026-15709): a larger tool "
+            "result drops the bridge here", soup_get_major_version (),
+            soup_get_minor_version (), soup_get_micro_version ());
+
+        g_test_skip (why);
+        listener_close (&l);
+        return;
+    }
+
+    cli = lc_bridge_client_new (l.mctx);
+    cctx = client_ctx_new (l.mctx);
+    connect_large (&l, cli, cctx, server);
+
+    lc_bridge_call_mcp_async (LC_BRIDGE (l.sctx->the_channel), "echoer",
+                               request, NULL, on_call_mcp_done, &big);
+    g_assert_true (pump_until (l.mctx, call_done_pred, &big, 5000));
+    assert_echoed (&big, text);
+    g_assert_true (lc_bridge_client_is_connected (cli));
+
+    lc_bridge_client_disconnect_async (cli, NULL, NULL, NULL);
+    pump_until (l.mctx, client_disconnected, cli, 1000);
+    client_ctx_free (cctx);
+    listener_close (&l);
+}
+
+/* Answers with as many bytes as @user_data points at. */
+static McpToolResult *
+bulk_tool_handler (McpServer    *server,
+                   const gchar  *name,
+                   JsonObject   *arguments,
+                   gpointer      user_data)
+{
+    McpToolResult *result = mcp_tool_result_new (FALSE);
+    g_autofree gchar *text = g_strnfill (*(gsize *) user_data, 'x');
+
+    (void) server;
+    (void) name;
+    (void) arguments;
+    mcp_tool_result_add_text (result, text);
+    return result;
+}
+
+/* Collects warnings. */
+static void
+on_bridge_warning (const gchar    *domain,
+                   GLogLevelFlags  level,
+                   const gchar    *message,
+                   gpointer        user_data)
+{
+    (void) domain;
+    (void) level;
+    g_string_append_printf (user_data, "%s\n", message);
+}
+
+/*
+ * A result past the limit there is closes the bridge, and then the call's
+ * error and the log say that a message was too large, and which limit it
+ * met (VENTURE #1100).  That is libsoup's 128 KiB where it cannot
+ * be raised, else our own 32 MiB.
+ */
+static void
+test_too_large_result (void)
+{
+    Listener l = { 0 };
+    g_autoptr(LcBridgeClient) cli = NULL;
+    g_autoptr(McpServer) server = mcp_server_new ("bulk", "1.0.0");
+    g_autoptr(McpTool) tool = mcp_tool_new ("echo", "answers in bulk");
+    g_autoptr(JsonNode) request = echo_request ("x");
+    g_autoptr(GString) warnings = g_string_new (NULL);
+    ClientCtx *cctx;
+    CallCtx call = { NULL, NULL, FALSE };
+    const gchar *limit;
+    GLogLevelFlags old_fatal;
+    gsize bytes;
+    guint handler;
+
+    listener_open (&l);
+    if (libsoup_limit_is_fixed (l.mctx))
+    {
+        bytes = LARGE_RESULT_BYTES;
+        limit = "a message was larger than the 128 KiB that this libsoup";
+    }
+    else
+    {
+        bytes = LC_BRIDGE_MAX_MESSAGE_BYTES + 1;
+        limit = "a message was larger than the bridge's limit of 32 MiB";
+    }
+    mcp_server_add_tool (server, tool, bulk_tool_handler, &bytes, NULL);
+    cli = lc_bridge_client_new (l.mctx);
+    cctx = client_ctx_new (l.mctx);
+    connect_large (&l, cli, cctx, server);
+
+    old_fatal = g_log_set_always_fatal (G_LOG_FATAL_MASK
+                                        | G_LOG_LEVEL_CRITICAL);
+    handler = g_log_set_handler ("LibreClaw", G_LOG_LEVEL_WARNING,
+                                 on_bridge_warning, warnings);
+    lc_bridge_call_mcp_async (LC_BRIDGE (l.sctx->the_channel), "echoer",
+                               request, NULL, on_call_mcp_done, &call);
+    g_assert_true (pump_until (l.mctx, call_done_pred, &call, 20000));
+    g_assert_true (pump_until (l.mctx, client_disconnected, cli, 5000));
+    g_log_remove_handler ("LibreClaw", handler);
+    g_log_set_always_fatal (old_fatal);
+
+    g_assert_error (call.error, LC_BRIDGE_ERROR, LC_BRIDGE_ERROR_TRANSPORT);
+    g_assert_nonnull (strstr (call.error->message, limit));
+    g_assert_nonnull (strstr (warnings->str, limit));
+    g_clear_error (&call.error);
+    client_ctx_free (cctx);
+    listener_close (&l);
+}
+
 int
 main (int argc, char **argv)
 {
@@ -1301,5 +1545,9 @@ main (int argc, char **argv)
                      test_removed_endpoint);
     g_test_add_func ("/lc/bridge/e2e/malformed-frame",
                      test_malformed_frame_answer);
+    g_test_add_func ("/lc/bridge/e2e/large-result",
+                     test_large_result);
+    g_test_add_func ("/lc/bridge/e2e/too-large-result",
+                     test_too_large_result);
     return g_test_run ();
 }

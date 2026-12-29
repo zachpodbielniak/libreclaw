@@ -6,6 +6,7 @@
  */
 
 #include "libreclaw.h"
+#include "bridge/lc-bridge-private.h"
 
 #include <string.h>
 
@@ -203,4 +204,51 @@ lc_bridge_proto_encode_error (const gchar *id,
     envelope = lc_bridge_proto_encode (LC_BRIDGE_FRAME_CONTROL_ERROR,
                                        id, payload);
     return envelope;
+}
+
+/* ── message size ─────────────────────────────────────────────────── */
+
+/* libsoup 3.8's limit on a whole message, next to the older one on a
+ * frame.  Looked up by name at run time: which libsoup is running is not
+ * settled by the headers of the build. */
+#define TOTAL_SIZE_PROPERTY "max-total-message-size"
+
+static gboolean
+total_size_can_be_set (SoupWebsocketConnection *connection)
+{
+    return g_object_class_find_property (G_OBJECT_GET_CLASS (connection),
+                                         TOTAL_SIZE_PROPERTY) != NULL;
+}
+
+void
+lc_bridge_accept_large_messages (SoupWebsocketConnection *connection)
+{
+    soup_websocket_connection_set_max_incoming_payload_size (
+        connection, LC_BRIDGE_MAX_MESSAGE_BYTES);
+    if (total_size_can_be_set (connection))
+        g_object_set (connection, TOTAL_SIZE_PROPERTY,
+                      (guint64) LC_BRIDGE_MAX_MESSAGE_BYTES, NULL);
+}
+
+gchar *
+lc_bridge_too_large_reason (SoupWebsocketConnection *connection,
+                            const GError            *error)
+{
+    if (!g_error_matches (error, SOUP_WEBSOCKET_ERROR,
+                          SOUP_WEBSOCKET_CLOSE_TOO_BIG))
+        return NULL;
+
+    /* Fedora 44's libsoup 3.6.6 has 3.8's limit, and its words for it,
+     * with 128 KiB compiled in and no property (VENTURE #1100). */
+    if (!total_size_can_be_set (connection)
+        && strstr (error->message, TOTAL_SIZE_PROPERTY) != NULL)
+        return g_strdup_printf (
+            "a message was larger than the 128 KiB that this libsoup "
+            "(%u.%u.%u) allows a server, a limit it has no setting for; "
+            "libsoup 3.8 has one", soup_get_major_version (),
+            soup_get_minor_version (), soup_get_micro_version ());
+
+    return g_strdup_printf ("a message was larger than the bridge's limit "
+                            "of %d MiB",
+                            LC_BRIDGE_MAX_MESSAGE_BYTES / (1024 * 1024));
 }
