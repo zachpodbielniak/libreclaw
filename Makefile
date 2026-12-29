@@ -592,8 +592,20 @@ $(TEST_PLUGIN_DIR)/liblc-plugin-%.so: $(TESTDIR)/plugin-fixtures/%.c $(LIB_STATI
 	mkdir -p $(TEST_PLUGIN_DIR)
 	$(CC) $(CFLAGS) -fPIC -shared -I$(SRCDIR) $< -o $@ $(LDFLAGS_SAN)
 
-$(OUTDIR)/tests/test-plugin: $(TEST_PLUGINS)
-$(OUTDIR)/tests/test-plugin: private CFLAGS += -DTEST_PLUGIN_DIR='"$(abspath $(TEST_PLUGIN_DIR))"'
+# The plugins under plugins/, built by the recipe of `make plugins` itself
+# and loaded by test-plugin.  Nothing else ran that recipe, and it stayed
+# broken from the day libreclaw.h included a bundled header (VENTURE
+# #1100).  Not into $(PLUGIN_OUTDIR): $(BIN_TARGET) loads what is there.
+TEST_SHIPPED_DIR = $(OUTDIR)/tests/shipped-plugins
+TEST_SHIPPED = $(TEST_SHIPPED_DIR)/liblc-plugin-example.so
+
+$(TEST_SHIPPED): $(wildcard $(PLUGINS_SRCDIR)/*/*.[ch]) config.mk $(LIB_STATIC) | $(OUTDIR)/tests
+	$(MAKE) --no-print-directory plugins PLUGIN_OUTDIR=$(TEST_SHIPPED_DIR)
+
+$(OUTDIR)/tests/test-plugin: $(TEST_PLUGINS) $(TEST_SHIPPED)
+$(OUTDIR)/tests/test-plugin: private CFLAGS += \
+	-DTEST_PLUGIN_DIR='"$(abspath $(TEST_PLUGIN_DIR))"' \
+	-DTEST_SHIPPED_DIR='"$(abspath $(TEST_SHIPPED_DIR))"'
 
 # test-client-async exercises liblc-client, which liblc does not contain
 # (VENTURE #704), so it links the client library instead.

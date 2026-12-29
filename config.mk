@@ -446,6 +446,10 @@ TYPELIB_FILE = $(OUTDIR)/$(GIR_NAMESPACE)-$(GIR_VERSION).typelib
 PLUGINS_SRCDIR = plugins
 PLUGIN_OUTDIR = $(OUTDIR)/plugins
 PLUGIN_SYSTEM_DIR = $(LIBDIR)/$(PROJECT_NAME)/plugins
+# libreclaw.h includes the headers of the bundled libraries, so a plugin
+# needs their include paths too.
 PLUGIN_CFLAGS = $(CFLAGS_BASE) $(CFLAGS_OPT) $(PKG_CFLAGS) \
+                $(AI_GLIB_CFLAGS) $(YAML_GLIB_CFLAGS) $(PODOMATION_CFLAGS) \
+                $(MCP_GLIB_CFLAGS) $(HTMX_GLIB_CFLAGS) \
                 -DLC_COMPILATION -I$(SRCDIR) -I$(OUTDIR)
 PLUGIN_LDFLAGS = -shared $(PKG_LIBS)

@@ -381,20 +381,20 @@ make DEBUG=1 plugins        # debug build
 
 Output: =build/{release,debug}/plugins/liblc-plugin-my-plugin.so=
 
+=make test= builds everything under =plugins/= the same way and loads the example from it (=/plugin/manager-loads-example=, VENTURE #1100).
+
 *** Manual Compilation
-If building outside the tree:
+If building outside the tree, against an installed libreclaw (=make install=):
 
 #+begin_src sh
 gcc -std=gnu89 -shared -fPIC \
-    $(pkg-config --cflags glib-2.0 gobject-2.0 gmodule-2.0) \
-    -I/path/to/libreclaw/src \
-    -DLC_COMPILATION \
+    $(pkg-config --cflags libreclaw-1.0 gmodule-2.0) \
     -o liblc-plugin-my-plugin.so \
     lc-plugin-my-plugin.c \
     $(pkg-config --libs glib-2.0 gobject-2.0 gmodule-2.0)
 #+end_src
 
-Note: =-DLC_COMPILATION= is required to bypass the =LC_INSIDE= header guard. The plugin includes =<libreclaw.h>= which sets this automatically when compiling within the tree.
+=<libreclaw.h>= includes headers of the bundled libraries (ai-glib, mcp-glib, podomation), so =-I/path/to/libreclaw/src= alone is not enough; =libreclaw-1.0.pc= names the installed copies.  =make plugins= passes the paths under =deps/=.
 
 ** Installing Plugins
 Copy the built =.so= to any directory in the plugin search order:

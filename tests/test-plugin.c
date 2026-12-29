@@ -523,6 +523,44 @@ test_plugin_manager_failed_activation_not_filed(void)
     g_unsetenv("LC_PLUGIN_PATH");
 }
 
+/**
+ * test_plugin_manager_loads_example:
+ *
+ * VENTURE #1100: `make plugins` did not compile and no test built a
+ * plugin with it.  The example it builds loads, activates and answers
+ * its command.
+ */
+static void
+test_plugin_manager_loads_example(void)
+{
+    g_autoptr(LcPluginManager) mgr = NULL;
+    g_autoptr(LcOutboundMessage) reply = NULL;
+    g_autoptr(GError) error = NULL;
+    LcInboundMessage *msg;
+    GPtrArray *commands;
+    LcPlugin *plugin;
+
+    g_setenv("LC_PLUGIN_PATH", TEST_SHIPPED_DIR, TRUE);
+    mgr = lc_plugin_manager_new();
+    g_assert_true(lc_plugin_manager_scan(mgr, NULL, &error));
+    g_assert_no_error(error);
+    g_unsetenv("LC_PLUGIN_PATH");
+
+    commands = lc_plugin_manager_get_command_plugins(mgr);
+    g_assert_cmpuint(commands->len, ==, 1);
+    plugin = LC_PLUGIN(g_ptr_array_index(commands, 0));
+    g_assert_cmpstr(lc_plugin_get_name(plugin), ==, "Example Ping");
+
+    msg = lc_inbound_message_new("test", "user1", "User", NULL, NULL,
+                                 "!ping", 0);
+    reply = lc_command_handler_handle_command(LC_COMMAND_HANDLER(plugin),
+                                              msg);
+    g_assert_nonnull(reply);
+    g_assert_cmpstr(lc_outbound_message_get_body(reply), ==,
+                    "pong! (from User)");
+    lc_inbound_message_free(msg);
+}
+
 /* ================================================================= */
 /* main                                                               */
 /* ================================================================= */
@@ -548,6 +586,8 @@ main(int argc, char *argv[])
                     test_plugin_manager_failed_activation_not_filed);
     g_test_add_func("/plugin/manager-env-path-absolute-accepted",
                     test_plugin_manager_env_path_absolute_accepted);
+    g_test_add_func("/plugin/manager-loads-example",
+                    test_plugin_manager_loads_example);
 
     return g_test_run();
 }
