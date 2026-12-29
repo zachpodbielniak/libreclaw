@@ -443,6 +443,8 @@ A folder of =folders= that the server does not let be selected (misspelt, remove
 
 Replies are sent one at a time, in order, on a worker thread (VENTURE #1000): a slow SMTP server delays the mail and nothing else.  One connect, read or write waits 30 seconds at most.  A disconnect completes once the replies already handed over have been sent.
 
+The SMTP login is Cyrus SASL's, and each of its mechanisms is a package of its own.  Most servers ask for PLAIN: on Fedora install =cyrus-sasl-plain=, which nothing pulls in by itself.  Without it every reply fails with /SMTP auth failed/ (VENTURE #1100).
+
 *** Sender authentication
 :PROPERTIES:
 :CUSTOM_ID: email-sender-authentication

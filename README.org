@@ -166,8 +166,10 @@ All public symbols use the =lc_= prefix (types: =Lc=, macros: =LC_=).
 sudo dnf install gcc make \
     glib2-devel libsoup3-devel json-glib-devel libyaml-devel cmark-devel \
     sqlite-devel libetpan-devel libpq-devel libdex-devel \
-    libssh2-devel libvirt-devel
+    libssh2-devel libvirt-devel cyrus-sasl-plain
 #+end_src
+
+=cyrus-sasl-plain= is a run-time package: without it the email channel cannot log in to an SMTP server that offers PLAIN, and =make test= skips the tests that do (VENTURE #1100).
 
 *Ubuntu/Debian:*
 

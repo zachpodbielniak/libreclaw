@@ -14,6 +14,7 @@
 #include "channel/lc-email-channel-private.h"
 
 #include <glib/gstdio.h>
+#include <gmodule.h>
 #include <string.h>
 
 /* Not loopback as written, and still this machine. */
@@ -616,6 +617,56 @@ static const TlsCase tls_wrong_name = {
 static const TlsCase tls_none = {
     TLS_REFUSED, server_pem, ca_pem, FALSE };
 
+/* Whether SASL can log in the way the fake SMTP server asks, PLAIN. */
+static gboolean sasl_plain = TRUE;
+
+/*
+ * have_sasl_plain:
+ *
+ * libetpan leaves an SMTP login to Cyrus SASL, whose mechanisms are
+ * modules loaded at run time, each in a package of its own.  So the
+ * library this process runs with is asked, not a file name looked for.
+ * It is there because libetpan links it; its headers are not a
+ * dependency of ours, hence the lookup by name.  A libetpan without SASL
+ * has its own PLAIN.
+ */
+static gboolean
+have_sasl_plain(void)
+{
+    int (*client_init)(const void *callbacks) = NULL;
+    int (*client_done)(void) = NULL;
+    const char **(*list)(void) = NULL;
+    GModule *self = g_module_open(NULL, G_MODULE_BIND_LAZY);
+    const char **names;
+    gboolean found = FALSE;
+
+    g_assert_nonnull(self);
+    if (g_module_symbol(self, "sasl_client_init", (gpointer *)&client_init) &&
+        g_module_symbol(self, "sasl_client_done", (gpointer *)&client_done) &&
+        g_module_symbol(self, "sasl_global_listmech", (gpointer *)&list))
+    {
+        g_assert_cmpint(client_init(NULL), ==, 0);
+        for (names = list(); names != NULL && *names != NULL; names++)
+            found = found || g_ascii_strcasecmp(*names, "PLAIN") == 0;
+        client_done();
+    } else {
+        found = TRUE;
+    }
+    g_module_close(self);
+    return found;
+}
+
+/* Skips a test that logs in to the fake SMTP server when SASL cannot. */
+static gboolean
+skip_without_plain(void)
+{
+    if (sasl_plain)
+        return FALSE;
+    g_test_skip("Cyrus SASL has no PLAIN mechanism here; install "
+                "cyrus-sasl-plain (Fedora)");
+    return TRUE;
+}
+
 /* The IMAP password goes to a server that proved its name, and only
  * then (VENTURE #997). */
 static void
@@ -675,11 +726,15 @@ static void
 test_smtp_password(gconstpointer data)
 {
     const TlsCase *c = data;
-    FakeMail *f = fake_mail_new(TRUE, c->tls, c->certificate, 0);
+    FakeMail *f;
     Fixture fx = { 0 };
     g_autoptr(GError) error = NULL;
     g_autofree gchar *seen = NULL;
 
+    /* The other cases end before a login. */
+    if (c->good && skip_without_plain())
+        return;
+    f = fake_mail_new(TRUE, c->tls, c->certificate, 0);
     fake_mail_start(f);
     fixture_open(&fx, FAR_HOST, 0, f->port, c->trusted);
     g_assert_cmpint(send_wait(&fx, &error), ==, c->good);
@@ -773,7 +828,7 @@ test_silent_server_does_not_hold_the_loop(void)
 static void
 test_sends_in_order_before_the_disconnect(void)
 {
-    FakeMail *f = fake_mail_new(TRUE, TLS_REFUSED, server_pem, 0);
+    FakeMail *f;
     Fixture fx = { 0 };
     g_autoptr(GAsyncResult) first = NULL;
     g_autoptr(GAsyncResult) second = NULL;
@@ -782,6 +837,9 @@ test_sends_in_order_before_the_disconnect(void)
     const gchar *a;
     const gchar *b;
 
+    if (skip_without_plain())
+        return;
+    f = fake_mail_new(TRUE, TLS_REFUSED, server_pem, 0);
     fake_mail_start(f);
     fixture_open(&fx, "127.0.0.1", 0, f->port, NULL);
     send_async(&fx, "part one", &first);
@@ -1056,6 +1114,8 @@ main(
     g_test_init(&argc, &argv, NULL);
     g_log_set_always_fatal(G_LOG_FATAL_MASK | G_LOG_LEVEL_CRITICAL);
     g_log_set_handler("LibreClaw", G_LOG_LEVEL_WARNING, on_warning, NULL);
+    /* Before a test starts a thread that may use SASL itself. */
+    sasl_plain = have_sasl_plain();
 
     g_test_add_data_func("/email-transport/imap/trusted", &tls_good,
                          test_imap_password);

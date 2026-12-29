@@ -60,6 +60,9 @@ Required Fedora packages - these are the `PKG_DEPS` in `config.mk`, plus
 
 Plus `gcc` and `make` to build, and `gobject-introspection-devel` for the
 `.gir`/`.typelib` step (auto-disabled when `g-ir-scanner` is absent).
+`cyrus-sasl-plain` is needed at run time, by the email channel's SMTP login
+and its tests: libetpan pulls in Cyrus SASL without the PLAIN mechanism.
+Without it `make test` skips two tests of test-email-transport by name.
 
 Adding a dependency means adding it to `PKG_DEPS` *and* layering the package
 into the image. A package that is missing from `PKG_DEPS` makes `pkg-config`
