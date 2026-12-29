@@ -271,7 +271,8 @@ struct _LcSession
     GTask               *parked_turn;
     GError              *setup_error;        /* guarded by step_lock */
 
-    gchar               *last_ai_model;      /* model used for last call (owned) */
+    gchar               *last_ai_model;      /* model that answered the last call (owned) */
+    gchar               *last_asked_model;   /* what it was asked for as (owned) */
     gchar               *last_ai_provider;   /* backend of last call (owned) */
     gint                 last_input_tokens;  /* input tokens from last call */
     gint                 last_output_tokens; /* output tokens from last call */
@@ -1592,6 +1593,7 @@ lc_session_finalize(GObject *object)
     g_free(self->effort_level);
     lc_routing_config_free(self->routing_config);
     lc_route_decision_free(self->last_route);
+    g_free(self->last_asked_model);
     g_free(self->last_ai_model);
     g_free(self->last_ai_provider);
     g_free(self->last_provider_session);
@@ -3964,6 +3966,7 @@ session_note_usage(LcSession   *self,
                    const gchar *used_model)
 {
     AiUsage *usage;
+    const gchar *answered;
     gint64 cost;
     gint input = 0;
     gint output = 0;
@@ -4005,8 +4008,20 @@ session_note_usage(LcSession   *self,
     self->last_provider_session =
         g_strdup(ai_cli_client_get_session_id(cli_client));
 
+    /*
+     * The model that answered, as the backend reports it: the setting may
+     * be an alias, and "opus" has stood for several models over time
+     * (VENTURE #1082).  A backend that does not say answers with the
+     * setting, or with nothing.
+     */
+    answered = ai_response_get_model(response);
+    if (answered == NULL || answered[0] == '\0')
+        answered = used_model;
+
     g_free(self->last_ai_model);
-    self->last_ai_model = g_strdup(used_model);
+    self->last_ai_model = g_strdup(answered);
+    g_free(self->last_asked_model);
+    self->last_asked_model = g_strdup(used_model);
     /*
      * Off the client that ran the turn, not self->cli_type: the main
      * thread may have swapped the session's client while this turn was
@@ -7413,6 +7428,13 @@ lc_session_get_last_ai_model(LcSession *self)
 {
     g_return_val_if_fail(LC_IS_SESSION(self), NULL);
     return self->last_ai_model;
+}
+
+const gchar *
+lc_session_get_last_asked_model(LcSession *self)
+{
+    g_return_val_if_fail(LC_IS_SESSION(self), NULL);
+    return self->last_asked_model;
 }
 
 const gchar *

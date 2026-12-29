@@ -1778,6 +1778,32 @@ lc_subagent_reap(LcSubagent  *self,
     return ok;
 }
 
+gchar *
+lc_subagent_dup_job_asked_model(LcSubagent  *self,
+                                const gchar *job_id)
+{
+    g_autofree gchar *path = NULL;
+    g_autoptr(JsonParser) parser = json_parser_new();
+    const gchar *asked;
+    JsonNode *root;
+
+    g_return_val_if_fail(LC_IS_SUBAGENT(self), NULL);
+    g_return_val_if_fail(job_id != NULL, NULL);
+
+    path = job_usage_path(self, job_id);
+    if (!lc_guarded_exists(path) || !load_json(parser, path, NULL))
+        return NULL;
+
+    root = json_parser_get_root(parser);
+    if (root == NULL || !JSON_NODE_HOLDS_OBJECT(root))
+        return NULL;
+
+    asked = json_object_get_string_member_with_default(
+        json_node_get_object(root), "asked_model", NULL);
+
+    return asked != NULL && asked[0] != '\0' ? g_strdup(asked) : NULL;
+}
+
 gboolean
 lc_subagent_read_job_usage(LcSubagent   *self,
                            const gchar  *job_id,

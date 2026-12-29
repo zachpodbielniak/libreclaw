@@ -1349,7 +1349,8 @@ test_session_process_timeout(gconstpointer data)
  * token_usage.provider used to receive the model a second time, because
  * the session only kept the model.  The provider is the backend of the
  * client that answered -- here a fake `claude`, so "claude-code" -- and
- * must not be the model ("sonnet").
+ * must not be the model.  The model is the one the CLI says answered, not
+ * the alias the session was set to (VENTURE #1082).
  */
 static void
 test_session_records_provider(void)
@@ -1366,6 +1367,7 @@ test_session_records_provider(void)
         "#!/bin/sh\ncat >/dev/null\n"
         "printf '%s\\n' '{\"type\":\"result\",\"subtype\":\"success\","
         "\"is_error\":false,\"result\":\"ok\",\"session_id\":\"prov\","
+        "\"modelUsage\":{\"claude-sonnet-9\":{\"outputTokens\":2}},"
         "\"usage\":{\"input_tokens\":5,\"output_tokens\":2}}'\n",
         -1, NULL));
     g_assert_cmpint(g_chmod(script, 0700), ==, 0);
@@ -1385,7 +1387,10 @@ test_session_records_provider(void)
     g_assert_no_error(result.error);
     g_assert_cmpstr(lc_session_get_last_ai_provider(session), ==,
                     "claude-code");
-    g_assert_cmpstr(lc_session_get_last_ai_model(session), ==, "sonnet");
+    /* The model that answered, and beside it the name it was asked for. */
+    g_assert_cmpstr(lc_session_get_last_ai_model(session), ==,
+                    "claude-sonnet-9");
+    g_assert_cmpstr(lc_session_get_last_asked_model(session), ==, "sonnet");
     g_clear_pointer(&result.out, lc_outbound_message_free);
 
     g_clear_object(&session);

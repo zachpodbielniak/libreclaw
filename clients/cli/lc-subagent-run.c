@@ -107,7 +107,8 @@ static void
 write_usage_file(const gchar *path,
                  AiUsage     *usage,
                  const gchar *provider,
-                 const gchar *model)
+                 const gchar *model,
+                 const gchar *asked_model)
 {
     g_autoptr(JsonBuilder) b = json_builder_new();
     g_autoptr(JsonGenerator) gen = json_generator_new();
@@ -126,6 +127,9 @@ write_usage_file(const gchar *path,
     json_builder_add_string_value(b, provider != NULL ? provider : "");
     json_builder_set_member_name(b, "model");
     json_builder_add_string_value(b, model != NULL ? model : "");
+    /* The name it was run with, which is the one a price is set for. */
+    json_builder_set_member_name(b, "asked_model");
+    json_builder_add_string_value(b, asked_model != NULL ? asked_model : "");
     json_builder_set_member_name(b, "input_tokens");
     json_builder_add_int_value(b, ai_usage_get_input_tokens(usage));
     json_builder_set_member_name(b, "output_tokens");
@@ -173,6 +177,7 @@ lc_subagent_run_run(gint    argc,
     g_autofree gchar *model = NULL;
     g_autofree gchar *system_prompt = NULL;
     g_autofree gchar *content = NULL;   /* get_text() is transfer-full */
+    const gchar *answered;
     const gchar *workspace = NULL;
     GList *messages = NULL;
 
@@ -267,9 +272,13 @@ lc_subagent_run_run(gint    argc,
     if (content != NULL)
         g_print("%s\n", content);
 
+    /* The model that answered, where the backend says (VENTURE #1082). */
+    answered = ai_response_get_model(response);
     write_usage_file(opt_usage_file,
                      ai_response_get_usage(response),
                      lc_client_factory_type_name(client),
+                     answered != NULL && answered[0] != '\0' ? answered
+                                                             : model,
                      model);
 
     return EXIT_SUCCESS;

@@ -12797,6 +12797,7 @@ lc_app_record_usage(
     const gchar *room_id,
     const gchar *provider,
     const gchar *model,
+    const gchar *asked_model,
     gint64       input_tokens,
     gint64       output_tokens,
     gint64       reported_cost_micros,
@@ -12834,8 +12835,16 @@ lc_app_record_usage(
             if (reported_cost_micros >= 0) {
                 cost_micros = reported_cost_micros;
             } else if (self->price_table != NULL) {
+                /*
+                 * By the configured name where that has a price: an
+                 * operator who priced "opus" priced the turns run as it.
+                 */
+                gboolean asked = lc_model_price_table_lookup(
+                    self->price_table, asked_model, NULL, NULL, NULL);
+
                 cost_micros = lc_model_price_table_cost_micros(
-                    self->price_table, model, input_tokens, output_tokens);
+                    self->price_table, asked ? asked_model : model,
+                    input_tokens, output_tokens);
             }
             w->kind   = DB_WRITE_TOKEN_USAGE;
             w->micros = cost_micros;
@@ -12873,6 +12882,7 @@ lc_app_record_turn_usage(
         room_id,
         lc_session_get_last_ai_provider(session),
         lc_session_get_last_ai_model(session),
+        lc_session_get_last_asked_model(session),
         (gint64)lc_session_get_last_input_tokens(session),
         (gint64)lc_session_get_last_output_tokens(session),
         lc_session_get_last_cost_micros(session),
@@ -13142,12 +13152,16 @@ on_subagent_job_completed(
                                             &in_tokens,
                                             &out_tokens))
         {
+            g_autofree gchar *asked_model = lc_subagent_dup_job_asked_model(
+                subagent, lc_subagent_job_get_id(job));
+
             lc_app_record_usage(self,
                                 lc_subagent_job_get_session_key(job),
                                 origin_channel,
                                 lc_subagent_job_get_origin_room(job),
                                 usage_provider,
                                 usage_model,
+                                asked_model,
                                 in_tokens,
                                 out_tokens,
                                 /* The sidecar carries tokens and no
@@ -14924,7 +14938,7 @@ lc_app_test_record_usage_total(
     g_return_if_fail(LC_IS_APP(self));
 
     lc_app_record_usage(self, session_key, "local", "r", "claude-code",
-                        "sonnet", 100, 10, -1, provider_session,
+                        "sonnet", "sonnet", 100, 10, -1, provider_session,
                         provider_total_micros, NULL);
 }
 
@@ -14945,6 +14959,6 @@ lc_app_test_record_usage(
     g_return_if_fail(LC_IS_APP(self));
 
     lc_app_record_usage(self, session_key, channel_id, room_id,
-                        "claude-code", "sonnet", input_tokens,
+                        "claude-code", "sonnet", "sonnet", input_tokens,
                         output_tokens, 0, NULL, -1, NULL);
 }

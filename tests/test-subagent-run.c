@@ -96,6 +96,7 @@ write_fake_cli(Fixture *f)
         "cat >/dev/null 2>&1\n"
         "printf '%s' '{\"type\":\"result\",\"subtype\":\"success\","
         "\"is_error\":false,\"result\":\"FAKE-REPLY\","
+        "\"modelUsage\":{\"claude-sonnet-9\":{\"outputTokens\":9}},"
         "\"session_id\":\"s1\",\"usage\":{\"input_tokens\":31,"
         "\"output_tokens\":9}}'\n";
 
@@ -426,8 +427,10 @@ test_writes_usage_sidecar(Fixture       *f,
                                       NULL));
     g_assert_nonnull(strstr(contents, "\"input_tokens\":31"));
     g_assert_nonnull(strstr(contents, "\"output_tokens\":9"));
-    /* The resolved model, not the alias -- that is what gets priced. */
-    g_assert_nonnull(strstr(contents, "\"model\":\"claude-sonnet-5\""));
+    /* The model that answered, and the resolved one a price is set for. */
+    g_assert_nonnull(strstr(contents, "\"model\":\"claude-sonnet-9\""));
+    g_assert_nonnull(strstr(contents,
+                            "\"asked_model\":\"claude-sonnet-5\""));
     /*
      * And the backend in its own member (Since 0.30.0), so the parent's
      * token_usage row carries the provider in `provider` instead of the

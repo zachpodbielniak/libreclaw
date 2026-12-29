@@ -617,13 +617,29 @@ lc_session_should_emit_debug_footer(LcSession *self);
  * lc_session_get_last_ai_model:
  * @self: an #LcSession
  *
- * Returns the model identifier actually used for the last AI call.
- * After model fallback, this reflects the fallback model, not the
- * primary.  Returns %NULL if no call has been made yet.
+ * Returns the model that answered the last AI call, as the backend
+ * reports it: a session set to `opus` reads `claude-opus-5-6` here.  A
+ * backend that does not name one leaves the name it was run with, which
+ * after model fallback is the fallback's, not the primary's.  Returns
+ * %NULL if no call has been made yet.
  *
  * Returns: (transfer none) (nullable): the model string
  */
 const gchar *lc_session_get_last_ai_model(LcSession *self);
+
+/**
+ * lc_session_get_last_asked_model:
+ * @self: an #LcSession
+ *
+ * Returns the model name the last AI call was run with, which may be an
+ * alias: what lc_session_get_last_ai_model() was asked for as.  A price
+ * set in the configuration is set for this name.
+ *
+ * Returns: (transfer none) (nullable): the model string
+ *
+ * Since: 0.51.4
+ */
+const gchar *lc_session_get_last_asked_model(LcSession *self);
 
 /**
  * lc_session_get_last_ai_provider:

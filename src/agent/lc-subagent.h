@@ -556,6 +556,23 @@ lc_subagent_read_job_usage_full(LcSubagent   *self,
                                 gint64       *out_output_tokens);
 
 /**
+ * lc_subagent_dup_job_asked_model:
+ * @self: an #LcSubagent
+ * @job_id: the job id
+ *
+ * The model name the job was run with, which may be an alias.  The one
+ * lc_subagent_read_job_usage() reads is the model that answered.
+ *
+ * Returns: (transfer full) (nullable): the name, or %NULL when the
+ *   sidecar is missing or older than 0.51.4
+ *
+ * Since: 0.51.4
+ */
+gchar *
+lc_subagent_dup_job_asked_model(LcSubagent  *self,
+                                const gchar *job_id);
+
+/**
  * lc_subagent_reap_async:
  * @self: an #LcSubagent
  * @ttl_seconds: as for lc_subagent_reap()

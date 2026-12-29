@@ -244,10 +244,11 @@ fx_init(Fx *fx, const gchar *rest)
 		"case \"$prompt\" in *SILENT*) text= ;; esac\n"
 		"printf '{\"type\":\"result\",\"subtype\":\"success\","
 		"\"is_error\":false,\"stop_reason\":\"end_turn\","
-		"\"result\":\"%%s\",\"session_id\":\"sid\","
+		"\"result\":\"%%s\",\"session_id\":\"sid\",%%s"
 		"\"usage\":{\"input_tokens\":100,\"output_tokens\":50}}\\n' "
-		"\"$text\"\n",
-		fx->dir, fx->dir, fx->dir, fx->dir, fx->dir, fx->dir, fx->dir);
+		"\"$text\" \"$(cat '%s/used' 2>/dev/null)\"\n",
+		fx->dir, fx->dir, fx->dir, fx->dir, fx->dir, fx->dir, fx->dir,
+		fx->dir);
 	write_script(fx->dir, "claude", "CLAUDE_CODE_PATH", claude);
 	write_config(fx, rest);
 
@@ -415,6 +416,64 @@ test_usage_of_a_silent_turn(void)
 	rows = usage_rows(&fx);
 	g_assert_cmpuint(rows->len, ==, 2);
 	fx_clear(&fx);
+}
+
+/*
+ * The row names the model that answered, not the alias the agent is set
+ * to (VENTURE #1082), and a price the operator gave the alias is still
+ * the turn's price.  With none for the configured name, not even a
+ * built-in one, the answering model's is.
+ */
+static void
+test_usage_names_the_model_that_answered(void)
+{
+	static const struct {
+		const gchar *configured;
+		const gchar *priced;
+	} cases[] = {
+		{ "opus", "opus" },
+		{ "house-model", "claude-opus-9" },
+	};
+	guint i;
+
+	for (i = 0; i < G_N_ELEMENTS(cases); i++) {
+		Fx fx = { 0 };
+		g_autoptr(GPtrArray) rows = NULL;
+		g_autofree gchar *used = NULL;
+		g_autofree gchar *config = g_strdup_printf(
+			"ai:\n"
+			"  provider: claude-code\n"
+			"  model: %s\n"
+			"pricing:\n"
+			"  models:\n"
+			"    - model: \"%s\"\n"
+			"      input_per_mtok: 1.0\n"
+			"      output_per_mtok: 2.0\n", cases[i].configured,
+			cases[i].priced);
+		g_autofree gchar *answer = g_strconcat("answer from ",
+			cases[i].configured, NULL);
+		LcDbTokenUsage *row;
+		guint finished = 0;
+
+		fx_init(&fx, config);
+		used = g_build_filename(fx.dir, "used", NULL);
+		g_assert_true(g_file_set_contents(used,
+			"\"modelUsage\":{\"claude-opus-9\":{\"outputTokens\":50}},",
+			-1, NULL));
+		g_signal_connect(lc_app_get_session_manager(fx.app),
+		                 "session-created", G_CALLBACK(watch_session),
+		                 &finished);
+
+		g_assert_cmpstr(ask(&fx, "room", "hello"), ==, answer);
+		PUMP_UNTIL(finished == 1);
+
+		rows = usage_rows(&fx);
+		g_assert_cmpuint(rows->len, ==, 1);
+		row = g_ptr_array_index(rows, 0);
+		g_assert_cmpstr(row->model, ==, "claude-opus-9");
+		g_assert_cmpint(row->cost_usd_micros, ==, 200);
+		fx_clear(&fx);
+	}
 }
 
 /* The app's store, on a connection of the test's own */
@@ -2053,6 +2112,8 @@ main(int argc, char *argv[])
 	                test_usage_of_a_failed_turn);
 	g_test_add_func("/app-turns/usage/silent-turn",
 	                test_usage_of_a_silent_turn);
+	g_test_add_func("/app-turns/usage/names-the-model-that-answered",
+	                test_usage_names_the_model_that_answered);
 	g_test_add_func("/app-turns/usage/cron-turn",
 	                test_usage_of_a_cron_turn);
 	g_test_add_func("/app-turns/default-provider/no-model-named",
