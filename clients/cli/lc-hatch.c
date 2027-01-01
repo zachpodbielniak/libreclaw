@@ -621,6 +621,17 @@ lc_hatch_run(
 
     lc_client_factory_set_environment(client,
                                       lc_config_get_ai_environment(config));
+    {
+        g_autoptr(GError) account_error = NULL;
+
+        if (!lc_client_factory_apply_accounts(
+                client, config,
+                lc_config_get_agent_workspace(config),
+                &account_error)) {
+            g_printerr("hatch: %s\n", account_error->message);
+            return EXIT_FAILURE;
+        }
+    }
 
     /* ---- 10. Run the interactive REPL ----
      *

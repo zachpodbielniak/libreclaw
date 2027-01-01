@@ -568,97 +568,16 @@ session_set_setup_error(LcSession *self, GError *error)
 
 static gboolean session_is_confined(LcSession *self);
 
-/* @path with every link of what there is of it resolved. */
-static gchar *
-session_resolve_path(const gchar *path)
-{
-    g_autofree gchar *head = g_canonicalize_filename(path, "/");
-    g_autofree gchar *rest = g_strdup("");
-
-    while (TRUE) {
-        gchar *real = realpath(head, NULL);
-        g_autofree gchar *up = NULL;
-        g_autofree gchar *name = NULL;
-        gchar *longer;
-
-        if (real != NULL) {
-            gchar *whole = g_canonicalize_filename(
-                *rest != '\0' ? rest : ".", real);
-
-            free(real);
-            return whole;
-        }
-        if (g_str_equal(head, "/"))
-            return g_canonicalize_filename(path, "/");
-
-        up = g_path_get_dirname(head);
-        name = g_path_get_basename(head);
-        longer = *rest != '\0' ? g_build_filename(name, rest, NULL)
-                               : g_strdup(name);
-        g_free(rest);
-        rest = longer;
-        g_free(head);
-        head = g_steal_pointer(&up);
-    }
-}
-
-static gboolean
-session_path_is_below(const gchar *path, const gchar *root)
-{
-    gsize n = strlen(root);
-
-    return strncmp(path, root, n) == 0 &&
-           (path[n] == '\0' || path[n] == '/' || g_str_equal(root, "/"));
-}
-
-/* As it is written, or once its links are followed. */
-static gboolean
-session_path_is_in_workspace(LcSession *self, const gchar *path)
-{
-    g_autofree gchar *spelled = NULL;
-    g_autofree gchar *root = NULL;
-    g_autofree gchar *real = NULL;
-    g_autofree gchar *real_root = NULL;
-
-    if (self->workspace == NULL)
-        return FALSE;
-
-    spelled = g_canonicalize_filename(path, "/");
-    root = g_canonicalize_filename(self->workspace, NULL);
-    real = session_resolve_path(path);
-    real_root = session_resolve_path(root);
-    return session_path_is_below(spelled, root) ||
-           session_path_is_below(real, real_root);
-}
-
 /*
- * Whether a CLI may be given @dir as its login directory.  What is in there
- * is the CLI's own configuration, its hooks included, and they run on this
- * host: it must not be a directory of the workspace, which is where a
- * relative one ends up, when the workspace is all that the agent is to
- * reach (VENTURE #1030).
+ * Whether a CLI may be given @dir as its login directory.  The rule lives
+ * in lc_client_factory_check_config_dir(), which a prompt job calls too.
  */
 static gboolean
 session_check_config_dir(LcSession *self, const gchar *dir, GError **error)
 {
-    if (!g_path_is_absolute(dir)) {
-        g_set_error(error, LC_ERROR, LC_ERROR_CONFIG_INVALID,
-                    "config_dir '%s' is not an absolute path, so the %s CLI "
-                    "would look for it in the workspace. Write the whole path "
-                    "(or ~/...) in ai.config_dir, ai.providers or "
-                    "ai.fallbacks", dir, self->cli_type);
-        return FALSE;
-    }
-    if (session_is_confined(self) && session_path_is_in_workspace(self, dir)) {
-        g_set_error(error, LC_ERROR, LC_ERROR_CONFIG_INVALID,
-                    "config_dir '%s' is in the workspace, where a confined "
-                    "agent can change what the %s CLI runs. Move the login "
-                    "directory out of %s and change config_dir, or turn "
-                    "ai.confine_tools off", dir, self->cli_type,
-                    self->workspace);
-        return FALSE;
-    }
-    return TRUE;
+    return lc_client_factory_check_config_dir(
+        dir, self->cli_type, self->workspace,
+        session_is_confined(self), error);
 }
 
 /*

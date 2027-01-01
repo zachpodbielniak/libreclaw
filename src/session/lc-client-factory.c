@@ -10,6 +10,8 @@
 #include "libreclaw.h"
 #include "ai-glib.h"
 
+#include <stdlib.h>
+
 AiCliClient *
 lc_client_factory_new(
     const gchar *cli_type,
@@ -215,16 +217,22 @@ lc_client_factory_matches_type(AiCliClient *client, const gchar *cli_type)
     return AI_IS_CLAUDE_CODE_CLIENT(client);
 }
 
+static const gchar *const lc_backend_types[] = {
+    "opencode", "grok-build", "antigravity", "cursor", "codex-cli",
+    "acp", "claude-tmux", "claude-code", NULL
+};
+
+const gchar *const *
+lc_client_factory_backend_types(void)
+{
+    return lc_backend_types;
+}
+
 gboolean
 lc_client_factory_is_backend(const gchar *cli_type)
 {
-    static const gchar * const names[] = {
-        "opencode", "grok-build", "antigravity", "cursor", "codex-cli",
-        "acp", "claude-tmux", "claude-code", NULL
-    };
-
     return cli_type == NULL ||
-           g_strv_contains((const gchar * const *)names, cli_type);
+           g_strv_contains(lc_backend_types, cli_type);
 }
 
 /*
@@ -557,4 +565,191 @@ lc_client_factory_apply_config(AiCliClient *client,
                 ? background_wait_ms
                 : AI_CLI_CLIENT_DEFAULT_BACKGROUND_WAIT_MS);
     }
+}
+
+/* @path with every link of what there is of it resolved. */
+static gchar *
+factory_resolve_path(const gchar *path)
+{
+    g_autofree gchar *head = g_canonicalize_filename(path, "/");
+    g_autofree gchar *rest = g_strdup("");
+
+    while (TRUE) {
+        gchar *real = realpath(head, NULL);
+        g_autofree gchar *up = NULL;
+        g_autofree gchar *name = NULL;
+        gchar *longer;
+
+        if (real != NULL) {
+            gchar *whole = g_canonicalize_filename(
+                *rest != '\0' ? rest : ".", real);
+
+            free(real);
+            return whole;
+        }
+        if (g_str_equal(head, "/"))
+            return g_canonicalize_filename(path, "/");
+
+        up = g_path_get_dirname(head);
+        name = g_path_get_basename(head);
+        longer = *rest != '\0' ? g_build_filename(name, rest, NULL)
+                               : g_strdup(name);
+        g_free(rest);
+        rest = longer;
+        g_free(head);
+        head = g_steal_pointer(&up);
+    }
+}
+
+static gboolean
+factory_path_is_below(const gchar *path, const gchar *root)
+{
+    gsize n;
+
+    if (path == NULL || root == NULL)
+        return FALSE;
+
+    n = strlen(root);
+    return strncmp(path, root, n) == 0 &&
+           (path[n] == '\0' || path[n] == '/' || g_str_equal(root, "/"));
+}
+
+/* As it is written, or once its links are followed. */
+static gboolean
+factory_path_is_in_workspace(const gchar *path, const gchar *workspace)
+{
+    g_autofree gchar *spelled = NULL;
+    g_autofree gchar *root = NULL;
+    g_autofree gchar *real = NULL;
+    g_autofree gchar *real_root = NULL;
+
+    if (workspace == NULL)
+        return FALSE;
+
+    spelled = g_canonicalize_filename(path, "/");
+    root = g_canonicalize_filename(workspace, NULL);
+    real = factory_resolve_path(path);
+    real_root = factory_resolve_path(root);
+    return factory_path_is_below(spelled, root) ||
+           factory_path_is_below(real, real_root);
+}
+
+gboolean
+lc_client_factory_check_config_dir(
+    const gchar *dir,
+    const gchar *cli_type,
+    const gchar *workspace,
+    gboolean     confined,
+    GError     **error
+){
+    const gchar *type = cli_type != NULL ? cli_type : "(none)";
+
+    if (dir == NULL)
+        return TRUE;
+
+    if (!g_path_is_absolute(dir)) {
+        g_set_error(error, LC_ERROR, LC_ERROR_CONFIG_INVALID,
+                    "config_dir '%s' is not an absolute path, so the %s CLI "
+                    "would look for it in the workspace. Write the whole path "
+                    "(or ~/...) in ai.config_dir, ai.providers or "
+                    "ai.fallbacks", dir, type);
+        return FALSE;
+    }
+    if (confined && factory_path_is_in_workspace(dir, workspace)) {
+        g_set_error(error, LC_ERROR, LC_ERROR_CONFIG_INVALID,
+                    "config_dir '%s' is in the workspace, where a confined "
+                    "agent can change what the %s CLI runs. Move the login "
+                    "directory out of %s and change config_dir, or turn "
+                    "ai.confine_tools off", dir, type, workspace);
+        return FALSE;
+    }
+    return TRUE;
+}
+
+void
+lc_client_factory_account_for(
+    LcConfig     *config,
+    const gchar  *cli_type,
+    const gchar **config_dir,
+    const gchar **command
+){
+    GPtrArray *providers;
+    guint i;
+    const gchar *dir = NULL;
+
+    if (config_dir != NULL)
+        *config_dir = NULL;
+    if (command != NULL)
+        *command = NULL;
+    if (config == NULL || cli_type == NULL)
+        return;
+
+    /*
+     * The command is already the first one of this type.  The directory
+     * follows that rule here: a later entry does not replace it.
+     */
+    if (command != NULL)
+        *command = lc_config_get_ai_command_for(config, cli_type);
+
+    providers = lc_config_get_ai_providers(config);
+    for (i = 0; providers != NULL && i < providers->len; i++) {
+        LcProviderConfig *pc = g_ptr_array_index(providers, i);
+        const gchar *type = lc_provider_type_normalize(
+            lc_provider_config_get_provider_type(pc),
+            lc_provider_config_get_name(pc));
+        const gchar *one;
+
+        if (g_strcmp0(type, cli_type) != 0)
+            continue;
+        one = lc_provider_config_get_config_dir(pc);
+        if (one == NULL)
+            continue;
+        dir = one;
+        break;
+    }
+    if (config_dir != NULL)
+        *config_dir = dir;
+}
+
+gboolean
+lc_client_factory_apply_accounts(
+    AiCliClient *client,
+    LcConfig    *config,
+    const gchar *workspace,
+    GError     **error
+){
+    const gchar *type;
+    const gchar *dir = NULL;
+    const gchar *command = NULL;
+    const gchar *settings;
+
+    if (client == NULL || config == NULL)
+        return TRUE;
+
+    type = lc_client_factory_type_name(client);
+    lc_client_factory_account_for(config, type, &dir, &command);
+    settings = lc_config_get_ai_claude_settings(config);
+
+    /*
+     * claude-code passes the file as --settings.  claude-tmux merges it
+     * into the --settings it already writes.  Every other CLI has no
+     * such file; leaving it off there is what a session does.
+     */
+    if (AI_IS_CLAUDE_CODE_CLIENT(client) ||
+        AI_IS_CLAUDE_TMUX_CLIENT(client))
+        g_object_set(client, "settings", settings, NULL);
+
+    if (AI_IS_ACP_CLIENT(client))
+        ai_acp_client_set_command(AI_ACP_CLIENT(client), command);
+
+    if (!lc_client_factory_check_config_dir(
+            dir, type, workspace,
+            lc_config_get_ai_confine_tools(config), error))
+        return FALSE;
+
+    /*
+     * NULL is the default account.  A directory the CLI cannot take
+     * (cursor, antigravity) fails here, and the caller must not run it.
+     */
+    return ai_cli_client_set_config_dir(client, dir, error);
 }

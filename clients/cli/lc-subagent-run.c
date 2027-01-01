@@ -237,11 +237,16 @@ lc_subagent_run_run(gint    argc,
         return EXIT_FAILURE;
     }
 
-    /* An ACP agent is the program the config names, as in a session. */
-    if (AI_IS_ACP_CLIENT(client) &&
-        lc_config_get_ai_command_for(config, cli_type) != NULL)
-        ai_acp_client_set_command(AI_ACP_CLIENT(client),
-            lc_config_get_ai_command_for(config, cli_type));
+    /*
+     * Claude settings, the account directory and the command, the same
+     * three a session is given.  A directory this CLI cannot take fails
+     * the job.
+     */
+    if (!lc_client_factory_apply_accounts(
+            client, config, lc_config_get_agent_workspace(config), &error)) {
+        g_printerr("subagent-run: %s\n", error->message);
+        return EXIT_FAILURE;
+    }
 
     /*
      * The ai.tmux.* and ai.process_timeout_ms tuning, same as a session

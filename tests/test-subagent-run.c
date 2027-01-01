@@ -879,6 +879,142 @@ test_worker_applies_process_timeout(Fixture       *f,
  * a test function, and do not register the cases that exec the CLI
  * when it is not there.
  */
+/*
+ * A prompt job is started the way the daemon starts it: the built
+ * binary, --config, a recording CLI.  --settings and CLAUDE_CONFIG_DIR
+ * are the session's, and of two directories the first one is.
+ */
+static void
+test_job_gets_settings_and_first_account(Fixture       *f,
+                                        gconstpointer  user_data)
+{
+    g_autofree gchar *settings = g_build_filename(f->dir, "settings.json",
+                                                  NULL);
+    g_autofree gchar *account = g_build_filename(f->dir, "account", NULL);
+    g_autofree gchar *other = g_build_filename(f->dir, "other", NULL);
+    g_autofree gchar *section = NULL;
+    g_autofree gchar *log = NULL;
+    g_autofree gchar *env = NULL;
+    g_autofree gchar *env_path = g_strconcat(f->argv_log, ".env", NULL);
+    g_autofree gchar *want = NULL;
+    g_autofree gchar *later = NULL;
+    const gchar *args[] = { "--prompt", "hi", "--config", NULL, NULL };
+
+    (void)user_data;
+    g_assert_true(g_file_set_contents(settings, "{}\n", -1, NULL));
+    g_assert_cmpint(g_mkdir_with_parents(account, 0700), ==, 0);
+    g_assert_cmpint(g_mkdir_with_parents(other, 0700), ==, 0);
+    section = g_strdup_printf(
+        "ai:\n"
+        "  default: \"first\"\n"
+        "  claude:\n"
+        "    settings_path: \"%s\"\n"
+        "  providers:\n"
+        "    - name: \"first\"\n"
+        "      provider: \"claude-code\"\n"
+        "      model: \"claude-sonnet-5\"\n"
+        "      config_dir: \"%s\"\n"
+        "    - name: \"second\"\n"
+        "      provider: \"claude-code\"\n"
+        "      model: \"claude-sonnet-5\"\n"
+        "      config_dir: \"%s\"\n",
+        settings, account, other);
+    write_config(f, section);
+    args[3] = f->config_path;
+
+    g_assert_cmpint(run_worker(f, args, NULL, NULL), ==, 0);
+    g_assert_true(g_file_get_contents(f->argv_log, &log, NULL, NULL));
+    g_assert_true(g_file_get_contents(env_path, &env, NULL, NULL));
+    g_assert_nonnull(strstr(log, "--settings"));
+    g_assert_nonnull(strstr(log, settings));
+    want = g_strdup_printf("CLAUDE_CONFIG_DIR=%s\n", account);
+    later = g_strdup_printf("CLAUDE_CONFIG_DIR=%s\n", other);
+    g_assert_nonnull(strstr(env, want));
+    g_assert_null(strstr(env, later));
+}
+
+/* claude-tmux, at the client's property: the binary would need a tmux. */
+static void
+test_claude_tmux_gets_settings(Fixture       *f,
+                               gconstpointer  user_data)
+{
+    g_autoptr(LcConfig) config = NULL;
+    g_autoptr(AiCliClient) client = NULL;
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *settings = g_build_filename(f->dir, "settings.json",
+                                                  NULL);
+    g_autofree gchar *account = g_build_filename(f->dir, "account", NULL);
+    g_autofree gchar *section = NULL;
+    g_autofree gchar *got = NULL;
+
+    (void)user_data;
+    g_assert_true(g_file_set_contents(settings, "{}\n", -1, NULL));
+    g_assert_cmpint(g_mkdir_with_parents(account, 0700), ==, 0);
+    section = g_strdup_printf(
+        "ai:\n"
+        "  default: \"main\"\n"
+        "  claude:\n"
+        "    settings_path: \"%s\"\n"
+        "  providers:\n"
+        "    - name: \"main\"\n"
+        "      provider: \"claude-tmux\"\n"
+        "      model: \"opus\"\n"
+        "      config_dir: \"%s\"\n",
+        settings, account);
+    write_config(f, section);
+    config = lc_config_new();
+    g_assert_true(lc_config_load_from_path(config, f->config_path, &error));
+    g_assert_no_error(error);
+    client = lc_client_factory_new("claude-tmux", "opus", NULL,
+                                   f->workspace, FALSE);
+    g_assert_nonnull(client);
+    g_assert_true(lc_client_factory_apply_accounts(
+        client, config, f->workspace, &error));
+    g_assert_no_error(error);
+    g_object_get(client, "settings", &got, NULL);
+    g_assert_cmpstr(got, ==, settings);
+    g_assert_cmpstr(ai_cli_client_get_config_dir(client), ==, account);
+}
+
+/*
+ * A directory the check refuses, and a CLI that has no account
+ * directory: the job fails and the CLI is not started.
+ */
+static void
+test_job_refuses_unusable_config_dir(Fixture       *f,
+                                     gconstpointer  user_data)
+{
+    g_autofree gchar *inside = g_build_filename(f->workspace, "login", NULL);
+    g_autofree gchar *account = g_build_filename(f->dir, "account", NULL);
+    g_autofree gchar *section = NULL;
+    g_autofree gchar *serr = NULL;
+    const gchar *args[] = { "--prompt", "hi", "--config", NULL, NULL };
+    gboolean cursor = GPOINTER_TO_INT(user_data) != 0;
+
+    if (cursor)
+        g_setenv("CURSOR_AGENT_PATH", f->fake_cli, TRUE);
+    g_assert_cmpint(g_mkdir_with_parents(cursor ? account : inside, 0700),
+                    ==, 0);
+    section = g_strdup_printf(
+        "ai:\n"
+        "  default: \"main\"\n"
+        "  confine_tools: true\n"
+        "  providers:\n"
+        "    - name: \"main\"\n"
+        "      provider: \"%s\"\n"
+        "      model: \"m\"\n"
+        "      config_dir: \"%s\"\n",
+        cursor ? "cursor" : "claude-code",
+        cursor ? account : inside);
+    write_config(f, section);
+    args[3] = f->config_path;
+
+    g_assert_cmpint(run_worker(f, args, NULL, &serr), !=, 0);
+    g_assert_nonnull(serr);
+    g_assert_nonnull(strstr(serr, cursor ? "account" : "workspace"));
+    g_assert_false(g_file_test(f->argv_log, G_FILE_TEST_EXISTS));
+}
+
 static void
 test_cli_absent(Fixture       *f,
                 gconstpointer  user_data)
@@ -978,6 +1114,19 @@ main(int argc, char *argv[])
     g_test_add("/lc/subagent-run/quoting/hostile-prompt", Fixture, NULL,
                fixture_setup, test_hostile_prompt_survives_the_shell,
                fixture_teardown);
+
+    g_test_add("/lc/subagent-run/account/settings-and-first-dir", Fixture,
+               NULL, fixture_setup, test_job_gets_settings_and_first_account,
+               fixture_teardown);
+    g_test_add("/lc/subagent-run/account/claude-tmux-property", Fixture,
+               NULL, fixture_setup, test_claude_tmux_gets_settings,
+               fixture_teardown);
+    g_test_add("/lc/subagent-run/account/refuses-workspace-dir", Fixture,
+               GINT_TO_POINTER(0), fixture_setup,
+               test_job_refuses_unusable_config_dir, fixture_teardown);
+    g_test_add("/lc/subagent-run/account/refuses-cursor-dir", Fixture,
+               GINT_TO_POINTER(1), fixture_setup,
+               test_job_refuses_unusable_config_dir, fixture_teardown);
 
     return g_test_run();
 }

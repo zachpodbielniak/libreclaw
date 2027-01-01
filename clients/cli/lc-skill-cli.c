@@ -229,6 +229,11 @@ verb_new(gint argc, gchar **argv)
 
     lc_client_factory_set_environment(client,
                                       lc_config_get_ai_environment(config));
+    if (!lc_client_factory_apply_accounts(
+            client, config, lc_config_get_agent_workspace(config), &error)) {
+        g_printerr("skill: %s\n", error->message);
+        return EXIT_FAILURE;
+    }
 
     g_print("\n[skill] Drafting a new skill in %s\n", skills_dir);
     g_print("[skill] Type 'exit' when you are done.\n\n");

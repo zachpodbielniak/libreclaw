@@ -185,4 +185,99 @@ lc_client_factory_apply_config(
     LcConfig    *config
 );
 
+/**
+ * lc_client_factory_backend_types:
+ *
+ * The CLI types lc_client_factory_new() builds, in a stable order.
+ *
+ * Returns: (transfer none) (array zero-terminated=1): the type names
+ *
+ * Since: 0.51.7
+ */
+const gchar *const *
+lc_client_factory_backend_types(void);
+
+/**
+ * lc_client_factory_check_config_dir:
+ * @dir: (nullable): an account directory
+ * @cli_type: (nullable): the CLI that would use it
+ * @workspace: (nullable): the agent workspace
+ * @confined: whether ai.confine_tools is on
+ * @error: return location for a #GError
+ *
+ * Whether @dir may be given to a CLI as its login directory.  What is in
+ * there is the CLI's own configuration, its hooks included, and they run
+ * on this host: a relative path would be looked up in the workspace, and
+ * with @confined a directory of the workspace is refused too, whichever
+ * links lead there (VENTURE #1030).  %NULL @dir is the default account
+ * and is allowed.
+ *
+ * The same check a session uses before it will run a turn.
+ *
+ * Returns: %TRUE if the CLI may be given @dir
+ *
+ * Since: 0.51.7
+ */
+gboolean
+lc_client_factory_check_config_dir(
+    const gchar *dir,
+    const gchar *cli_type,
+    const gchar *workspace,
+    gboolean     confined,
+    GError     **error
+);
+
+/**
+ * lc_client_factory_account_for:
+ * @config: (nullable): the agent's configuration
+ * @cli_type: (nullable): a canonical CLI type
+ * @config_dir: (out) (transfer none) (optional) (nullable): the account
+ *   directory, or %NULL
+ * @command: (out) (transfer none) (optional) (nullable): the command, or
+ *   %NULL
+ *
+ * The account directory and the command for @cli_type.  Each is the
+ * first ai.providers entry of that type that names one; a later entry
+ * does not replace it.  Either may be absent.
+ *
+ * Since: 0.51.7
+ */
+void
+lc_client_factory_account_for(
+    LcConfig     *config,
+    const gchar  *cli_type,
+    const gchar **config_dir,
+    const gchar **command
+);
+
+/**
+ * lc_client_factory_apply_accounts:
+ * @client: (nullable): the client to configure
+ * @config: (nullable): the agent's configuration
+ * @workspace: (nullable): the agent workspace, for the config_dir check
+ * @error: return location for a #GError
+ *
+ * Puts the Claude settings, the account directory and the command from
+ * @config onto @client, by the same rules a session uses
+ * (lc_client_factory_account_for(), lc_client_factory_check_config_dir()).
+ * Settings go on claude-code and claude-tmux.  The command goes on an
+ * acp client.
+ *
+ * A directory the CLI cannot take, or one the check refuses, returns
+ * %FALSE.  The caller does not run the CLI.
+ *
+ * %NULL @client or @config is a no-op and succeeds.
+ *
+ * Returns: %TRUE if @client can be run with these values
+ *
+ * Since: 0.51.7
+ */
+gboolean
+lc_client_factory_apply_accounts(
+    AiCliClient *client,
+    LcConfig    *config,
+    const gchar *workspace,
+    GError     **error
+);
+
 G_END_DECLS
