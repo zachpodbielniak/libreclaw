@@ -181,7 +181,7 @@ A reply filter forces =end=. A filter is a filter plugin that has been activated
 
 A =post_prompt= addition, the routing footer, mentions, attachments, spoken audio and the failure mark go with the last part. =last= keeps them too. A part that is only an emoji is not sent early: it joins the next part, or is the reaction if nothing follows.
 
-An early part does not say =segment= or =segments= (both stay 0). The total is not known yet. =!stop=, a cancelled turn and shutdown leave what was sent and send nothing more; the turn's end is told as before. The typing indicator stays up between parts and drops when the last one starts. A failed early send is logged and put in front of the next part. Parts go out one at a time, so a slow send cannot arrive after a later one.
+An early part does not say =segment= or =segments= (both stay 0). The total is not known yet. =!stop=, a cancelled turn and shutdown leave what was sent and send nothing more; the turn's end is told as before. The typing indicator stays up between parts and drops when the last one starts. A failed early send is logged and put in front of the next part. A failed final is logged and not sent again, the same as end. A turn that gave out a part and then ends with nothing further does not leave the room waiting. Parts go out one at a time, so a slow send cannot arrive after a later one. The final keeps the turn and the run it was given, including when its audio is ready only after the next turn has started.
 
 The clawtilla channel does not take the setting. Each part would wake the agent that asked (clawtilla #135). The key is a warning and the channel stays as it is.
 

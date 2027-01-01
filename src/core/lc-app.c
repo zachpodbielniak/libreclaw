@@ -265,6 +265,9 @@ typedef struct {
     GCancellable     *cancellable;  /* this message's own (nullable) */
     TurnChoice       *choice;       /* what its turn runs with (nullable) */
     gint64            turn_tokens;  /* what its turn used, once it ended */
+    guint             part_turn;    /* the turn this reply belongs to */
+    guint             part_run;     /* that turn's run, read with it */
+    gboolean          part_captured; /* FALSE: this message was not a turn */
     gpointer          typing;       /* its TurnTyping, while its reply is
                                      * made after the turn (nullable) */
 } MessageHandlerData;
@@ -12422,6 +12425,7 @@ tts_job_run(
 static gboolean app_send_reply(LcApp *app, LcSession *session,
                                MessageHandlerData *data,
                                LcOutboundMessage *outbound);
+static void reply_lane_close(LcSession *session, guint turn_id);
 
 /*
  * on_tts_job_done:
@@ -12471,6 +12475,10 @@ on_tts_job_done(
         g_ptr_array_remove(app->speaking, result);
     if (app == NULL) {
         g_debug("TTS: the app went away during synthesis; reply dropped");
+
+        if (data->part_captured && session != NULL)
+            reply_lane_close(session, data->part_turn);
+
         lc_otel_span_end(data->otel_span);
         data->otel_span = NULL;
         message_handler_data_free(data);
@@ -12502,6 +12510,9 @@ on_tts_job_done(
         g_steal_pointer(&outbound);
         return;
     }
+
+    if (data->part_captured && session != NULL)
+        reply_lane_close(session, data->part_turn);
 
     lc_otel_span_end(data->otel_span);
     data->otel_span = NULL;
@@ -12622,6 +12633,10 @@ app_send_unspoken(LcApp *self)
             g_steal_pointer(&outbound);
             continue;
         }
+
+        if (data->part_captured && session != NULL)
+            reply_lane_close(session, data->part_turn);
+
         lc_otel_span_end(data->otel_span);
         data->otel_span = NULL;
         message_handler_data_free(data);
@@ -12701,6 +12716,7 @@ typedef struct {
 } ReplyFlight;
 
 static void reply_lane_pump(LcApp *app, LcSession *session);
+static void reply_lane_close(LcSession *session, guint turn_id);
 static void reply_lane_send(LcApp *app, LcSession *session, ReplyLane *lane,
                             ReplyTurn *turn, LcOutboundMessage *msg,
                             const gchar *wire, gboolean is_final,
@@ -12916,25 +12932,33 @@ reply_lane_busy(LcSession *session)
     return FALSE;
 }
 
-/* The notice went out beside the lane.  This turn is done, so the
- * next one is not stuck behind a record that will never get a final. */
+/* This turn will not get a final.  Close it by id, even while a send
+ * of an earlier part is in flight: that flight pumps when it ends, and
+ * a later turn is not left waiting on a record that never closes.
+ * A final already queued, or a reply TTS still holds, is not closed
+ * here -- those paths do not call this. */
 static void
-reply_lane_finish_open(LcSession *session)
+reply_lane_close(LcSession *session, guint turn_id)
 {
     ReplyLane *lane;
     ReplyTurn *turn;
+    g_autoptr(LcApp) app = NULL;
 
     lane = g_object_get_data(G_OBJECT(session), REPLY_LANE_KEY);
 
-    if (lane == NULL || lane->in_flight || lane->rendering)
+    if (lane == NULL)
         return;
 
-    turn = g_queue_peek_head(lane->turns);
+    turn = reply_turn_find(lane, turn_id, FALSE);
 
-    if (turn == NULL || !g_queue_is_empty(turn->pending))
+    if (turn == NULL || turn->closed)
         return;
 
     turn->closed = TRUE;
+    app = g_weak_ref_get(&lane->app);
+
+    if (app != NULL)
+        reply_lane_pump(app, session);
 }
 
 static gboolean
@@ -12962,18 +12986,15 @@ reply_lane_engaged(LcSession *session)
 }
 
 static void
-reply_lane_hold(LcSession *session)
+reply_lane_hold(LcSession *session, guint id)
 {
     ReplyLane *lane;
-    guint id;
     GList *l;
 
     lane = g_object_get_data(G_OBJECT(session), REPLY_LANE_KEY);
 
     if (lane == NULL)
         return;
-
-    id = lc_session_get_reply_part_turn(session);
 
     for (l = lane->turns->head; l != NULL; l = l->next) {
         ReplyTurn *turn = l->data;
@@ -12986,7 +13007,7 @@ reply_lane_hold(LcSession *session)
 /* !stop seals the turn it cancelled.  A final still queued for an
  * earlier turn stays queued. */
 static void
-reply_lane_seal(LcApp *app, LcSession *session)
+reply_lane_seal(LcApp *app, LcSession *session, guint id)
 {
     ReplyLane *lane;
     ReplyTurn *turn;
@@ -12996,8 +13017,7 @@ reply_lane_seal(LcApp *app, LcSession *session)
     if (lane == NULL)
         return;
 
-    turn = reply_turn_find(lane, lc_session_get_reply_part_turn(session),
-                           FALSE);
+    turn = reply_turn_find(lane, id, FALSE);
 
     if (turn == NULL)
         return;
@@ -13082,6 +13102,22 @@ turn_join_carry(ReplyTurn *turn, const gchar *text, GArray **marks_out)
     return g_string_free(wire, FALSE);
 }
 
+/* A part that failed, and a final that failed, are not the same.
+ * The part is kept and goes out in front of the next one.  Nothing
+ * follows a final, so it is logged and dropped, the same as end. */
+static void
+reply_part_unsent(const gchar *why, gboolean carried)
+{
+    if (why == NULL)
+        why = "unknown";
+
+    if (carried)
+        g_warning("A reply part was not sent (%s); it goes out with "
+                  "the next part", why);
+    else
+        g_warning("A reply was not sent (%s)", why);
+}
+
 static void
 on_reply_flight(GObject *source, GAsyncResult *result, gpointer user_data)
 {
@@ -13104,11 +13140,12 @@ on_reply_flight(GObject *source, GAsyncResult *result, gpointer user_data)
     }
 
     if (!ok) {
-        g_warning("A reply part was not sent (%s); it goes out with "
-                  "the next part",
-                  error != NULL ? error->message : "unknown");
+        gboolean carried = turn != NULL && flight->failed != NULL &&
+                           !turn->seal;
 
-        if (turn != NULL && flight->failed != NULL && !turn->seal)
+        reply_part_unsent(error != NULL ? error->message : NULL, carried);
+
+        if (carried)
             g_queue_push_tail(turn->carry, flight->failed);
         else
             reply_carry_free(flight->failed);
@@ -13226,11 +13263,14 @@ reply_lane_send(LcApp *app, LcSession *session, ReplyLane *lane,
 
     if (channel == NULL ||
         LC_CHANNEL_GET_IFACE(channel)->send_message_async == NULL) {
-        g_warning("A reply part was not sent (channel '%s' is gone); "
-                  "it goes out with the next part",
-                  lc_outbound_message_get_channel_id(msg));
+        gboolean carried = !is_final && failed != NULL && !turn->seal;
+        g_autofree gchar *why = NULL;
 
-        if (!is_final && failed != NULL && !turn->seal)
+        why = g_strdup_printf("channel '%s' is gone",
+                              lc_outbound_message_get_channel_id(msg));
+        reply_part_unsent(why, carried);
+
+        if (carried)
             g_queue_push_tail(turn->carry, failed);
         else
             reply_carry_free(failed);
@@ -13468,6 +13508,10 @@ reply_lane_queue_segments(ReplyTurn *turn, ReplyItem *final, guint run)
         item->run = run;
         item->index = i;
         item->early = TRUE;
+        item->channel_id = g_strdup(turn->channel_id);
+        item->room_id = g_strdup(turn->room_id);
+        item->thread_id = g_strdup(turn->thread_id);
+        item->target_user = g_strdup(turn->target_user);
 
         if (i == k && foreign->len > 0) {
             item->text = g_strdup_printf("%s\n%s", foreign->str, part);
@@ -13573,7 +13617,7 @@ reply_lane_pump(LcApp *app, LcSession *session)
 
     if (!item->notice && !turn->seal &&
         segments_are_run(item->outbound)) {
-        guint run = lc_session_get_reply_part_run(session);
+        guint run = item->run;
 
         if (turn->held)
             reply_lane_collapse_unsent(turn, item, run);
@@ -13755,14 +13799,14 @@ reply_lane_enqueue_final(
     LcSession          *session,
     MessageHandlerData *data,
     LcOutboundMessage  *outbound,
+    guint               turn_id,
+    guint               run,
     gboolean            notice
 ){
     ReplyLane *lane;
     ReplyTurn *turn;
     ReplyItem *item;
-    guint turn_id;
 
-    turn_id = lc_session_get_reply_part_turn(session);
     lane = reply_lane_ensure(app, session);
     turn = reply_turn_find(lane, turn_id, TRUE);
 
@@ -13784,7 +13828,7 @@ reply_lane_enqueue_final(
     item->outbound = outbound;
     item->data = data;
     item->turn_id = turn_id;
-    item->run = lc_session_get_reply_part_run(session);
+    item->run = run;
     item->session = g_object_ref(session);
     g_queue_push_tail(turn->pending, item);
     reply_lane_pump(app, session);
@@ -13956,12 +14000,13 @@ app_send_reply(
      * that part.  A live turn that never gave one out, and now has a
      * filter, is sent as end: no lane, no idle.
      */
-    if (parts == LC_REPLY_PARTS_LIVE &&
+    if (data->part_captured && parts == LC_REPLY_PARTS_LIVE &&
         (!app_reply_filter_active(app) || reply_lane_engaged(session))) {
         if (app_reply_filter_active(app))
-            reply_lane_hold(session);
+            reply_lane_hold(session, data->part_turn);
 
-        reply_lane_enqueue_final(app, session, data, outbound, FALSE);
+        reply_lane_enqueue_final(app, session, data, outbound,
+                                 data->part_turn, data->part_run, FALSE);
         return TRUE;
     }
 
@@ -14128,6 +14173,19 @@ on_process_message_finish(
     }
 
     /*
+     * The turn and the run this reply belongs to, read once.  A spoken
+     * reply is sent when its audio is ready, and the session may be on
+     * its next turn by then.  A message steered into the running turn,
+     * or turned away by a full queue, never was a turn of its own: it
+     * must not close, seal or queue on the turn that is running.
+     */
+    if (!g_error_matches(error, LC_ERROR, LC_ERROR_QUEUE_FULL)) {
+        data->part_turn = lc_session_get_reply_part_turn(session);
+        data->part_run = lc_session_get_reply_part_run(session);
+        data->part_captured = TRUE;
+    }
+
+    /*
      * The turn never reached the CLI: its "started" row could not be
      * written.  Tell the room, drop the row, and drop the typing
      * indicator this turn had already raised.
@@ -14207,9 +14265,10 @@ on_process_message_finish(
          * stays.  A part still queued does not, and one in flight may
          * finish.  The notice, when there is one, waits behind it.
          */
-        if (app->stopping ||
-            g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
-            reply_lane_seal(app, session);
+        if (data->part_captured &&
+            (app->stopping ||
+             g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED)))
+            reply_lane_seal(app, session, data->part_turn);
 
         if (user_msg == NULL) {
             g_clear_error(&error);
@@ -14254,19 +14313,19 @@ on_process_message_finish(
                  */
                 lc_outbound_message_set_failure(err_reply, err_msg);
 
-                if (reply_lane_busy(session)) {
+                if (data->part_captured && reply_lane_busy(session)) {
                     reply_lane_enqueue_final(app, session, data,
-                                             err_reply, TRUE);
+                                             err_reply, data->part_turn,
+                                             data->part_run, TRUE);
                     g_clear_error(&error);
                     return;
                 }
 
                 /*
-                 * Nothing is waiting on the lane.  The notice goes
-                 * straight out, and this turn's record does not stay
-                 * open to prefix the next one.
+                 * Nothing of this turn is waiting on the lane, or this
+                 * message never was a turn.  The notice goes straight
+                 * out.  out: closes a turn that did run.
                  */
-                reply_lane_finish_open(session);
                 lc_channel_send_message_async(err_channel, err_reply,
                                                NULL, NULL, NULL);
                 lc_outbound_message_free(err_reply);
@@ -14391,6 +14450,10 @@ on_process_message_finish(
     }
 
 out:
+    /* Every exit that did not queue a final or hand the reply to TTS. */
+    if (data->part_captured)
+        reply_lane_close(session, data->part_turn);
+
     /* End root OTel span (no-op when OTel disabled or span is NULL) */
     lc_otel_span_end(data->otel_span);
     data->otel_span = NULL; /* prevent double-end in data_free */

@@ -188,19 +188,6 @@ lc_podomation_filter_outbound(LcPodomation          *self,
 LcPodModule *
 lc_podomation_get_module(LcPodomation *self);
 
-/**
- * lc_podomation_blocks_reply_parts:
- * @self: an #LcPodomation
- *
- * Whether podomation would run a handler for the response event.
- * A running engine that cannot be shown not to have one counts.
- * Not running does not.
- *
- * Returns: %TRUE when a live reply must be sent at the end of the turn
- *
- * Since: 0.53.0
- */
-gboolean
-lc_podomation_blocks_reply_parts(LcPodomation *self);
+gboolean lc_podomation_blocks_reply_parts(LcPodomation *self);
 
 G_END_DECLS

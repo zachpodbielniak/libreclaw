@@ -611,15 +611,22 @@ $(OUTDIR)/tests/test-plugin: private CFLAGS += \
 # TEST_PLUGIN_DIR: test-plugin scans that directory, and a plugin that
 # activates would be one more loaded module than that test counts.
 REPLY_PLUGIN_DIR = $(OUTDIR)/tests/reply-plugins
+SUPPRESS_PLUGIN_DIR = $(OUTDIR)/tests/suppress-plugins
 REPLY_PLUGIN = $(REPLY_PLUGIN_DIR)/liblc-plugin-rewrite.so
+SUPPRESS_PLUGIN = $(SUPPRESS_PLUGIN_DIR)/liblc-plugin-suppress.so
 
 $(REPLY_PLUGIN): $(TESTDIR)/plugin-fixtures/rewrite.c $(LIB_STATIC) | $(OUTDIR)/tests
 	mkdir -p $(REPLY_PLUGIN_DIR)
 	$(CC) $(CFLAGS) -fPIC -shared -I$(SRCDIR) $< -o $@ $(LDFLAGS_SAN)
 
-$(OUTDIR)/tests/test-reply-parts-live: $(REPLY_PLUGIN)
+$(SUPPRESS_PLUGIN): $(TESTDIR)/plugin-fixtures/suppress.c $(LIB_STATIC) | $(OUTDIR)/tests
+	mkdir -p $(SUPPRESS_PLUGIN_DIR)
+	$(CC) $(CFLAGS) -fPIC -shared -I$(SRCDIR) $< -o $@ $(LDFLAGS_SAN)
+
+$(OUTDIR)/tests/test-reply-parts-live: $(REPLY_PLUGIN) $(SUPPRESS_PLUGIN)
 $(OUTDIR)/tests/test-reply-parts-live: private CFLAGS += \
-	-DTEST_REPLY_PLUGIN='"$(abspath $(REPLY_PLUGIN))"'
+	-DTEST_REPLY_PLUGIN='"$(abspath $(REPLY_PLUGIN))"' \
+	-DTEST_SUPPRESS_PLUGIN='"$(abspath $(SUPPRESS_PLUGIN))"'
 
 # test-client-async exercises liblc-client, which liblc does not contain
 # (VENTURE #704), so it links the client library instead.

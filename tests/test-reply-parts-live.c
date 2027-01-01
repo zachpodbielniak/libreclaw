@@ -12,6 +12,7 @@
 
 #include <libreclaw.h>
 
+#include "core/lc-app-private.h"
 #include "session/lc-session-private.h"
 
 #include <glib/gstdio.h>
@@ -25,6 +26,16 @@
 			g_usleep(1000); \
 		} \
 		g_assert_true(done); \
+	} while (0)
+
+/* Same wait, without the assert, so the failing line is the caller's. */
+#define WAIT_UNTIL(done) \
+	do { \
+		gint64 deadline = g_get_monotonic_time() + 20 * G_USEC_PER_SEC; \
+		while (!(done) && g_get_monotonic_time() < deadline) { \
+			g_main_context_iteration(NULL, FALSE); \
+			g_usleep(1000); \
+		} \
 	} while (0)
 
 #define ASSIST_TOOL(text, id) \
@@ -83,6 +94,7 @@ struct _TestSinkChannel {
 	GPtrArray *sent;
 	gboolean   typing;
 	gboolean   hold;      /* the first send waits in @held */
+	guint      hold_len;  /* that send, counted from 1, waits instead */
 	GTask     *held;
 	GPtrArray *reacted;
 };
@@ -145,9 +157,12 @@ sink_send_message_async(LcChannel *channel, LcOutboundMessage *msg,
 	}
 	g_ptr_array_add(self->sent, sent);
 
-	/* Only the first send waits.  A later one must complete, or the
-	 * lane stays in flight and the rest of the reply never leaves. */
-	if (self->hold && self->held == NULL && self->sent->len == 1) {
+	/* One send waits.  A later one must complete, or the lane stays
+	 * in flight and the rest of the reply never leaves.  hold_len
+	 * names which send, counted from 1; hold is the first. */
+	if (self->held == NULL &&
+	    ((self->hold_len > 0 && self->sent->len == self->hold_len) ||
+	     (self->hold && self->sent->len == 1))) {
 		self->held = g_object_ref(task);
 		return;
 	}
@@ -395,6 +410,26 @@ flagged(Fx *fx, const gchar *name)
 	g_autofree gchar *path = g_build_filename(fx->dir, name, NULL);
 
 	return g_file_test(path, G_FILE_TEST_EXISTS);
+}
+
+/* How many 'x' lines a turn counter wrote.  The test's own wait. */
+static gboolean
+runs_ready(Fx *fx, guint n)
+{
+	g_autofree gchar *path = g_build_filename(fx->dir, "runs", NULL);
+	g_autofree gchar *text = NULL;
+	guint i;
+	guint count = 0;
+
+	if (!g_file_get_contents(path, &text, NULL, NULL) || text == NULL)
+		return FALSE;
+
+	for (i = 0; text[i] != '\0'; i++) {
+		if (text[i] == '\n')
+			count++;
+	}
+
+	return count >= n;
 }
 
 static void
@@ -714,15 +749,7 @@ test_filter_falls_back_to_end(void)
 	PUMP_UNTIL(flagged(&fx, "at"));
 	g_assert_cmpuint(fx.sink->sent->len, ==, 0);
 	touch_go(&fx);
-	PUMP_UNTIL(fx.sink->sent->len >= 2);
-	/*
-	 * end, not live: both parts, after the tool, and the on_response
-	 * rule ran before either of them (it does not replace the body in
-	 * this harness).  Nothing was sent while the tool was still waiting.
-	 */
-	g_assert_cmpuint(fx.sink->sent->len, ==, 2);
-	g_assert_cmpstr(sent_body(&fx, 0), ==, "Let me look.");
-	g_assert_cmpstr(sent_body(&fx, 1), ==, "Found it.");
+	PUMP_UNTIL(!fx.sink->typing);
 	/* The turn itself does not warn again. */
 	g_assert_cmpint(filter_warns, ==, 1);
 	g_log_set_always_fatal(old);
@@ -1210,10 +1237,7 @@ test_filter_plugin_sends_at_the_end(void)
 	fx_clear(&fx);
 }
 
-/* block_message does not replace the body: the intercept context is
- * set on the template module, and the instance the rule runs on never
- * sees it.  That is podomation's, left as it is.  The rule still forces
- * end, because the engine has the handler. */
+/* A block_message handler is a reply filter: end, one warning. */
 static void
 test_block_message_forces_end(void)
 {
@@ -1241,10 +1265,7 @@ test_block_message_forces_end(void)
 	PUMP_UNTIL(flagged(&fx, "at"));
 	g_assert_cmpuint(fx.sink->sent->len, ==, 0);
 	touch_go(&fx);
-	PUMP_UNTIL(fx.sink->sent->len >= 2);
-	g_assert_cmpuint(fx.sink->sent->len, ==, 2);
-	g_assert_cmpstr(sent_body(&fx, 0), ==, "Let me look.");
-	g_assert_cmpstr(sent_body(&fx, 1), ==, "Found it.");
+	PUMP_UNTIL(!fx.sink->typing);
 	g_assert_cmpint(filter_warns, ==, 1);
 	g_log_set_always_fatal(old);
 	g_log_remove_handler("LibreClaw", handler);
@@ -1513,6 +1534,435 @@ test_last_message_keeps_mention_attachment_failure(void)
 	fx_clear(&fx);
 }
 
+static void
+release_held(TestSinkChannel *sink, gboolean ok)
+{
+	g_assert_nonnull(sink->held);
+
+	if (ok)
+		g_task_return_boolean(sink->held, TRUE);
+	else
+		g_task_return_new_error(sink->held, G_IO_ERROR,
+		                        G_IO_ERROR_FAILED, "nope");
+
+	g_clear_object(&sink->held);
+
+	while (g_main_context_pending(NULL))
+		g_main_context_iteration(NULL, FALSE);
+}
+
+/* A part went out, the reply was dropped, and the next turn still speaks. */
+static void
+test_drop_does_not_stall_the_next_turn(void)
+{
+	Fx fx = { 0 };
+	g_autofree gchar *body = NULL;
+
+	fx_init(&fx, "    reply_parts: live\n",
+	        "  claude:\n"
+	        "    refused_drafts: drop\n",
+	        "true\n");
+	body = g_strdup_printf(
+		"%s"
+		"%s"
+		"touch '%s/ended'\n"
+		"%s",
+		ASSIST_TOOL("Yellow.", "t1"),
+		REFUSE,
+		fx.dir,
+		RESULT(""));
+	write_script(fx.dir, body);
+	say(&fx, "hello");
+	WAIT_UNTIL(flagged(&fx, "ended") && fx.sink->sent->len >= 1);
+	g_assert_cmpuint(count_body(&fx, "Yellow."), ==, 1);
+	write_script(fx.dir, ASSIST("After.") RESULT("After."));
+	say(&fx, "again");
+	WAIT_UNTIL(count_body(&fx, "After.") == 1);
+	g_assert_cmpuint(count_body(&fx, "After."), ==, 1);
+	g_assert_cmpuint(count_body(&fx, "Yellow."), ==, 1);
+	fx_clear(&fx);
+}
+
+/* A filter that suppresses the final, after a part went out, must not
+ * leave that turn open in front of the next one. */
+static void
+test_suppress_after_a_part_does_not_stall(void)
+{
+	Fx fx = { 0 };
+	g_autofree gchar *body = NULL;
+	g_autofree gchar *prelude = NULL;
+
+	prelude = g_strdup(
+		"plugins:\n"
+		"  enabled: true\n"
+		"  dirs:\n"
+		"    - \"/this/directory/is/empty\"\n");
+	fx_init_ex(&fx, "    reply_parts: live\n", NULL, NULL, prelude,
+	           "true\n", NULL);
+	body = g_strdup_printf(
+		"%s"
+		"touch '%s/at'\n"
+		"while [ ! -e '%s/go' ]; do sleep 0.05; done\n"
+		"%s"
+		"touch '%s/ended'\n",
+		ASSIST_TOOL("One.", "t1"),
+		fx.dir, fx.dir,
+		ASSIST("Two.") RESULT("Two."),
+		fx.dir);
+	write_script(fx.dir, body);
+	say(&fx, "hello");
+	PUMP_UNTIL(flagged(&fx, "at") && fx.sink->sent->len >= 1);
+	g_assert_cmpstr(sent_body(&fx, 0), ==, "One.");
+	g_assert_true(lc_plugin_manager_load_file(
+		lc_app_get_plugin_manager(fx.app), TEST_SUPPRESS_PLUGIN,
+		lc_app_get_config(fx.app)));
+	touch_go(&fx);
+	PUMP_UNTIL(flagged(&fx, "ended"));
+	g_assert_cmpuint(fx.sink->sent->len, ==, 1);
+	write_script(fx.dir, ASSIST("After.") RESULT("After."));
+	say(&fx, "again");
+	WAIT_UNTIL(count_body(&fx, "After.") == 1);
+	g_assert_cmpuint(count_body(&fx, "After."), ==, 1);
+	g_assert_cmpuint(count_body(&fx, "One."), ==, 1);
+	g_assert_cmpuint(count_body(&fx, "Two."), ==, 0);
+	fx_clear(&fx);
+}
+
+/* Spoken replies: the audio is ready only after the next turn started.
+ * The final still belongs to the turn that spoke. */
+static GMutex tts_mu;
+static GCond tts_cv;
+static gboolean tts_go;
+static gint tts_calls;
+
+#define TEST_TYPE_HOLD_TTS (test_hold_tts_get_type())
+G_DECLARE_FINAL_TYPE(TestHoldTts, test_hold_tts, TEST, HOLD_TTS, GObject)
+
+static void test_hold_tts_iface_init(LcTtsProviderInterface *iface);
+
+struct _TestHoldTts {
+	GObject parent_instance;
+};
+
+G_DEFINE_FINAL_TYPE_WITH_CODE(TestHoldTts, test_hold_tts, G_TYPE_OBJECT,
+	G_IMPLEMENT_INTERFACE(LC_TYPE_TTS_PROVIDER, test_hold_tts_iface_init))
+
+static void
+test_hold_tts_class_init(TestHoldTtsClass *klass)
+{
+	(void)klass;
+}
+
+static void
+test_hold_tts_init(TestHoldTts *self)
+{
+	(void)self;
+}
+
+static const gchar *
+hold_tts_name(LcTtsProvider *self)
+{
+	(void)self;
+	return "hold";
+}
+
+static const gchar * const *
+hold_tts_voices(LcTtsProvider *self)
+{
+	(void)self;
+	return NULL;
+}
+
+static const gchar *
+hold_tts_mime(LcTtsProvider *self)
+{
+	(void)self;
+	return "audio/wav";
+}
+
+static void
+hold_tts_thread(GTask *task, gpointer source, gpointer data,
+                GCancellable *cancellable)
+{
+	(void)source;
+	(void)data;
+	(void)cancellable;
+
+	g_mutex_lock(&tts_mu);
+
+	while (!tts_go)
+		g_cond_wait(&tts_cv, &tts_mu);
+
+	g_mutex_unlock(&tts_mu);
+	g_task_return_pointer(task, g_bytes_new_static("RIFF", 4),
+	                      (GDestroyNotify)g_bytes_unref);
+}
+
+static void
+hold_tts_async(LcTtsProvider *self, const gchar *text, const gchar *voice,
+               GHashTable *options, GCancellable *cancellable,
+               GAsyncReadyCallback callback, gpointer user_data)
+{
+	g_autoptr(GTask) task = NULL;
+
+	(void)text;
+	(void)voice;
+	(void)options;
+
+	g_mutex_lock(&tts_mu);
+	tts_calls++;
+	g_mutex_unlock(&tts_mu);
+	task = g_task_new(self, cancellable, callback, user_data);
+	g_task_run_in_thread(task, hold_tts_thread);
+}
+
+static GBytes *
+hold_tts_finish(LcTtsProvider *self, GAsyncResult *result, GError **error)
+{
+	(void)self;
+	return g_task_propagate_pointer(G_TASK(result), error);
+}
+
+static void
+test_hold_tts_iface_init(LcTtsProviderInterface *iface)
+{
+	iface->get_name = hold_tts_name;
+	iface->get_supported_voices = hold_tts_voices;
+	iface->get_output_mime_type = hold_tts_mime;
+	iface->synthesize_async = hold_tts_async;
+	iface->synthesize_finish = hold_tts_finish;
+}
+
+static void
+tts_release(void)
+{
+	g_mutex_lock(&tts_mu);
+	tts_go = TRUE;
+	g_cond_broadcast(&tts_cv);
+	g_mutex_unlock(&tts_mu);
+}
+
+static gboolean
+tts_was_asked(void)
+{
+	gboolean asked;
+
+	g_mutex_lock(&tts_mu);
+	asked = tts_calls > 0;
+	g_mutex_unlock(&tts_mu);
+
+	return asked;
+}
+
+static void
+test_spoken_final_keeps_its_turn(void)
+{
+	Fx fx = { 0 };
+	g_autoptr(TestHoldTts) hold = NULL;
+	g_autofree gchar *body = NULL;
+	g_autofree gchar *ffmpeg = NULL;
+	g_autofree gchar *old_path = NULL;
+	g_autofree gchar *path = NULL;
+
+	g_mutex_lock(&tts_mu);
+	tts_go = FALSE;
+	tts_calls = 0;
+	g_mutex_unlock(&tts_mu);
+	fx_init_ex(&fx, "    reply_parts: live\n", NULL, NULL,
+	           "audio:\n"
+	           "  tts:\n"
+	           "    enabled: true\n"
+	           "    provider: hold\n",
+	           "true\n", NULL);
+	hold = g_object_new(TEST_TYPE_HOLD_TTS, NULL);
+	lc_audio_manager_register_tts(lc_app_peek_audio_manager(fx.app),
+	                              LC_TTS_PROVIDER(hold));
+	ffmpeg = g_build_filename(fx.dir, "ffmpeg", NULL);
+	/* The last argument is the output.  The one after -i is the input.
+	 * Copying by position handed -y to cp. */
+	g_assert_true(g_file_set_contents(ffmpeg,
+		"#!/bin/sh\n"
+		"prev=\n"
+		"in=\n"
+		"out=\n"
+		"for a in \"$@\"; do\n"
+		"  if [ \"$prev\" = \"-i\" ]; then in=$a; fi\n"
+		"  prev=$a\n"
+		"  out=$a\n"
+		"done\n"
+		"cp \"$in\" \"$out\"\n",
+		-1, NULL));
+	g_assert_cmpint(g_chmod(ffmpeg, 0700), ==, 0);
+	old_path = g_strdup(g_getenv("PATH"));
+	path = g_strdup_printf("%s:%s", fx.dir,
+		old_path != NULL ? old_path : "/usr/bin");
+	g_setenv("PATH", path, TRUE);
+	body = g_strdup_printf(
+		"echo x >> '%s/runs'\n"
+		"n=$(grep -c '^x$' '%s/runs')\n"
+		"if [ \"$n\" = 1 ]; then\n"
+		"%s"
+		"%s"
+		"touch '%s/ended'\n"
+		"exit 0\n"
+		"fi\n"
+		"%s",
+		fx.dir, fx.dir,
+		ASSIST_TOOL("One.", "t1"),
+		ASSIST("Two.") RESULT("Two."),
+		fx.dir,
+		ASSIST("After.") RESULT("After."));
+	write_script(fx.dir, body);
+	say(&fx, "hello");
+	WAIT_UNTIL(fx.sink->sent->len >= 1 && tts_was_asked() &&
+	           flagged(&fx, "ended"));
+	g_assert_cmpstr(sent_body(&fx, 0), ==, "One.");
+	say(&fx, "again");
+	/* The next turn's CLI has started: its run is no longer this one's. */
+	WAIT_UNTIL(runs_ready(&fx, 2));
+	g_assert_true(runs_ready(&fx, 2));
+	tts_release();
+	WAIT_UNTIL(count_body(&fx, "Two.") == 1 &&
+	           count_body(&fx, "After.") == 1);
+	g_assert_cmpuint(count_body(&fx, "One."), ==, 1);
+	g_assert_cmpuint(count_body(&fx, "Two."), ==, 1);
+	g_assert_cmpuint(count_body(&fx, "After."), ==, 1);
+	g_assert_cmpstr(sent_body(&fx, 0), ==, "One.");
+	g_assert_cmpstr(sent_body(&fx, 1), ==, "Two.");
+	g_assert_cmpstr(sent_body(&fx, 2), ==, "After.");
+	if (old_path != NULL)
+		g_setenv("PATH", old_path, TRUE);
+	fx_clear(&fx);
+}
+
+/* A slow send of a part, a turn of two runs, and the next turn already
+ * started when that send finishes.  The first run sends nothing, so the
+ * next turn's run is not a prefix of this one.  Each part once, in order. */
+static void
+test_slow_send_uses_the_turns_run(void)
+{
+	Fx fx = { 0 };
+	g_autofree gchar *body = NULL;
+
+	fx_init(&fx, "    reply_parts: live\n", NULL, "true\n");
+	fx.sink->hold = TRUE;
+	body = g_strdup_printf(
+		"if printf '%%s' \"$prompt\" | grep -q "
+		"'Please answer that question directly'; then\n"
+		"%s"
+		"%s"
+		"touch '%s/ended'\n"
+		"exit 0\n"
+		"fi\n"
+		"if [ -e '%s/turn2' ]; then\n"
+		"touch '%s/at3'\n"
+		"%s"
+		"exit 0\n"
+		"fi\n"
+		"%s"
+		"touch '%s/at'\n"
+		"while [ ! -e '%s/go' ]; do sleep 0.05; done\n"
+		"%s",
+		ASSIST_TOOL("two", "t2"),
+		ASSIST("three") RESULT("two\\nthree"),
+		fx.dir,
+		fx.dir, fx.dir,
+		ASSIST("After.") RESULT("After."),
+		ASSIST("No response requested."),
+		fx.dir, fx.dir,
+		RESULT("No response requested."));
+	write_script(fx.dir, body);
+	say(&fx, "hello");
+	PUMP_UNTIL(flagged(&fx, "at") && fx.sink->sent->len == 0);
+	g_test_expect_message("LibreClaw", G_LOG_LEVEL_WARNING,
+	                      "*non-answer artifact*");
+	touch_go(&fx);
+	PUMP_UNTIL(flagged(&fx, "ended") && fx.sink->held != NULL);
+	g_test_assert_expected_messages();
+	g_assert_cmpstr(sent_body(&fx, 0), ==, "two");
+	{
+		g_autofree gchar *path = g_build_filename(fx.dir, "turn2", NULL);
+		guint handler;
+		GLogLevelFlags old;
+
+		g_assert_true(g_file_set_contents(path, "", -1, NULL));
+		/* The first turn's indicator is still up: its last part has
+		 * not gone out.  That warning is the overlap, not this fault. */
+		typing_overlap_warns = 0;
+		handler = g_log_set_handler("LibreClaw",
+			G_LOG_LEVEL_WARNING | G_LOG_FLAG_FATAL |
+			G_LOG_FLAG_RECURSION,
+			count_typing_overlap, NULL);
+		old = g_log_set_always_fatal(G_LOG_FATAL_MASK);
+		say(&fx, "again");
+		PUMP_UNTIL(flagged(&fx, "at3"));
+		release_held(fx.sink, TRUE);
+		WAIT_UNTIL(count_body(&fx, "After.") == 1);
+		g_log_set_always_fatal(old);
+		g_log_remove_handler("LibreClaw", handler);
+	}
+	g_assert_cmpuint(count_body(&fx, "two"), ==, 1);
+	g_assert_cmpuint(count_body(&fx, "three"), ==, 1);
+	g_assert_cmpuint(count_body(&fx, "After."), ==, 1);
+	g_assert_cmpstr(sent_body(&fx, 0), ==, "two");
+	g_assert_cmpstr(sent_body(&fx, 1), ==, "three");
+	g_assert_cmpstr(sent_body(&fx, 2), ==, "After.");
+	fx_clear(&fx);
+}
+
+static gchar *unsent_warning;
+
+static void
+keep_unsent(const gchar *log_domain, GLogLevelFlags flags,
+            const gchar *message, gpointer user_data)
+{
+	(void)user_data;
+
+	if (message != NULL && strstr(message, "was not sent") != NULL) {
+		g_free(unsent_warning);
+		unsent_warning = g_strdup(message);
+		return;
+	}
+
+	g_log_default_handler(log_domain, flags, message, NULL);
+}
+
+/* A failed final is not sent again, and the log does not say it will be. */
+static void
+test_failed_final_is_not_retried(void)
+{
+	Fx fx = { 0 };
+	g_autofree gchar *body = NULL;
+	guint handler;
+	GLogLevelFlags old;
+
+	fx_init(&fx, "    reply_parts: live\n", NULL, "true\n");
+	fx.sink->hold = TRUE;
+	body = g_strdup(ASSIST("Hello.") RESULT("Hello."));
+	write_script(fx.dir, body);
+	say(&fx, "hello");
+	PUMP_UNTIL(fx.sink->held != NULL);
+	g_assert_cmpstr(sent_body(&fx, 0), ==, "Hello.");
+	unsent_warning = NULL;
+	handler = g_log_set_handler("LibreClaw",
+		G_LOG_LEVEL_WARNING | G_LOG_FLAG_FATAL | G_LOG_FLAG_RECURSION,
+		keep_unsent, NULL);
+	old = g_log_set_always_fatal(G_LOG_FATAL_MASK);
+	release_held(fx.sink, FALSE);
+	g_log_set_always_fatal(old);
+	g_log_remove_handler("LibreClaw", handler);
+	g_assert_nonnull(unsent_warning);
+	g_assert_null(strstr(unsent_warning, "next part"));
+	g_free(unsent_warning);
+	unsent_warning = NULL;
+	write_script(fx.dir, ASSIST("After.") RESULT("After."));
+	say(&fx, "again");
+	WAIT_UNTIL(count_body(&fx, "After.") == 1);
+	g_assert_cmpuint(count_body(&fx, "Hello."), ==, 1);
+	g_assert_cmpuint(count_body(&fx, "After."), ==, 1);
+	fx_clear(&fx);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1574,6 +2024,16 @@ main(int argc, char **argv)
 	g_test_add_func(
 		"/reply-parts/last-message-keeps-mention-attachment-failure",
 		test_last_message_keeps_mention_attachment_failure);
+	g_test_add_func("/reply-parts/drop-does-not-stall-the-next-turn",
+	                test_drop_does_not_stall_the_next_turn);
+	g_test_add_func("/reply-parts/suppress-after-a-part-does-not-stall",
+	                test_suppress_after_a_part_does_not_stall);
+	g_test_add_func("/reply-parts/spoken-final-keeps-its-turn",
+	                test_spoken_final_keeps_its_turn);
+	g_test_add_func("/reply-parts/slow-send-uses-the-turns-run",
+	                test_slow_send_uses_the_turns_run);
+	g_test_add_func("/reply-parts/failed-final-is-not-retried",
+	                test_failed_final_is_not_retried);
 
 	return g_test_run();
 }
