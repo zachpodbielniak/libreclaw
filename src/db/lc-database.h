@@ -348,6 +348,22 @@ struct _LcDatabaseInterface {
     gboolean (*mark_message_started) (LcDatabase  *self,
                                       const gchar *id,
                                       GError     **error);
+
+    /*
+     * A row in the metadata table (Since 0.53.0).  meta_get returns
+     * NULL when the key is absent.  A backend that leaves these NULL
+     * does not store the key.
+     */
+    gchar *  (*meta_get) (LcDatabase  *self,
+                          const gchar *key,
+                          GError     **error);
+    gboolean (*meta_set) (LcDatabase  *self,
+                          const gchar *key,
+                          const gchar *value,
+                          GError     **error);
+
+    /* This open created the database (Since 0.53.0). */
+    gboolean (*was_created) (LcDatabase *self);
 };
 
 /* ---- Convenience wrappers ---- */
@@ -737,6 +753,59 @@ gboolean    lc_database_save_message_resume (LcDatabase  *self,
 gboolean    lc_database_mark_message_started (LcDatabase  *self,
                                               const gchar *id,
                                               GError     **error);
+
+/**
+ * lc_database_meta_get:
+ * @self: an #LcDatabase
+ * @key: the metadata key
+ * @error: (nullable): return location for a #GError
+ *
+ * Reads one row of the metadata table.
+ *
+ * Returns: (transfer full) (nullable): the value, or %NULL when the
+ * key is absent. A backend without this operation fails with
+ * %LC_ERROR_UNSUPPORTED.
+ *
+ * Since: 0.53.0
+ */
+gchar *     lc_database_meta_get (LcDatabase  *self,
+                                  const gchar *key,
+                                  GError     **error);
+
+/**
+ * lc_database_meta_set:
+ * @self: an #LcDatabase
+ * @key: the metadata key
+ * @value: the value to store
+ * @error: (nullable): return location for a #GError
+ *
+ * Writes one row of the metadata table, replacing a value that is
+ * already stored under @key.
+ *
+ * Returns: %TRUE on success. A backend without this operation fails
+ * with %LC_ERROR_UNSUPPORTED.
+ *
+ * Since: 0.53.0
+ */
+gboolean    lc_database_meta_set (LcDatabase  *self,
+                                  const gchar *key,
+                                  const gchar *value,
+                                  GError     **error);
+
+/**
+ * lc_database_was_created:
+ * @self: an #LcDatabase
+ *
+ * Whether this open created the database. For SQLite that is a file
+ * that was not there, or an in-memory database. For PostgreSQL that
+ * is a database with no libreclaw rows yet. A backend without this
+ * operation reports %FALSE.
+ *
+ * Returns: %TRUE if this open created the database
+ *
+ * Since: 0.53.0
+ */
+gboolean    lc_database_was_created (LcDatabase *self);
 
 /* audit */
 gboolean    lc_database_add_audit_entry (LcDatabase  *self,

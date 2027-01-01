@@ -747,6 +747,63 @@ lc_database_mark_message_started(
     return iface->mark_message_started(self, id, error);
 }
 
+gchar *
+lc_database_meta_get(
+    LcDatabase  *self,
+    const gchar *key,
+    GError     **error
+){
+    LcDatabaseInterface *iface;
+
+    g_return_val_if_fail(LC_IS_DATABASE(self), NULL);
+    g_return_val_if_fail(key != NULL, NULL);
+
+    iface = LC_DATABASE_GET_IFACE(self);
+    if (iface->meta_get == NULL) {
+        g_set_error_literal(error, LC_ERROR, LC_ERROR_UNSUPPORTED,
+                            "this database has no metadata table");
+        return NULL;
+    }
+
+    return iface->meta_get(self, key, error);
+}
+
+gboolean
+lc_database_meta_set(
+    LcDatabase  *self,
+    const gchar *key,
+    const gchar *value,
+    GError     **error
+){
+    LcDatabaseInterface *iface;
+
+    g_return_val_if_fail(LC_IS_DATABASE(self), FALSE);
+    g_return_val_if_fail(key != NULL && value != NULL, FALSE);
+
+    iface = LC_DATABASE_GET_IFACE(self);
+    if (iface->meta_set == NULL) {
+        g_set_error_literal(error, LC_ERROR, LC_ERROR_UNSUPPORTED,
+                            "this database has no metadata table");
+        return FALSE;
+    }
+
+    return iface->meta_set(self, key, value, error);
+}
+
+gboolean
+lc_database_was_created(LcDatabase *self)
+{
+    LcDatabaseInterface *iface;
+
+    g_return_val_if_fail(LC_IS_DATABASE(self), FALSE);
+
+    iface = LC_DATABASE_GET_IFACE(self);
+    if (iface->was_created == NULL)
+        return FALSE;
+
+    return iface->was_created(self);
+}
+
 /* ---- audit ---- */
 
 gboolean

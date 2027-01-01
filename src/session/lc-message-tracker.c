@@ -17,6 +17,7 @@
 #include <string.h>
 
 #define MESSAGE_PERSIST_FILENAME "messages.yaml"
+#define MESSAGES_YAML_MIGRATED_KEY "messages_yaml_migrated"
 #define BODY_PREVIEW_LEN 50
 
 /* ========================================================================= */
@@ -1777,4 +1778,95 @@ lc_message_tracker_load(
     tracker_sort_unlocked(self);
     g_mutex_unlock(&self->lock);
     return TRUE;
+}
+
+static gboolean
+tracker_use_database(
+    LcMessageTracker *self,
+    LcDatabase       *db,
+    GError          **error
+){
+    lc_message_tracker_set_database(self, db);
+    return lc_message_tracker_load(self, error);
+}
+
+gboolean
+lc_message_tracker_adopt_yaml(
+    LcMessageTracker *self,
+    LcDatabase       *db,
+    gboolean          database_is_new,
+    GError          **error
+){
+    g_autofree gchar *stamp = NULL;
+    g_autofree gchar *yaml_path = NULL;
+    g_autofree gchar *dir = NULL;
+    GPtrArray        *existing = NULL;
+    gboolean          import = FALSE;
+
+    g_return_val_if_fail(LC_IS_MESSAGE_TRACKER(self), FALSE);
+    g_return_val_if_fail(LC_IS_DATABASE(db), FALSE);
+
+    /*
+     * The read is startup, the same caller as lc_message_tracker_load().
+     * The lock is not held across the database.
+     */
+    stamp = lc_database_meta_get(db, MESSAGES_YAML_MIGRATED_KEY, error);
+    if (error != NULL && *error != NULL) {
+        if ((*error)->code == LC_ERROR_UNSUPPORTED) {
+            g_clear_error(error);
+            return tracker_use_database(self, db, error);
+        }
+        return FALSE;
+    }
+
+    /* Already decided.  A later plant is not read, even on a new flag. */
+    if (stamp != NULL)
+        return tracker_use_database(self, db, error);
+
+    existing = lc_database_load_messages(db, error);
+    if (existing == NULL)
+        return FALSE;
+    if (existing->len > 0) {
+        g_ptr_array_unref(existing);
+        if (!lc_database_meta_set(db, MESSAGES_YAML_MIGRATED_KEY, "1",
+                                  error))
+            return FALSE;
+        return tracker_use_database(self, db, error);
+    }
+    g_ptr_array_unref(existing);
+
+    g_mutex_lock(&self->lock);
+    if (self->persist_dir != NULL)
+        dir = g_strdup(self->persist_dir);
+    g_mutex_unlock(&self->lock);
+
+    if (database_is_new && dir != NULL) {
+        yaml_path = g_build_filename(dir, MESSAGE_PERSIST_FILENAME, NULL);
+        import = lc_guarded_exists(yaml_path);
+    }
+
+    if (import) {
+        if (!lc_message_tracker_load(self, error))
+            return FALSE;
+        lc_message_tracker_set_database(self, db);
+        if (!lc_message_tracker_save(self, error))
+            return FALSE;
+        g_info("Migrated %u message(s) from YAML to the database",
+               lc_message_tracker_get_count(self));
+        if (lc_guarded_unlink(yaml_path) == 0)
+            g_info("Removed %s after migrating it", yaml_path);
+        else
+            g_warning("Could not remove %s: %s",
+                      yaml_path, g_strerror(errno));
+    } else if (!tracker_use_database(self, db, error)) {
+        return FALSE;
+    }
+
+    /*
+     * Set even when there was no file.  An existing database with an
+     * empty messages table does not import, and the key stops a plant
+     * on the next start.  A crash before this line, on a database that
+     * already existed, does not retry the import.
+     */
+    return lc_database_meta_set(db, MESSAGES_YAML_MIGRATED_KEY, "1", error);
 }

@@ -162,6 +162,7 @@ struct _LcSqliteDatabase
     GObject   parent_instance;
     sqlite3  *db;
     GMutex    lock;
+    gboolean  created; /* this open created the file, or it is :memory: */
 };
 
 static void lc_sqlite_database_iface_init(LcDatabaseInterface *iface);
@@ -543,8 +544,15 @@ sqlite_open(LcDatabase *base, const gchar *path, GError **error)
                         path, g_strerror(errno));
             return FALSE;
         }
+        /*
+         * Before the file is created.  An existing file is not new,
+         * even when its messages table is empty.
+         */
+        self->created = !lc_guarded_exists(path);
         /* Before SQLite opens it, so -wal and -shm copy 0600. */
         sqlite_prepare_private_file(path);
+    } else {
+        self->created = TRUE;
     }
     rc = sqlite3_open_v2(name != NULL ? name : path, &self->db,
                          SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE |
@@ -3916,6 +3924,115 @@ sqlite_get_turn_record_locked(
     return result;
 }
 
+static gchar *
+sqlite_meta_get(LcDatabase *base, const gchar *key, GError **error)
+{
+    LcSqliteDatabase *self = LC_SQLITE_DATABASE(base);
+    sqlite3_stmt     *stmt = NULL;
+    gchar            *value = NULL;
+    gint              rc;
+
+    g_return_val_if_fail(key != NULL, NULL);
+    if (self->db == NULL) {
+        g_set_error_literal(error, LC_ERROR, LC_ERROR_DATABASE,
+                            "meta_get: database is closed");
+        return NULL;
+    }
+
+    rc = sqlite3_prepare_v2(self->db,
+        "SELECT value FROM metadata WHERE key = ?",
+        -1, &stmt, NULL);
+    if (rc != SQLITE_OK) {
+        set_sqlite_error(error, self->db, "meta_get prepare");
+        return NULL;
+    }
+    sqlite3_bind_text(stmt, 1, key, -1, SQLITE_TRANSIENT);
+    rc = sqlite3_step(stmt);
+    if (rc == SQLITE_ROW &&
+        sqlite3_column_type(stmt, 0) != SQLITE_NULL)
+        value = g_strdup((const gchar *)sqlite3_column_text(stmt, 0));
+    else if (rc != SQLITE_ROW && rc != SQLITE_DONE) {
+        set_sqlite_error(error, self->db, "meta_get step");
+        sqlite3_finalize(stmt);
+        return NULL;
+    }
+    sqlite3_finalize(stmt);
+    return value;
+}
+
+static gboolean
+sqlite_meta_set(
+    LcDatabase  *base,
+    const gchar *key,
+    const gchar *value,
+    GError     **error
+){
+    LcSqliteDatabase *self = LC_SQLITE_DATABASE(base);
+    sqlite3_stmt     *stmt = NULL;
+    gint              rc;
+
+    g_return_val_if_fail(key != NULL && value != NULL, FALSE);
+    if (self->db == NULL) {
+        g_set_error_literal(error, LC_ERROR, LC_ERROR_DATABASE,
+                            "meta_set: database is closed");
+        return FALSE;
+    }
+
+    rc = sqlite3_prepare_v2(self->db,
+        "INSERT OR REPLACE INTO metadata (key, value) VALUES (?, ?)",
+        -1, &stmt, NULL);
+    if (rc != SQLITE_OK)
+        return set_sqlite_error(error, self->db, "meta_set prepare");
+
+    sqlite3_bind_text(stmt, 1, key, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 2, value, -1, SQLITE_TRANSIENT);
+    rc = sqlite3_step(stmt);
+    sqlite3_finalize(stmt);
+    if (rc != SQLITE_DONE)
+        return set_sqlite_error(error, self->db, "meta_set step");
+    return TRUE;
+}
+
+static gchar *
+sqlite_meta_get_locked(LcDatabase *base, const gchar *key, GError **error)
+{
+    LcSqliteDatabase *self = LC_SQLITE_DATABASE(base);
+    gchar *value;
+
+    sqlite_lock(self);
+    value = sqlite_meta_get(base, key, error);
+    sqlite_unlock(self);
+    return value;
+}
+
+static gboolean
+sqlite_meta_set_locked(
+    LcDatabase  *base,
+    const gchar *key,
+    const gchar *value,
+    GError     **error
+){
+    LcSqliteDatabase *self = LC_SQLITE_DATABASE(base);
+    gboolean ok;
+
+    sqlite_lock(self);
+    ok = sqlite_meta_set(base, key, value, error);
+    sqlite_unlock(self);
+    return ok;
+}
+
+static gboolean
+sqlite_was_created_locked(LcDatabase *base)
+{
+    LcSqliteDatabase *self = LC_SQLITE_DATABASE(base);
+    gboolean created;
+
+    sqlite_lock(self);
+    created = self->created;
+    sqlite_unlock(self);
+    return created;
+}
+
 static void
 lc_sqlite_database_iface_init(LcDatabaseInterface *iface)
 {
@@ -3967,6 +4084,10 @@ lc_sqlite_database_iface_init(LcDatabaseInterface *iface)
     iface->update_inbox_item  = sqlite_update_inbox_item_locked;
     iface->delete_inbox_item  = sqlite_delete_inbox_item_locked;
     iface->query_audit     = sqlite_query_audit_locked;
+
+    iface->meta_get     = sqlite_meta_get_locked;
+    iface->meta_set     = sqlite_meta_set_locked;
+    iface->was_created  = sqlite_was_created_locked;
 }
 
 LcSqliteDatabase *

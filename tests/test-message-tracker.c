@@ -1054,6 +1054,199 @@ test_tracker_db_file_mode(void)
     umask(old);
 }
 
+static void
+write_plant(const gchar *dir, const gchar *body)
+{
+    g_autofree gchar *path = NULL;
+    g_autofree gchar *text = NULL;
+
+    path = g_build_filename(dir, "messages.yaml", NULL);
+    text = g_strdup_printf(
+        "messages:\n"
+        "  - id: \"msg-plant\"\n"
+        "    session_key: \"local:room\"\n"
+        "    channel: \"local\"\n"
+        "    sender: \"planted\"\n"
+        "    body_preview: \"%s\"\n"
+        "    received_at: 1\n"
+        "    body: \"%s\"\n"
+        "    body_kept: 1\n"
+        "    turn_started: 0\n",
+        body, body);
+    g_assert_true(g_file_set_contents(path, text, -1, NULL));
+}
+
+static const gchar *
+first_tracked_body(LcMessageTracker *tracker)
+{
+    GList *list;
+    const gchar *body = NULL;
+
+    list = lc_message_tracker_list(tracker);
+    if (list != NULL)
+        body = lc_tracked_message_get_body(list->data);
+    g_list_free(list);
+    return body;
+}
+
+/**
+ * test_tracker_yaml_plant_new:
+ *
+ * A database this open created imports messages.yaml once.  A second
+ * file, and a second adopt that claims the database is new, does not.
+ */
+static void
+test_tracker_yaml_plant_new(void)
+{
+    g_autoptr(LcMessageTracker) tracker = NULL;
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *dir = NULL;
+    g_autofree gchar *db_path = NULL;
+    g_autofree gchar *yaml = NULL;
+    g_autofree gchar *wal = NULL;
+    g_autofree gchar *shm = NULL;
+    LcSqliteDatabase *sqlite_db;
+    gboolean ret;
+
+    dir = g_dir_make_tmp("lc-test-plant-XXXXXX", NULL);
+    g_assert_nonnull(dir);
+    db_path = g_build_filename(dir, "libreclaw.db", NULL);
+    yaml = g_build_filename(dir, "messages.yaml", NULL);
+    sqlite_db = lc_sqlite_database_new();
+    ret = lc_database_open(LC_DATABASE(sqlite_db), db_path, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+    g_assert_true(lc_database_was_created(LC_DATABASE(sqlite_db)));
+
+    write_plant(dir, "from-yaml");
+    tracker = lc_message_tracker_new(dir);
+    ret = lc_message_tracker_adopt_yaml(tracker, LC_DATABASE(sqlite_db),
+                                        TRUE, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+    g_assert_cmpuint(lc_message_tracker_get_count(tracker), ==, 1);
+    g_assert_cmpstr(first_tracked_body(tracker), ==, "from-yaml");
+    g_assert_false(g_file_test(yaml, G_FILE_TEST_EXISTS));
+
+    /*
+     * The row is gone, so an empty messages table is not a reason to
+     * read a file planted afterwards.  The key already says this
+     * database was migrated.
+     */
+    ret = lc_database_remove_message(LC_DATABASE(sqlite_db),
+                                     "msg-plant", &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+    write_plant(dir, "second-plant");
+    ret = lc_message_tracker_adopt_yaml(tracker, LC_DATABASE(sqlite_db),
+                                        TRUE, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+    g_assert_cmpuint(lc_message_tracker_get_count(tracker), ==, 0);
+    g_assert_true(g_file_test(yaml, G_FILE_TEST_EXISTS));
+
+    wal = g_strconcat(db_path, "-wal", NULL);
+    shm = g_strconcat(db_path, "-shm", NULL);
+    g_object_unref(sqlite_db);
+    g_unlink(db_path);
+    g_unlink(yaml);
+    g_unlink(wal);
+    g_unlink(shm);
+    g_rmdir(dir);
+}
+
+/**
+ * test_tracker_yaml_plant_old:
+ *
+ * An existing database with no migration key and an empty messages
+ * table does not import a planted messages.yaml.  The key is set, so
+ * a later adopt that claims the database is new does not import it
+ * either.
+ */
+static void
+test_tracker_yaml_plant_old(void)
+{
+    g_autoptr(LcMessageTracker) tracker = NULL;
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *dir = NULL;
+    g_autofree gchar *db_path = NULL;
+    g_autofree gchar *yaml = NULL;
+    g_autofree gchar *stamp = NULL;
+    LcSqliteDatabase *sqlite_db;
+    gboolean ret;
+
+    dir = g_dir_make_tmp("lc-test-plant-old-XXXXXX", NULL);
+    g_assert_nonnull(dir);
+    db_path = g_build_filename(dir, "libreclaw.db", NULL);
+    yaml = g_build_filename(dir, "messages.yaml", NULL);
+    sqlite_db = lc_sqlite_database_new();
+    ret = lc_database_open(LC_DATABASE(sqlite_db), db_path, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+
+    write_plant(dir, "from-yaml");
+    tracker = lc_message_tracker_new(dir);
+    ret = lc_message_tracker_adopt_yaml(tracker, LC_DATABASE(sqlite_db),
+                                        FALSE, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+    g_assert_cmpuint(lc_message_tracker_get_count(tracker), ==, 0);
+    stamp = lc_database_meta_get(LC_DATABASE(sqlite_db),
+                                 "messages_yaml_migrated", &error);
+    g_assert_no_error(error);
+    g_assert_cmpstr(stamp, ==, "1");
+    g_assert_true(g_file_test(yaml, G_FILE_TEST_EXISTS));
+
+    ret = lc_message_tracker_adopt_yaml(tracker, LC_DATABASE(sqlite_db),
+                                        TRUE, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+    g_assert_cmpuint(lc_message_tracker_get_count(tracker), ==, 0);
+    g_assert_true(g_file_test(yaml, G_FILE_TEST_EXISTS));
+
+    g_object_unref(sqlite_db);
+    g_unlink(db_path);
+    g_unlink(yaml);
+    g_rmdir(dir);
+}
+
+/**
+ * test_sqlite_was_created:
+ *
+ * The first open of a path creates the file.  The next open of the
+ * same path does not.
+ */
+static void
+test_sqlite_was_created(void)
+{
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *dir = NULL;
+    g_autofree gchar *db_path = NULL;
+    LcSqliteDatabase *sqlite_db;
+    gboolean ret;
+
+    dir = g_dir_make_tmp("lc-test-created-XXXXXX", NULL);
+    g_assert_nonnull(dir);
+    db_path = g_build_filename(dir, "libreclaw.db", NULL);
+
+    sqlite_db = lc_sqlite_database_new();
+    ret = lc_database_open(LC_DATABASE(sqlite_db), db_path, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+    g_assert_true(lc_database_was_created(LC_DATABASE(sqlite_db)));
+    g_object_unref(sqlite_db);
+
+    sqlite_db = lc_sqlite_database_new();
+    ret = lc_database_open(LC_DATABASE(sqlite_db), db_path, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+    g_assert_false(lc_database_was_created(LC_DATABASE(sqlite_db)));
+    g_object_unref(sqlite_db);
+
+    g_unlink(db_path);
+    g_rmdir(dir);
+}
+
 /**
  * test_tracker_mark_missing:
  *
@@ -1894,6 +2087,12 @@ main(int argc, char *argv[])
                     test_tracker_yaml_mode);
     g_test_add_func("/message-tracker/db-file-mode",
                     test_tracker_db_file_mode);
+    g_test_add_func("/message-tracker/yaml-plant-new",
+                    test_tracker_yaml_plant_new);
+    g_test_add_func("/message-tracker/yaml-plant-old",
+                    test_tracker_yaml_plant_old);
+    g_test_add_func("/message-tracker/db-was-created",
+                    test_sqlite_was_created);
     g_test_add_func("/message-tracker/mark-missing",
                     test_tracker_mark_missing);
     g_test_add_func("/message-tracker/mark-monotonic",

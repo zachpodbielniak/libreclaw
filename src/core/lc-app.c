@@ -5718,82 +5718,20 @@ lc_app_run(LcApp *self)
         self->message_tracker = lc_message_tracker_new(persist_dir);
 
         if (self->database != NULL) {
-            /* Use the same database for message tracking */
-            gboolean     need_migration = FALSE;
-            GPtrArray   *existing;
+            GError *mt_error = NULL;
 
-            existing = lc_database_load_messages(self->database, NULL);
-            if (existing != NULL) {
-                need_migration = (existing->len == 0);
-                g_ptr_array_unref(existing);
-            }
-
-            if (need_migration && persist_dir != NULL) {
-                g_autofree gchar *yaml_path = NULL;
-
-                yaml_path = g_build_filename(persist_dir,
-                    "messages.yaml", NULL);
-                if (lc_guarded_exists(yaml_path)) {
-                    GError *mt_error = NULL;
-
-                    /* Load from YAML first */
-                    if (lc_message_tracker_load(
-                            self->message_tracker, &mt_error))
-                    {
-                        /* Set DB and save to migrate */
-                        lc_message_tracker_set_database(
-                            self->message_tracker, self->database);
-                        if (lc_message_tracker_save(
-                                self->message_tracker, &mt_error))
-                        {
-                            g_warning("Migrated %u message(s) "
-                                      "from YAML to SQLite",
-                                      lc_message_tracker_get_count(
-                                          self->message_tracker));
-                            /*
-                             * The file holds whole messages.  The rows
-                             * are in the database now, so the file goes.
-                             * sessions.yaml is still renamed aside.
-                             */
-                            if (lc_guarded_unlink(yaml_path) == 0)
-                                g_warning("Removed %s after migrating it",
-                                          yaml_path);
-                            else
-                                g_warning("Could not remove %s: %s",
-                                          yaml_path, g_strerror(errno));
-                        } else {
-                            g_warning("Message migration save "
-                                      "failed: %s",
-                                      mt_error->message);
-                            g_error_free(mt_error);
-                        }
-                    } else {
-                        g_warning("Message migration load "
-                                  "failed: %s",
-                                  mt_error->message);
-                        g_error_free(mt_error);
-                        lc_message_tracker_set_database(
-                            self->message_tracker, self->database);
-                    }
-                } else {
-                    lc_message_tracker_set_database(
-                        self->message_tracker, self->database);
-                }
-            } else {
-                lc_message_tracker_set_database(
-                    self->message_tracker, self->database);
-                {
-                    GError *mt_error = NULL;
-
-                    if (!lc_message_tracker_load(
-                            self->message_tracker, &mt_error))
-                    {
-                        g_warning("Failed to load messages "
-                                  "from database: %s",
-                                  mt_error->message);
-                        g_error_free(mt_error);
-                    }
-                }
+            /*
+             * messages.yaml is imported only for a database this open
+             * created.  The decision is stored, so a file planted
+             * beside an existing database is not loaded.
+             */
+            if (!lc_message_tracker_adopt_yaml(
+                    self->message_tracker, self->database,
+                    lc_database_was_created(self->database),
+                    &mt_error)) {
+                g_warning("Failed to adopt tracked messages: %s",
+                          mt_error->message);
+                g_error_free(mt_error);
             }
         } else if (persist_dir != NULL) {
             /* YAML fallback */

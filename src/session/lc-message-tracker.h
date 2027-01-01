@@ -228,6 +228,34 @@ lc_message_tracker_set_database(
     LcDatabase       *db
 );
 
+/**
+ * lc_message_tracker_adopt_yaml:
+ * @self: an #LcMessageTracker
+ * @db: the database the tracker will use
+ * @database_is_new: %TRUE when this open created @db
+ * @error: (nullable): return location for a #GError
+ *
+ * Attaches @db and loads the tracked messages from it. messages.yaml
+ * is imported only when the metadata key messages_yaml_migrated is
+ * absent, the messages table is empty, and @database_is_new is %TRUE.
+ * The key is then set, including when there was no file to import, so
+ * a file written beside the database later is not loaded. A key that
+ * is already set wins over @database_is_new. An installation that has
+ * run from the YAML file and now gets its first database is the
+ * @database_is_new case, and is migrated once.
+ *
+ * Returns: %TRUE on success
+ *
+ * Since: 0.53.0
+ */
+gboolean
+lc_message_tracker_adopt_yaml(
+    LcMessageTracker *self,
+    LcDatabase       *db,
+    gboolean          database_is_new,
+    GError          **error
+);
+
 /* ---- Tracked message accessors ---- */
 
 const gchar * lc_tracked_message_get_id(const LcTrackedMessage *msg);

@@ -157,6 +157,7 @@ struct _LcPostgresDatabase
     GMutex    lock;   /* serialize all PGconn access (not thread-safe) */
     guint     conn_failures;  /* consecutive reconnect failures, for
                                * backing off the log during an outage */
+    gboolean  created; /* no libreclaw rows were in the database */
 };
 
 static void lc_postgres_database_iface_init(LcDatabaseInterface *iface);
@@ -761,6 +762,23 @@ postgres_open(LcDatabase *base, const gchar *connstr, GError **error)
         g_mutex_unlock(&self->lock);
         return FALSE;
     }
+    PQclear(res);
+
+    /*
+     * A database that already holds libreclaw rows is not new, even
+     * when the messages table is empty.  A failure here is the careful
+     * choice: do not import a file into a database we could not read.
+     */
+    self->created = FALSE;
+    res = PQexec(self->conn,
+        "SELECT (SELECT COUNT(*) FROM metadata) +"
+        "       (SELECT COUNT(*) FROM sessions) +"
+        "       (SELECT COUNT(*) FROM messages) +"
+        "       (SELECT COUNT(*) FROM audit_log) +"
+        "       (SELECT COUNT(*) FROM token_usage)");
+    if (PQresultStatus(res) == PGRES_TUPLES_OK && PQntuples(res) == 1 &&
+        g_strcmp0(PQgetvalue(res, 0, 0), "0") == 0)
+        self->created = TRUE;
     PQclear(res);
 
     g_info("PostgreSQL database opened: %s",
@@ -3259,6 +3277,12 @@ lc_postgres_database_init(LcPostgresDatabase *self)
     g_mutex_init(&self->lock);
 }
 
+static gchar *postgres_meta_get(LcDatabase *base, const gchar *key,
+                                 GError **error);
+static gboolean postgres_meta_set(LcDatabase *base, const gchar *key,
+                                  const gchar *value, GError **error);
+static gboolean postgres_was_created(LcDatabase *base);
+
 static void
 lc_postgres_database_iface_init(LcDatabaseInterface *iface)
 {
@@ -3310,6 +3334,91 @@ lc_postgres_database_iface_init(LcDatabaseInterface *iface)
     iface->update_inbox_item  = postgres_update_inbox_item;
     iface->delete_inbox_item  = postgres_delete_inbox_item;
     iface->query_audit     = postgres_query_audit;
+
+    iface->meta_get    = postgres_meta_get;
+    iface->meta_set    = postgres_meta_set;
+    iface->was_created = postgres_was_created;
+}
+
+static gchar *
+postgres_meta_get(LcDatabase *base, const gchar *key, GError **error)
+{
+    LcPostgresDatabase *self = LC_POSTGRES_DATABASE(base);
+    const char         *params[1];
+    PGresult           *res;
+    gchar              *value = NULL;
+
+    g_return_val_if_fail(key != NULL, NULL);
+
+    g_mutex_lock(&self->lock);
+    if (self->conn == NULL) {
+        g_set_error_literal(error, LC_ERROR, LC_ERROR_DATABASE,
+                            "meta_get: database is closed");
+        g_mutex_unlock(&self->lock);
+        return NULL;
+    }
+    params[0] = key;
+    res = PQexecParams(self->conn,
+        "SELECT value FROM metadata WHERE key = $1",
+        1, NULL, params, NULL, NULL, 0);
+    if (PQresultStatus(res) != PGRES_TUPLES_OK) {
+        set_pg_error(error, self->conn, "meta_get");
+        PQclear(res);
+        g_mutex_unlock(&self->lock);
+        return NULL;
+    }
+    if (PQntuples(res) == 1 && !PQgetisnull(res, 0, 0))
+        value = g_strdup(PQgetvalue(res, 0, 0));
+    PQclear(res);
+    g_mutex_unlock(&self->lock);
+    return value;
+}
+
+static gboolean
+postgres_meta_set(
+    LcDatabase  *base,
+    const gchar *key,
+    const gchar *value,
+    GError     **error
+){
+    LcPostgresDatabase *self = LC_POSTGRES_DATABASE(base);
+    const char         *params[2];
+    PGresult           *res;
+    gboolean            ok;
+
+    g_return_val_if_fail(key != NULL && value != NULL, FALSE);
+
+    g_mutex_lock(&self->lock);
+    if (self->conn == NULL) {
+        g_set_error_literal(error, LC_ERROR, LC_ERROR_DATABASE,
+                            "meta_set: database is closed");
+        g_mutex_unlock(&self->lock);
+        return FALSE;
+    }
+    params[0] = key;
+    params[1] = value;
+    res = PQexecParams(self->conn,
+        "INSERT INTO metadata (key, value) VALUES ($1, $2) "
+        "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+        2, NULL, params, NULL, NULL, 0);
+    ok = PQresultStatus(res) == PGRES_COMMAND_OK;
+    if (!ok)
+        set_pg_error(error, self->conn, "meta_set");
+    PQclear(res);
+    g_mutex_unlock(&self->lock);
+    return ok;
+}
+
+static gboolean
+postgres_was_created(LcDatabase *base)
+{
+    LcPostgresDatabase *self = LC_POSTGRES_DATABASE(base);
+    gboolean created;
+
+    g_mutex_lock(&self->lock);
+    created = self->created;
+    g_mutex_unlock(&self->lock);
+    return created;
 }
 
 LcPostgresDatabase *
