@@ -27,6 +27,17 @@ G_BEGIN_DECLS
  */
 #define LC_MESSAGE_TRACKER_BODY_MAX ((gsize)65536)
 
+/**
+ * LC_MESSAGE_TRACKER_KEPT_MAX:
+ *
+ * The most body text one tracker keeps, in bytes, across every
+ * message. Past this, a message keeps its preview only. Each message
+ * is still bounded by %LC_MESSAGE_TRACKER_BODY_MAX.
+ *
+ * Since: 0.52.0
+ */
+#define LC_MESSAGE_TRACKER_KEPT_MAX ((gsize)16 * 1024 * 1024)
+
 #define LC_TYPE_MESSAGE_TRACKER (lc_message_tracker_get_type())
 G_DECLARE_FINAL_TYPE(LcMessageTracker, lc_message_tracker, LC, MESSAGE_TRACKER, GObject)
 

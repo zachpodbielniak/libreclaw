@@ -235,6 +235,7 @@ struct _LcMessageTracker
     gchar       *persist_dir;
     LcDatabase  *database;     /* optional database backend */
     guint        next_seq;     /* monotonic sequence for ID generation */
+    gsize        kept_bytes;   /* bodies currently stored */
     GMutex       lock;         /* memory only: never held across I/O or a wait */
     GMutex       write_mu;     /* the writer queue's ticket, not the rows */
     GCond        write_cond;
@@ -1215,6 +1216,23 @@ lc_message_tracker_add_tracked(
         id, session_key, ai_session_id,
         channel, room, sender, preview, now,
         stored, body_kept, 0);
+    /*
+     * 256 messages at the per-message bound are the whole budget.
+     * The next one keeps its preview, and the room is asked again.
+     */
+    if (msg->body_kept == 1 && msg->body != NULL) {
+        gsize n;
+
+        n = strlen(msg->body);
+        if (self->kept_bytes > LC_MESSAGE_TRACKER_KEPT_MAX ||
+            n > LC_MESSAGE_TRACKER_KEPT_MAX - self->kept_bytes) {
+            g_free(msg->body);
+            msg->body = NULL;
+            msg->body_kept = 0;
+        } else {
+            self->kept_bytes += n;
+        }
+    }
     g_ptr_array_add(self->messages, msg);
 
     g_info("Message tracked: '%s' (session '%s', sender '%s')",
@@ -1309,6 +1327,15 @@ lc_message_tracker_remove(
             continue;
 
         g_info("Message completed: '%s'", message_id);
+        if (msg->body_kept == 1 && msg->body != NULL) {
+            gsize n;
+
+            n = strlen(msg->body);
+            if (n > self->kept_bytes)
+                self->kept_bytes = 0;
+            else
+                self->kept_bytes -= n;
+        }
         g_ptr_array_remove_index(self->messages, i);
 
         if (self->database != NULL && lc_database_is_open(self->database)) {
@@ -1371,6 +1398,7 @@ lc_message_tracker_clear(LcMessageTracker *self)
     g_info("Message tracker cleared (%u entr%s discarded before restart)",
            n, n == 1 ? "y" : "ies");
     g_ptr_array_set_size(self->messages, 0);
+    self->kept_bytes = 0;
     g_mutex_unlock(&self->lock);
 
     if (job->database != NULL || job->persist_dir != NULL)
@@ -1680,6 +1708,7 @@ lc_message_tracker_load(
     gchar      *dir = NULL;
     GPtrArray  *fresh;
     guint       seq;
+    guint       i;
     gboolean    ok;
 
     g_return_val_if_fail(LC_IS_MESSAGE_TRACKER(self), FALSE);
@@ -1716,6 +1745,24 @@ lc_message_tracker_load(
     self->messages = fresh;
     if (seq > self->next_seq)
         self->next_seq = seq;
+    /*
+     * Count what was loaded.  A file already over the cap keeps those
+     * bodies; only a message added after this is held to the preview.
+     */
+    self->kept_bytes = 0;
+    for (i = 0; i < self->messages->len; i++) {
+        LcTrackedMessage *loaded;
+        gsize n;
+
+        loaded = g_ptr_array_index(self->messages, i);
+        if (loaded->body_kept != 1 || loaded->body == NULL)
+            continue;
+        n = strlen(loaded->body);
+        if (self->kept_bytes > G_MAXSIZE - n)
+            self->kept_bytes = G_MAXSIZE;
+        else
+            self->kept_bytes += n;
+    }
     tracker_sort_unlocked(self);
     g_mutex_unlock(&self->lock);
     return TRUE;

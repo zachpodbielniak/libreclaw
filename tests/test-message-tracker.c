@@ -1578,6 +1578,143 @@ test_tracker_flush_coalesce(void)
     remove_temp_dir(dir);
 }
 
+/*
+ * test_tracker_kept_cap:
+ *
+ * 256 bodies of the per-message maximum are 16 MiB.  The next message
+ * keeps its preview only.  Loading those rows does not drop them, and
+ * it still counts toward the cap.
+ */
+static void
+test_tracker_kept_cap(void)
+{
+    g_autoptr(LcMessageTracker) tracker = NULL;
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *dir = NULL;
+    g_autofree gchar *db_path = NULL;
+    g_autofree gchar *big = NULL;
+    g_autofree gchar *last_id = NULL;
+    g_autofree gchar *drop_id = NULL;
+    LcSqliteDatabase *sqlite_db;
+    GList *list;
+    GList *link;
+    guint i;
+    guint kept;
+    gboolean opened;
+    gboolean saw_last;
+
+    dir = create_temp_dir();
+    db_path = g_build_filename(dir, "test.db", NULL);
+    sqlite_db = lc_sqlite_database_new();
+    opened = lc_database_open(LC_DATABASE(sqlite_db), db_path, &error);
+    g_assert_no_error(error);
+    g_assert_true(opened);
+
+    tracker = lc_message_tracker_new(dir);
+    lc_message_tracker_set_database(tracker, LC_DATABASE(sqlite_db));
+
+    big = g_malloc(LC_MESSAGE_TRACKER_BODY_MAX + 1);
+    memset(big, 'a', LC_MESSAGE_TRACKER_BODY_MAX);
+    big[LC_MESSAGE_TRACKER_BODY_MAX] = '\0';
+
+    for (i = 0; i < 256; i++) {
+        g_assert_nonnull(lc_message_tracker_add(
+            tracker, "key", NULL, "local", NULL, "user", big));
+    }
+
+    last_id = g_strdup(lc_message_tracker_add(
+        tracker, "key", NULL, "local", NULL, "user", "overflow-body"));
+    g_assert_nonnull(last_id);
+
+    list = lc_message_tracker_list(tracker);
+    saw_last = FALSE;
+    kept = 0;
+    for (link = list; link != NULL; link = link->next) {
+        const LcTrackedMessage *msg;
+
+        msg = link->data;
+        if (g_strcmp0(lc_tracked_message_get_id(msg), last_id) == 0) {
+            saw_last = TRUE;
+            g_assert_cmpint(lc_tracked_message_get_body_kept(msg), ==, 0);
+            g_assert_null(lc_tracked_message_get_body(msg));
+            g_assert_cmpstr(lc_tracked_message_get_body_preview(msg), ==,
+                            "overflow-body");
+        } else if (lc_tracked_message_get_body_kept(msg) == 1) {
+            kept++;
+        }
+    }
+    g_list_free(list);
+    g_assert_true(saw_last);
+    g_assert_cmpuint(kept, ==, 256);
+
+    list = lc_message_tracker_list(tracker);
+    for (link = list; link != NULL; link = link->next) {
+        const LcTrackedMessage *msg;
+
+        msg = link->data;
+        if (lc_tracked_message_get_body_kept(msg) != 1)
+            continue;
+        drop_id = g_strdup(lc_tracked_message_get_id(msg));
+        break;
+    }
+    g_list_free(list);
+    g_assert_nonnull(drop_id);
+    g_assert_true(lc_message_tracker_remove(tracker, drop_id));
+    g_assert_nonnull(lc_message_tracker_add(
+        tracker, "key", NULL, "local", NULL, "user", big));
+
+    g_clear_object(&tracker);
+    tracker = lc_message_tracker_new(dir);
+    lc_message_tracker_set_database(tracker, LC_DATABASE(sqlite_db));
+    g_assert_true(lc_message_tracker_load(tracker, &error));
+    g_assert_no_error(error);
+
+    kept = 0;
+    list = lc_message_tracker_list(tracker);
+    for (link = list; link != NULL; link = link->next) {
+        const LcTrackedMessage *msg;
+
+        msg = link->data;
+        if (lc_tracked_message_get_body_kept(msg) == 1 &&
+            lc_tracked_message_get_body(msg) != NULL &&
+            strlen(lc_tracked_message_get_body(msg)) ==
+                LC_MESSAGE_TRACKER_BODY_MAX)
+            kept++;
+    }
+    g_list_free(list);
+    g_assert_cmpuint(kept, ==, 256);
+
+    g_free(last_id);
+    last_id = g_strdup(lc_message_tracker_add(
+        tracker, "key", NULL, "local", NULL, "user", "after-load"));
+    list = lc_message_tracker_list(tracker);
+    saw_last = FALSE;
+    for (link = list; link != NULL; link = link->next) {
+        const LcTrackedMessage *msg;
+
+        msg = link->data;
+        if (g_strcmp0(lc_tracked_message_get_id(msg), last_id) != 0)
+            continue;
+        saw_last = TRUE;
+        g_assert_cmpint(lc_tracked_message_get_body_kept(msg), ==, 0);
+        g_assert_null(lc_tracked_message_get_body(msg));
+    }
+    g_list_free(list);
+    g_assert_true(saw_last);
+
+    lc_message_tracker_clear(tracker);
+    g_assert_nonnull(lc_message_tracker_add(
+        tracker, "key", NULL, "local", NULL, "user", big));
+    list = lc_message_tracker_list(tracker);
+    g_assert_nonnull(list);
+    g_assert_cmpint(lc_tracked_message_get_body_kept(list->data), ==, 1);
+    g_list_free(list);
+
+    g_object_unref(sqlite_db);
+    g_unlink(db_path);
+    g_rmdir(dir);
+}
+
 /* ========================================================================= */
 /* main                                                                      */
 /* ========================================================================= */
@@ -1659,6 +1796,8 @@ main(int argc, char *argv[])
                     test_tracker_yaml_utf8);
     g_test_add_func("/message-tracker/flush-coalesce",
                     test_tracker_flush_coalesce);
+    g_test_add_func("/message-tracker/kept-cap",
+                    test_tracker_kept_cap);
 
     return g_test_run();
 }
