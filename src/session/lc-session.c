@@ -229,6 +229,18 @@ struct _LcSession
      * drained as the steps are.
      */
     gboolean             deltas_on;       /* this turn's message asked */
+    /*
+     * Parts of a live reply (Since 0.53.0).  A finished part -- the text
+     * written before a tool call -- is queued here and emitted on the
+     * main context.  The closing text stays out: the reply carries it.
+     * All under step_lock, and not the step buffer, so steps can be off.
+     */
+    gint                 parts_mode;      /* LcReplyParts for this turn */
+    guint                part_runs;       /* CLI runs of this turn */
+    gboolean             parts_hold_rest; /* a part was too large to send */
+    GQueue              *part_queue;      /* gchar*, finished parts */
+    GString             *part_text;
+    gchar               *part_held;       /* an emoji-only part, unsent */
     GQueue              *delta_queue;     /* LcReplyDelta* */
     guint                delta_seq;       /* the last piece's */
     guint                delta_block;     /* the last block's; never reused */
@@ -519,6 +531,7 @@ enum {
     SIGNAL_TURN_STARTED,
     SIGNAL_TURN_STEP,
     SIGNAL_REPLY_DELTA,
+    SIGNAL_REPLY_PART,
     SIGNAL_MESSAGE_STEERED,
     SIGNAL_TURN_FINISHED,
     SIGNAL_TURN_ANSWERED,
@@ -1494,6 +1507,11 @@ lc_session_dispose(GObject *object)
         g_string_truncate(self->step_text, 0);
     self->step_dropped = 0;
     self->deltas_on = FALSE;
+    self->parts_mode = LC_REPLY_PARTS_END;
+    g_queue_clear_full(self->part_queue, g_free);
+    if (self->part_text != NULL)
+        g_string_truncate(self->part_text, 0);
+    g_clear_pointer(&self->part_held, g_free);
     g_queue_clear_full(self->delta_queue, (GDestroyNotify)lc_reply_delta_free);
     g_mutex_unlock(&self->step_lock);
 
@@ -1516,6 +1534,9 @@ lc_session_finalize(GObject *object)
         g_queue_free_full(self->step_queue, (GDestroyNotify)lc_turn_step_free);
     if (self->step_text != NULL)
         g_string_free(self->step_text, TRUE);
+    g_queue_free_full(self->part_queue, g_free);
+    g_string_free(self->part_text, TRUE);
+    g_free(self->part_held);
     g_queue_free_full(self->delta_queue, (GDestroyNotify)lc_reply_delta_free);
     g_string_free(self->delta_held, TRUE);
     g_hash_table_unref(self->delta_tools);
@@ -1733,6 +1754,31 @@ lc_session_class_init(LcSessionClass *klass)
         LC_TYPE_REPLY_DELTA | G_SIGNAL_TYPE_STATIC_SCOPE);
 
     /**
+     * LcSession::reply-part:
+     * @self: the session
+     * @text: one finished part of the reply
+     *
+     * A turn whose message asked for %LC_REPLY_PARTS_LIVE.  Emitted when
+     * the model starts a tool call, for the text it had finished before
+     * that call.  The closing text of the turn is not emitted: the reply
+     * carries it.  An emoji-only part is held until the next part, or
+     * left for the reply, which may send it as a reaction.
+     *
+     * On the same context as #LcSession::turn-step.  @text is the
+     * emitter's and valid only for the emission.
+     *
+     * Since: 0.53.0
+     */
+    signals[SIGNAL_REPLY_PART] = g_signal_new(
+        "reply-part",
+        G_TYPE_FROM_CLASS(klass),
+        G_SIGNAL_RUN_LAST,
+        0, NULL, NULL, NULL,
+        G_TYPE_NONE,
+        1,
+        G_TYPE_STRING | G_SIGNAL_TYPE_STATIC_SCOPE);
+
+    /**
      * LcSession::message-steered:
      * @self: the session
      * @message: (type LcInboundMessage): the message that asked to steer
@@ -1873,6 +1919,8 @@ lc_session_init(LcSession *self)
                                                          g_free, g_free);
     self->delta_tools           = g_hash_table_new_full(g_str_hash, g_str_equal,
                                                         g_free, NULL);
+    self->part_queue            = g_queue_new();
+    self->part_text             = g_string_new(NULL);
     self->step_text             = g_string_new(NULL);
     self->step_text_kind        = LC_TURN_STEP_TEXT;
     self->step_idle_armed       = FALSE;
@@ -2921,6 +2969,7 @@ step_drain_now(LcSession *self)
         (GDestroyNotify)lc_turn_step_free);
     g_autoptr(GPtrArray) deltas = g_ptr_array_new_with_free_func(
         (GDestroyNotify)lc_reply_delta_free);
+    g_autoptr(GPtrArray) parts = g_ptr_array_new_with_free_func(g_free);
     guint dropped;
     guint i;
 
@@ -2932,6 +2981,8 @@ step_drain_now(LcSession *self)
         g_ptr_array_add(batch, g_queue_pop_head(self->step_queue));
     while (!g_queue_is_empty(self->delta_queue))
         g_ptr_array_add(deltas, g_queue_pop_head(self->delta_queue));
+    while (!g_queue_is_empty(self->part_queue))
+        g_ptr_array_add(parts, g_queue_pop_head(self->part_queue));
 
     dropped             = self->step_dropped;
     self->step_dropped  = 0;
@@ -2949,6 +3000,9 @@ step_drain_now(LcSession *self)
     for (i = 0; i < deltas->len; i++)
         g_signal_emit(self, signals[SIGNAL_REPLY_DELTA], 0,
                       g_ptr_array_index(deltas, i));
+    for (i = 0; i < parts->len; i++)
+        g_signal_emit(self, signals[SIGNAL_REPLY_PART], 0,
+                      g_ptr_array_index(parts, i));
 
     if (dropped > 0) {
         g_autofree gchar *text = g_strdup_printf(
@@ -3137,6 +3191,103 @@ delta_on_event_locked(LcSession *self, AiEventKind kind, AiEvent *event)
 }
 
 /*
+ * A finished live part.  Lock held.
+ *
+ * An emoji-only part is not sent on its own: a reply of one emoji is a
+ * reaction, and a part of one would get there first.  It waits for the
+ * next part, or for the reply when nothing follows.
+ *
+ * A part past LC_SESSION_PART_TEXT_MAX is not sent early.  Sending a
+ * piece of it would no longer be a prefix of the reply, and the rest of
+ * the turn stays with the reply too.
+ */
+#define LC_SESSION_PART_TEXT_MAX (64 * 1024)
+
+static void
+parts_flush_locked(LcSession *self)
+{
+    gchar *text;
+
+    if (self->parts_mode != LC_REPLY_PARTS_LIVE || self->parts_hold_rest)
+        return;
+
+    if (self->part_text == NULL || self->part_text->len == 0)
+        return;
+
+    text = g_strstrip(g_strdup(self->part_text->str));
+    g_string_truncate(self->part_text, 0);
+
+    if (text[0] == '\0') {
+        g_free(text);
+        return;
+    }
+
+    if (self->part_held != NULL) {
+        gchar *joined = g_strdup_printf("%s\n%s", self->part_held, text);
+
+        g_clear_pointer(&self->part_held, g_free);
+        g_free(text);
+        text = joined;
+    }
+
+    if (lc_emoji_is_reaction(text)) {
+        self->part_held = text;
+        return;
+    }
+
+    g_queue_push_tail(self->part_queue, text);
+    step_arm_drain_locked(self);
+}
+
+/* One live-reply event.  Lock held.  Steps may be off. */
+static void
+parts_on_event_locked(LcSession *self, AiEventKind kind, AiEvent *event)
+{
+    if (self->parts_mode != LC_REPLY_PARTS_LIVE)
+        return;
+
+    switch (kind) {
+    case AI_EVENT_TEXT_DELTA: {
+        const gchar *text = ai_event_get_text(event);
+
+        if (text == NULL || text[0] == '\0' || self->parts_hold_rest)
+            break;
+
+        if (self->part_text->len >= LC_SESSION_PART_TEXT_MAX) {
+            self->parts_hold_rest = TRUE;
+            g_string_truncate(self->part_text, 0);
+            g_clear_pointer(&self->part_held, g_free);
+            break;
+        }
+
+        g_string_append(self->part_text, text);
+        break;
+    }
+
+    case AI_EVENT_TOOL_STARTED:
+        /* The text before this call is finished. */
+        parts_flush_locked(self);
+        break;
+
+    case AI_EVENT_DRAFT_REFUSED:
+        /* The unsent draft is gone.  A part already queued stays. */
+        g_string_truncate(self->part_text, 0);
+        g_clear_pointer(&self->part_held, g_free);
+        break;
+
+    case AI_EVENT_TURN_CONTINUED:
+    case AI_EVENT_STREAM_END:
+    case AI_EVENT_ERROR:
+        /* Closing text is the reply, not another early part. */
+        g_string_truncate(self->part_text, 0);
+        break;
+
+    default:
+        break;
+    }
+}
+
+/*
  * ai-glib's whole event stream, on the worker thread.
  *
  * Everything interesting about this function is that it is not on the
@@ -3163,6 +3314,7 @@ on_ai_event(AiEventSource *source, AiEvent *event, gpointer user_data)
     g_mutex_lock(&self->step_lock);
     if (self->deltas_on)
         delta_on_event_locked(self, kind, event);
+    parts_on_event_locked(self, kind, event);
     if (!self->steps_enabled) {
         g_mutex_unlock(&self->step_lock);
         return;
@@ -3440,7 +3592,22 @@ session_run_client(
      * a turn whose reply is wanted as it is written.
      */
     streaming = self->steps_enabled || self->steer_enabled ||
-                self->deltas_on;
+                self->deltas_on ||
+                self->parts_mode == LC_REPLY_PARTS_LIVE;
+    /*
+     * Another run of the same turn (a non-answer, a lost session, the
+     * next model).  What the failed run already finished stays queued.
+     * Its unsent buffer does not: the new run writes its own text, and
+     * nothing of the old one is taken back.
+     */
+    if (self->parts_mode == LC_REPLY_PARTS_LIVE) {
+        if (self->part_runs > 0) {
+            g_string_truncate(self->part_text, 0);
+            g_clear_pointer(&self->part_held, g_free);
+        }
+        self->part_runs++;
+        self->parts_hold_rest = FALSE;
+    }
     if (self->deltas_on) {
         delta_restart_locked(self);
         if (!g_queue_is_empty(self->delta_queue))
@@ -6534,6 +6701,12 @@ drain_next_message(LcSession *self)
     /* So do the pieces of its reply: they are taken back, not forgotten. */
     if (!qm->continuation) {
         self->deltas_on = lc_inbound_message_get_deltas(qm->msg);
+        self->parts_mode = (gint)lc_inbound_message_get_reply_parts(qm->msg);
+        self->part_runs = 0;
+        self->parts_hold_rest = FALSE;
+        g_string_truncate(self->part_text, 0);
+        g_clear_pointer(&self->part_held, g_free);
+        g_queue_clear_full(self->part_queue, g_free);
         self->delta_seq = 0;
         self->delta_block = 0;
         self->delta_said = 0;
