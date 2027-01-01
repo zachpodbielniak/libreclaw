@@ -2386,7 +2386,7 @@ cron_when(void)
  * A live message, a command, a scheduled job, a webhook, a heartbeat,
  * the API and the dashboard all start the CLI the same way. A reload
  * changes the settings file a session that is already open will use.
- * A session that a restart goes on in does too.
+ * A message restored as itself, and one restored as "continue", do too.
  */
 static void
 test_every_session_gets_the_account(void)
@@ -2396,7 +2396,10 @@ test_every_session_gets_the_account(void)
 	g_autoptr(LcDatabase) db = NULL;
 	g_autoptr(LcMessageTracker) tracker = NULL;
 	g_autoptr(GError) error = NULL;
+	g_autofree gchar *started_id = NULL;
+	g_autofree gchar *text_block = NULL;
 	g_autofree gchar *continue_block = NULL;
+	const gchar *id;
 	LcChannel *webhook;
 	g_autoptr(GPtrArray) rooms = g_ptr_array_new();
 	g_autoptr(GPtrArray) targets = g_ptr_array_new_with_free_func(
@@ -2459,20 +2462,44 @@ test_every_session_gets_the_account(void)
 	assert_recorded(&fx, 7, "policy-reloaded.json", "reload");
 	fx_clear(&fx);
 
-	/* The one a restart delivers, on a store the previous run left. */
+	/* The two a restart delivers, on a store the previous run left. */
 	fx_init_account(&restored);
 	fx_drop_app(&restored);
 	db = open_store(&restored);
 	tracker = lc_message_tracker_new(restored.dir);
 	lc_message_tracker_set_database(tracker, db);
-	lc_message_tracker_add(tracker, "sink:kept:someone", "sid", "sink",
-	                       "kept-room", "someone", "already-with-the-cli");
+	id = lc_message_tracker_add_tracked(
+		tracker, "sink:kept:someone", "sid", "sink", "kept-room",
+		"someone", "already-with-the-cli", TRUE);
+	g_assert_nonnull(id);
+	started_id = g_strdup(id);
+	g_assert_true(lc_message_tracker_mark_started(tracker, started_id,
+	                                              &error));
+	g_assert_no_error(error);
+	g_assert_nonnull(lc_message_tracker_add_tracked(
+		tracker, "sink:text:someone", NULL, "sink", "text-room",
+		"someone", "RESTORED-TEXT-MARKER", TRUE));
+	g_clear_object(&tracker);
 	fx_start(&restored);
-	await_recorded(&restored, 1, "restored");
-	continue_block = recorded_block(&restored, 0);
+	await_recorded(&restored, 2, "restored");
+	text_block = recorded_block(&restored, 0);
+	continue_block = recorded_block(&restored, 1);
+	if (text_block == NULL ||
+	    strstr(text_block, "RESTORED-TEXT-MARKER") == NULL) {
+		g_clear_pointer(&text_block, g_free);
+		g_clear_pointer(&continue_block, g_free);
+		text_block = recorded_block(&restored, 1);
+		continue_block = recorded_block(&restored, 0);
+	}
+	g_assert_nonnull(text_block);
 	g_assert_nonnull(continue_block);
+	g_assert_nonnull(strstr(text_block, "RESTORED-TEXT-MARKER"));
+	g_assert_null(strstr(text_block, "--resume="));
 	g_assert_nonnull(strstr(continue_block, "--resume=sid"));
-	assert_recorded(&restored, 0, "policy.json", "restored");
+	g_assert_nonnull(strstr(continue_block, "continue"));
+	g_assert_null(strstr(continue_block, "RESTORED-TEXT-MARKER"));
+	assert_recorded(&restored, 0, "policy.json", "restored-0");
+	assert_recorded(&restored, 1, "policy.json", "restored-1");
 
 	lc_database_close(db);
 	fx_clear(&restored);
