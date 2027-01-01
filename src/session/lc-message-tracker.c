@@ -66,10 +66,22 @@ lc_tracked_message_new(
     msg->turn_started   = turn_started;
     msg->body_kept      = body_kept;
     /*
-     * A kept flag with no text is not a message.  Drop the flag so a
-     * resume asks for it again instead of sending an empty invention.
+     * A preview that is not UTF-8 cannot be stored.  The short stand-in
+     * is what a resume shows the room.
      */
-    if (msg->body_kept == 1 && body == NULL)
+    if (msg->body_preview != NULL &&
+        !g_utf8_validate(msg->body_preview, -1, NULL)) {
+        g_free(msg->body_preview);
+        msg->body_preview = g_strdup("(invalid)");
+    }
+    /*
+     * A kept flag with no text is not a message.  A body that is not
+     * UTF-8 cannot be stored either: one bad body makes the whole file
+     * unsavable, and every other session's turn is then refused.  Drop
+     * it so a resume asks for it again.
+     */
+    if (msg->body_kept == 1 &&
+        (body == NULL || !g_utf8_validate(body, -1, NULL)))
         msg->body_kept = 0;
     if (msg->body_kept == 1)
         msg->body = g_strdup(body);
@@ -576,6 +588,27 @@ tracker_db_write_all(
     return lc_database_save_next_seq(db, next_seq, error);
 }
 
+static gint  yaml_write_count;
+static guint yaml_stall_ms;
+
+void
+lc_message_tracker_test_set_yaml_stall_ms(guint ms)
+{
+    yaml_stall_ms = ms;
+}
+
+void
+lc_message_tracker_test_reset_yaml_writes(void)
+{
+    g_atomic_int_set(&yaml_write_count, 0);
+}
+
+guint
+lc_message_tracker_test_yaml_writes(void)
+{
+    return (guint)g_atomic_int_get(&yaml_write_count);
+}
+
 static gboolean
 tracker_yaml_write(
     const gchar *persist_dir,
@@ -597,6 +630,11 @@ tracker_yaml_write(
                             "No persist_dir configured");
         return FALSE;
     }
+
+    /* A test holds the writer here so later full writes can queue. */
+    g_atomic_int_add(&yaml_write_count, 1);
+    if (yaml_stall_ms > 0)
+        g_usleep((gulong)yaml_stall_ms * 1000);
 
     if (lc_guarded_mkdir(persist_dir, 0755) != 0) {
         g_set_error(error, LC_ERROR, LC_ERROR_CONFIG_IO,
@@ -645,8 +683,11 @@ tracker_yaml_write(
         if (msg->turn_started >= 0)
             yaml_mapping_set_int_member(entry, "turn_started",
                                          (gint64)msg->turn_started);
-        if (msg->body_kept == 1 && msg->body != NULL)
+        if (msg->body_kept == 1 && msg->body != NULL &&
+            g_utf8_validate(msg->body, -1, NULL))
             yaml_mapping_set_string_member(entry, "body", msg->body);
+        else if (msg->body_kept == 1)
+            yaml_mapping_set_int_member(entry, "body_kept", 0);
 
         entry_node = yaml_node_new_mapping(entry);
         yaml_sequence_add_element(messages_seq, entry_node);
@@ -667,13 +708,36 @@ tracker_yaml_write(
     yaml_generator_set_document(gen, doc);
 
     filepath = g_build_filename(persist_dir, MESSAGE_PERSIST_FILENAME, NULL);
-    ret = lc_guarded_yaml_save(gen, filepath, error);
+    {
+        g_autofree gchar *text = NULL;
+        gsize             length = 0;
+
+        /*
+         * Created 0600.  An unguarded path cannot use
+         * lc_guarded_set_contents: that call refuses to create a file
+         * it does not already cover.
+         */
+        text = yaml_generator_to_data(gen, &length, error);
+        if (text == NULL)
+            ret = FALSE;
+        else if (lc_guarded_covers(filepath))
+            ret = lc_guarded_set_contents(filepath, text, (gssize)length,
+                                          0600, error);
+        else
+            ret = g_file_set_contents_full(
+                filepath, text, (gssize)length,
+                G_FILE_SET_CONTENTS_CONSISTENT, 0600, error);
+    }
     /*
-     * The guarded write uses the directory's mode.  The file holds the
-     * message text, so it is 0600 even when it already existed wider.
+     * A file that is still wider than 0600.  One created at 0600 has
+     * nothing to narrow.  The message text must not stay group-readable.
      */
-    if (g_file_test(filepath, G_FILE_TEST_EXISTS))
-        messages_yaml_chmod(filepath);
+    if (ret) {
+        GStatBuf st;
+
+        if (g_stat(filepath, &st) == 0 && (st.st_mode & 0177) != 0)
+            messages_yaml_chmod(filepath);
+    }
 
     g_object_unref(gen);
     g_object_unref(doc);
@@ -890,7 +954,24 @@ tracker_job_run(LcMessageTracker *self, TrackJob *job)
         break;
 
     case TRACK_JOB_FLUSH:
-        ok = tracker_flush_job(self, job, &error);
+        {
+            gboolean skip = FALSE;
+
+            /*
+             * A later full write is already queued, and nobody is
+             * waiting on this one.  Its snapshot would be stale: the
+             * later write reads memory when it runs.  A mark is not a
+             * flush, and a flush something waits on is never skipped.
+             */
+            g_mutex_lock(&self->write_mu);
+            if (self->flush_queued > 0)
+                self->flush_queued--;
+            if (self->flush_queued > 0 && job->result == NULL)
+                skip = TRUE;
+            g_mutex_unlock(&self->write_mu);
+            if (!skip)
+                ok = tracker_flush_job(self, job, &error);
+        }
         if (!ok && !job->strict) {
             g_warning("Failed to save message tracker: %s",
                       error != NULL ? error->message : "unknown");
@@ -950,6 +1031,8 @@ tracker_submit(
         job->result = &result;
 
     g_mutex_lock(&self->write_mu);
+    if (job->kind == TRACK_JOB_FLUSH)
+        self->flush_queued++;
     if (self->writer_closed) {
         gboolean mark = (job->kind == TRACK_JOB_MARK);
 

@@ -35,6 +35,15 @@ G_BEGIN_DECLS
 gboolean lc_message_tracker_shutdown(LcMessageTracker *self,
                                      guint timeout_ms);
 
+/*
+ * The YAML writer sleeps this long at the start of each full write,
+ * and counts those writes.  A test queues many of them and reads the
+ * count.  Production leaves the stall at 0.
+ */
+void  lc_message_tracker_test_set_yaml_stall_ms(guint ms);
+void  lc_message_tracker_test_reset_yaml_writes(void);
+guint lc_message_tracker_test_yaml_writes(void);
+
 #endif /* __GI_SCANNER__ */
 
 G_END_DECLS

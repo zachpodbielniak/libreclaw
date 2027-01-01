@@ -1447,6 +1447,137 @@ test_tracker_mark_no_backend(void)
     g_assert_error(error, LC_ERROR, LC_ERROR_CONFIG_INVALID);
 }
 
+/*
+ * test_tracker_yaml_utf8:
+ *
+ * One body that is not UTF-8 used to make the whole file unsavable,
+ * so the other session's text never landed.
+ */
+static void
+test_tracker_yaml_utf8(void)
+{
+    g_autoptr(LcMessageTracker) tracker = NULL;
+    g_autoptr(LcMessageTracker) loaded = NULL;
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *dir = NULL;
+    g_autofree gchar *bad_id = NULL;
+    g_autofree gchar *good_id = NULL;
+    GList *list;
+    gboolean found_good = FALSE;
+    gboolean found_bad = FALSE;
+
+    dir = create_temp_dir();
+    tracker = lc_message_tracker_new(dir);
+    bad_id = g_strdup(lc_message_tracker_add(
+        tracker, "key-bad", NULL, "local", NULL, "user", "\xff"));
+    good_id = g_strdup(lc_message_tracker_add(
+        tracker, "key-good", NULL, "local", NULL, "user",
+        "OTHER-room-text"));
+    g_assert_nonnull(bad_id);
+    g_assert_nonnull(good_id);
+    g_assert_true(lc_message_tracker_save(tracker, &error));
+    g_assert_no_error(error);
+
+    loaded = lc_message_tracker_new(dir);
+    g_assert_true(lc_message_tracker_load(loaded, &error));
+    g_assert_no_error(error);
+    list = lc_message_tracker_list(loaded);
+    for (; list != NULL; list = g_list_delete_link(list, list)) {
+        const LcTrackedMessage *msg;
+
+        msg = list->data;
+        if (g_strcmp0(lc_tracked_message_get_id(msg), good_id) == 0) {
+            found_good = TRUE;
+            g_assert_cmpstr(lc_tracked_message_get_body(msg), ==,
+                            "OTHER-room-text");
+            g_assert_cmpint(lc_tracked_message_get_body_kept(msg), ==, 1);
+        }
+        if (g_strcmp0(lc_tracked_message_get_id(msg), bad_id) == 0) {
+            found_bad = TRUE;
+            g_assert_cmpint(lc_tracked_message_get_body_kept(msg), ==, 0);
+            g_assert_null(lc_tracked_message_get_body(msg));
+            g_assert_cmpstr(lc_tracked_message_get_body_preview(msg), ==,
+                            "(invalid)");
+        }
+    }
+    g_assert_true(found_good);
+    g_assert_true(found_bad);
+    remove_temp_dir(dir);
+}
+
+/*
+ * test_tracker_flush_coalesce:
+ *
+ * Sixty full writes queued while one is in progress.  A later mark
+ * still sees its own row on disk, and the queued rewrites collapse.
+ */
+static void
+test_tracker_flush_coalesce(void)
+{
+    g_autoptr(LcMessageTracker) tracker = NULL;
+    g_autoptr(LcMessageTracker) loaded = NULL;
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *dir = NULL;
+    g_autofree gchar *marked_id = NULL;
+    GMainContext *ctx;
+    GList *list;
+    guint i;
+    guint writes;
+    gboolean found;
+    gboolean marked;
+
+    dir = create_temp_dir();
+    tracker = lc_message_tracker_new(dir);
+    g_assert_nonnull(lc_message_tracker_add(
+        tracker, "key-seed", NULL, "local", NULL, "user", "seed"));
+
+    lc_message_tracker_test_reset_yaml_writes();
+    lc_message_tracker_test_set_yaml_stall_ms(300);
+
+    ctx = g_main_context_default();
+    g_assert_true(g_main_context_acquire(ctx));
+    for (i = 0; i < 60; i++) {
+        g_autofree gchar *body = NULL;
+        const gchar *id;
+
+        body = g_strdup_printf("queued-body-%u", i);
+        id = lc_message_tracker_add(tracker, "key-room", NULL,
+                                    "local", NULL, "user", body);
+        g_assert_nonnull(id);
+        if (i == 0)
+            marked_id = g_strdup(id);
+    }
+    g_main_context_release(ctx);
+
+    marked = lc_message_tracker_mark_started(tracker, marked_id, &error);
+    g_assert_no_error(error);
+    g_assert_true(marked);
+
+    writes = lc_message_tracker_test_yaml_writes();
+    lc_message_tracker_test_set_yaml_stall_ms(0);
+    g_assert_cmpuint(writes, <, 10);
+
+    loaded = lc_message_tracker_new(dir);
+    g_assert_true(lc_message_tracker_load(loaded, &error));
+    g_assert_no_error(error);
+    g_assert_cmpuint(lc_message_tracker_get_count(loaded), ==, 61);
+    list = lc_message_tracker_list(loaded);
+    found = FALSE;
+    for (; list != NULL; list = g_list_delete_link(list, list)) {
+        const LcTrackedMessage *msg;
+
+        msg = list->data;
+        if (g_strcmp0(lc_tracked_message_get_id(msg), marked_id) != 0)
+            continue;
+        found = TRUE;
+        g_assert_cmpint(lc_tracked_message_get_turn_started(msg), ==, 1);
+        g_assert_cmpstr(lc_tracked_message_get_body(msg), ==,
+                        "queued-body-0");
+    }
+    g_assert_true(found);
+    remove_temp_dir(dir);
+}
+
 /* ========================================================================= */
 /* main                                                                      */
 /* ========================================================================= */
@@ -1524,6 +1655,10 @@ main(int argc, char *argv[])
                     test_tracker_mark_after_shutdown);
     g_test_add_func("/message-tracker/mark-no-backend",
                     test_tracker_mark_no_backend);
+    g_test_add_func("/message-tracker/yaml-utf8",
+                    test_tracker_yaml_utf8);
+    g_test_add_func("/message-tracker/flush-coalesce",
+                    test_tracker_flush_coalesce);
 
     return g_test_run();
 }
