@@ -40,6 +40,9 @@ struct _LcConfig {
     /* per-channel caches: channel_id -> GStrv */
     GHashTable  *channel_string_list_cache;
 
+    /* reply_parts warnings already given, so a reload can say them again */
+    GHashTable  *reply_parts_warned;
+
     /* plugin caches */
     GStrv        plugins_dirs;
 
@@ -257,6 +260,8 @@ config_clear(LcConfig *self)
     self->bang_passthrough_parsed = FALSE;
     if (self->channel_string_list_cache != NULL)
         g_hash_table_remove_all(self->channel_string_list_cache);
+    if (self->reply_parts_warned != NULL)
+        g_hash_table_remove_all(self->reply_parts_warned);
     g_clear_pointer(&self->plugins_dirs, g_strfreev);
     g_clear_pointer(&self->session_allowed_users, g_strfreev);
     self->session_allowed_parsed = FALSE;
@@ -325,6 +330,7 @@ lc_config_dispose(GObject *object)
     config_clear(self);
     g_clear_pointer(&self->config_path, g_free);
     g_clear_pointer(&self->channel_string_list_cache, g_hash_table_unref);
+    g_clear_pointer(&self->reply_parts_warned, g_hash_table_unref);
 
     G_OBJECT_CLASS(lc_config_parent_class)->dispose(object);
 }
@@ -369,6 +375,8 @@ lc_config_init(LcConfig *self)
     self->channel_string_list_cache = g_hash_table_new_full(
         g_str_hash, g_str_equal, g_free, (GDestroyNotify)g_strfreev
     );
+    self->reply_parts_warned = g_hash_table_new_full(
+        g_str_hash, g_str_equal, g_free, NULL);
     self->plugins_dirs            = NULL;
     self->session_allowed_users   = NULL;
     self->session_allowed_parsed  = FALSE;
@@ -2548,6 +2556,219 @@ lc_config_get_channel_string(
         return NULL;
 
     return yaml_mapping_get_string_member(ch, key);
+}
+
+/*
+ * One warning per load for one reply_parts mistake.  config_clear()
+ * drops the set, so a reload says it again.
+ */
+static void
+reply_parts_warn(LcConfig *self, const gchar *key, const gchar *text)
+{
+    if (self->reply_parts_warned == NULL)
+        self->reply_parts_warned = g_hash_table_new_full(
+            g_str_hash, g_str_equal, g_free, NULL);
+
+    if (g_hash_table_contains(self->reply_parts_warned, key))
+        return;
+
+    g_hash_table_add(self->reply_parts_warned, g_strdup(key));
+    g_warning("%s", text);
+}
+
+static LcReplyParts
+reply_parts_parse(LcConfig *self, const gchar *where, const gchar *value)
+{
+    g_autofree gchar *key = NULL;
+    g_autofree gchar *text = NULL;
+
+    if (value == NULL || value[0] == '\0' || g_strcmp0(value, "end") == 0)
+        return LC_REPLY_PARTS_END;
+
+    if (g_strcmp0(value, "live") == 0)
+        return LC_REPLY_PARTS_LIVE;
+
+    if (g_strcmp0(value, "last") == 0)
+        return LC_REPLY_PARTS_LAST;
+
+    key = g_strdup_printf("unknown:%s", where);
+    text = g_strdup_printf(
+        "reply_parts '%s' at %s is unknown; sending every part at the end",
+        value, where);
+    reply_parts_warn(self, key, text);
+
+    return LC_REPLY_PARTS_END;
+}
+
+/* A Matrix room's reply_parts, or NULL when the room lists none. */
+static const gchar *
+reply_parts_room_value(LcConfig *self, const gchar *room_id)
+{
+    YamlMapping *ch;
+    YamlSequence *seq;
+    guint len;
+    guint i;
+
+    if (room_id == NULL)
+        return NULL;
+
+    ch = get_channel_mapping(self, "matrix");
+    if (ch == NULL)
+        return NULL;
+
+    seq = yaml_mapping_get_sequence_member(ch, "rooms");
+    if (seq == NULL)
+        return NULL;
+
+    len = yaml_sequence_get_length(seq);
+
+    for (i = 0; i < len; i++) {
+        YamlNode *node;
+        YamlMapping *entry;
+        const gchar *id;
+
+        node = yaml_sequence_get_element(seq, i);
+        if (yaml_node_get_node_type(node) != YAML_NODE_MAPPING)
+            continue;
+
+        entry = yaml_node_get_mapping(node);
+        id = yaml_mapping_get_string_member(entry, "room_id");
+
+        if (g_strcmp0(id, room_id) != 0)
+            continue;
+
+        if (yaml_mapping_get_member(entry, "reply_parts") == NULL)
+            return NULL;
+
+        return yaml_mapping_get_string_member(entry, "reply_parts");
+    }
+
+    return NULL;
+}
+
+LcReplyParts
+lc_config_get_reply_parts(
+    LcConfig    *self,
+    const gchar *channel_id,
+    const gchar *room_id
+){
+    const gchar *value;
+    g_autofree gchar *where = NULL;
+
+    g_return_val_if_fail(LC_IS_CONFIG(self), LC_REPLY_PARTS_END);
+    g_return_val_if_fail(channel_id != NULL, LC_REPLY_PARTS_END);
+
+    /*
+     * Each part of a clawtilla reply wakes the agent that asked
+     * (clawtilla #135).  The key is refused, and the channel stays as
+     * it is.
+     */
+    if (g_strcmp0(channel_id, "clawtilla") == 0) {
+        if (lc_config_get_channel_string(self, "clawtilla",
+                                         "reply_parts") != NULL)
+            reply_parts_warn(self, "clawtilla",
+                "channels.clawtilla.reply_parts is ignored: each part "
+                "would wake the agent that asked");
+
+        return LC_REPLY_PARTS_END;
+    }
+
+    if (g_strcmp0(channel_id, "matrix") == 0) {
+        value = reply_parts_room_value(self, room_id);
+
+        if (value != NULL) {
+            where = g_strdup_printf("channels.matrix room %s", room_id);
+            return reply_parts_parse(self, where, value);
+        }
+    }
+
+    value = lc_config_get_channel_string(self, channel_id, "reply_parts");
+    where = g_strdup_printf("channels.%s.reply_parts", channel_id);
+
+    return reply_parts_parse(self, where, value);
+}
+
+static void
+reply_parts_wants_cb(
+    YamlMapping *mapping,
+    const gchar *member_name,
+    YamlNode    *member_node,
+    gpointer     user_data
+){
+    gboolean *wants = user_data;
+    YamlMapping *ch;
+    const gchar *value;
+    YamlSequence *rooms;
+    guint len;
+    guint i;
+
+    (void)mapping;
+
+    if (*wants)
+        return;
+
+    if (member_node == NULL ||
+        yaml_node_get_node_type(member_node) != YAML_NODE_MAPPING)
+        return;
+
+    if (g_strcmp0(member_name, "clawtilla") == 0)
+        return;
+
+    ch = yaml_node_get_mapping(member_node);
+    value = yaml_mapping_get_string_member(ch, "reply_parts");
+
+    if (g_strcmp0(value, "live") == 0 || g_strcmp0(value, "last") == 0) {
+        *wants = TRUE;
+        return;
+    }
+
+    if (g_strcmp0(member_name, "matrix") != 0)
+        return;
+
+    rooms = yaml_mapping_get_sequence_member(ch, "rooms");
+    if (rooms == NULL)
+        return;
+
+    len = yaml_sequence_get_length(rooms);
+
+    for (i = 0; i < len; i++) {
+        YamlNode *node;
+        YamlMapping *entry;
+        const gchar *room_value;
+
+        node = yaml_sequence_get_element(rooms, i);
+        if (yaml_node_get_node_type(node) != YAML_NODE_MAPPING)
+            continue;
+
+        entry = yaml_node_get_mapping(node);
+        room_value = yaml_mapping_get_string_member(entry, "reply_parts");
+
+        if (g_strcmp0(room_value, "live") == 0 ||
+            g_strcmp0(room_value, "last") == 0) {
+            *wants = TRUE;
+            return;
+        }
+    }
+}
+
+gboolean
+lc_config_reply_parts_wants_early(LcConfig *self)
+{
+    YamlMapping *channels;
+    gboolean wants = FALSE;
+
+    g_return_val_if_fail(LC_IS_CONFIG(self), FALSE);
+
+    if (self->root == NULL)
+        return FALSE;
+
+    channels = yaml_mapping_get_mapping_member(self->root, "channels");
+    if (channels == NULL)
+        return FALSE;
+
+    yaml_mapping_foreach_member(channels, reply_parts_wants_cb, &wants);
+
+    return wants;
 }
 
 /*

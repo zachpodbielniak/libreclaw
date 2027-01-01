@@ -356,6 +356,32 @@ void          lc_inbound_message_set_deltas(LcInboundMessage *msg,
 gboolean      lc_inbound_message_get_deltas(const LcInboundMessage *msg);
 
 /**
+ * lc_inbound_message_set_reply_parts:
+ * @msg: an #LcInboundMessage
+ * @parts: when the channel sends the parts of the reply
+ *
+ * The turn this message starts sends its parts this way.  Set when the
+ * message is handed to the session, from the channel's `reply_parts`,
+ * so a later message cannot change the turn that is already queued.
+ * %LC_REPLY_PARTS_END is what every turn did before this existed.
+ *
+ * Since: 0.53.0
+ */
+void          lc_inbound_message_set_reply_parts(LcInboundMessage *msg,
+                                                 LcReplyParts      parts);
+
+/**
+ * lc_inbound_message_get_reply_parts:
+ * @msg: an #LcInboundMessage
+ *
+ * Returns: the value set with lc_inbound_message_set_reply_parts(), or
+ *   %LC_REPLY_PARTS_END
+ *
+ * Since: 0.53.0
+ */
+LcReplyParts  lc_inbound_message_get_reply_parts(const LcInboundMessage *msg);
+
+/**
  * lc_inbound_message_set_keep_process:
  * @msg: an #LcInboundMessage
  * @keep: whether another message is expected soon
@@ -837,6 +863,33 @@ const gchar * lc_outbound_message_get_segment_html(
                   guint                    index);
 
 /**
+ * lc_outbound_message_set_body:
+ * @msg: an #LcOutboundMessage
+ * @body: the plain text that is sent
+ * @html_body: (nullable): that text rendered, or %NULL
+ *
+ * Replaces the body.  The segments are left as they are: a caller that
+ * has just cut the body down to one part clears them with
+ * lc_outbound_message_clear_segments().
+ *
+ * Since: 0.53.0
+ */
+void          lc_outbound_message_set_body(LcOutboundMessage *msg,
+                                           const gchar       *body,
+                                           const gchar       *html_body);
+
+/**
+ * lc_outbound_message_clear_segments:
+ * @msg: an #LcOutboundMessage
+ *
+ * Forgets the parts, so the message is sent as one.  The body is not
+ * changed.
+ *
+ * Since: 0.53.0
+ */
+void          lc_outbound_message_clear_segments(LcOutboundMessage *msg);
+
+/**
  * lc_outbound_message_set_segment_position:
  * @msg: an #LcOutboundMessage
  * @segment: which part of the reply this message is, counting from 1;
@@ -847,7 +900,8 @@ const gchar * lc_outbound_message_get_segment_html(
  * Marks the message as one part of a reply sent in several, so a channel
  * that can say so (the clawtilla bridge's `segment` and `segments`
  * members) tells the far end which part ends the turn.  Set by
- * lc_channel_send_reply().
+ * lc_channel_send_reply().  An early part leaves both at 0: the total
+ * is not known yet.
  *
  * Since: 0.33.0
  */

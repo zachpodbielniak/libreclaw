@@ -277,3 +277,22 @@ lc_guardian_verdict_get_type(void)
     }
     return g_define_type_id__volatile;
 }
+
+/* Register LcReplyParts as a GLib enum type (Since 0.53.0) */
+GType
+lc_reply_parts_get_type(void)
+{
+    static volatile gsize g_define_type_id__volatile = 0;
+
+    if (g_once_init_enter(&g_define_type_id__volatile)) {
+        static const GEnumValue values[] = {
+            { LC_REPLY_PARTS_END, "LC_REPLY_PARTS_END", "end" },
+            { LC_REPLY_PARTS_LIVE, "LC_REPLY_PARTS_LIVE", "live" },
+            { LC_REPLY_PARTS_LAST, "LC_REPLY_PARTS_LAST", "last" },
+            { 0, NULL, NULL }
+        };
+        GType g_define_type_id = g_enum_register_static("LcReplyParts", values);
+        g_once_init_leave(&g_define_type_id__volatile, g_define_type_id);
+    }
+    return g_define_type_id__volatile;
+}

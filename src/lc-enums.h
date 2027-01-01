@@ -252,6 +252,24 @@ typedef enum {
     LC_GUARDIAN_VERDICT_BLOCK
 } LcGuardianVerdict;
 
+/**
+ * LcReplyParts:
+ * @LC_REPLY_PARTS_END: every part is sent after the turn (the default)
+ * @LC_REPLY_PARTS_LIVE: a part is sent when the next tool call starts
+ * @LC_REPLY_PARTS_LAST: only the last part is sent
+ *
+ * When a channel sends the parts of one reply.  An unknown configuration
+ * value is reported and means @LC_REPLY_PARTS_END.  The clawtilla channel
+ * does not take the setting: each part would wake the agent that asked.
+ *
+ * Since: 0.53.0
+ */
+typedef enum {
+    LC_REPLY_PARTS_END,
+    LC_REPLY_PARTS_LIVE,
+    LC_REPLY_PARTS_LAST
+} LcReplyParts;
+
 GType lc_queue_overflow_behavior_get_type(void) G_GNUC_CONST;
 GType lc_channel_state_get_type(void) G_GNUC_CONST;
 GType lc_session_state_get_type(void) G_GNUC_CONST;
@@ -265,6 +283,7 @@ GType lc_health_status_get_type(void) G_GNUC_CONST;
 GType lc_email_html_handling_get_type(void) G_GNUC_CONST;
 GType lc_email_reply_mode_get_type(void) G_GNUC_CONST;
 GType lc_guardian_verdict_get_type(void) G_GNUC_CONST;
+GType lc_reply_parts_get_type(void) G_GNUC_CONST;
 
 #define LC_TYPE_QUEUE_OVERFLOW_BEHAVIOR (lc_queue_overflow_behavior_get_type())
 #define LC_TYPE_CHANNEL_STATE (lc_channel_state_get_type())
@@ -279,5 +298,6 @@ GType lc_guardian_verdict_get_type(void) G_GNUC_CONST;
 #define LC_TYPE_EMAIL_HTML_HANDLING (lc_email_html_handling_get_type())
 #define LC_TYPE_EMAIL_REPLY_MODE (lc_email_reply_mode_get_type())
 #define LC_TYPE_GUARDIAN_VERDICT (lc_guardian_verdict_get_type())
+#define LC_TYPE_REPLY_PARTS (lc_reply_parts_get_type())
 
 G_END_DECLS

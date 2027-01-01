@@ -478,6 +478,9 @@ channels:
     require_mention: true
     reply_context_limit: 500         # max chars of original message to include in reply context (0 = unlimited)
     # track_messages: true           # enable in-flight message tracking for this channel
+    # reply_parts: end               # end (default) | live | last  (since 0.53.0)
+    #                                # live sends a part when the next tool call starts
+    #                                # a room's reply_parts overrides this; clawtilla ignores it
 
     # http_timeout_seconds: io-inactivity timeout on every Matrix HTTP
     #   request (sync poll, message send, reply-context fetch, media

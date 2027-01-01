@@ -37,6 +37,7 @@ struct _LcInboundMessage
     gboolean   reactions;   /* the reply may be a reaction (Since 0.32.0) */
     gboolean   relayed;     /* put here by the daemon (Since 0.51.0) */
     gboolean   deltas;      /* send the reply as it is written (0.49.0) */
+    gint       reply_parts; /* LcReplyParts for this turn (0.53.0) */
     gboolean   keep_process; /* another turn follows soon (0.49.0) */
     gchar     *effort;      /* for this turn only (0.49.0) */
     gchar     *task_id;
@@ -116,6 +117,7 @@ lc_inbound_message_copy(const LcInboundMessage *msg)
     copy->reactions = msg->reactions;
     copy->relayed = msg->relayed;
     copy->deltas = msg->deltas;
+    copy->reply_parts = msg->reply_parts;
     copy->keep_process = msg->keep_process;
     copy->effort = g_strdup(msg->effort);
     copy->task_id = g_strdup(msg->task_id);
@@ -718,6 +720,20 @@ lc_inbound_message_get_deltas(const LcInboundMessage *msg)
 }
 
 void
+lc_inbound_message_set_reply_parts(LcInboundMessage *msg, LcReplyParts parts)
+{
+    g_return_if_fail(msg != NULL);
+    msg->reply_parts = (gint)parts;
+}
+
+LcReplyParts
+lc_inbound_message_get_reply_parts(const LcInboundMessage *msg)
+{
+    g_return_val_if_fail(msg != NULL, LC_REPLY_PARTS_END);
+    return (LcReplyParts)msg->reply_parts;
+}
+
+void
 lc_inbound_message_set_keep_process(LcInboundMessage *msg, gboolean keep)
 {
     g_return_if_fail(msg != NULL);
@@ -933,6 +949,32 @@ lc_outbound_message_copy(const LcOutboundMessage *msg)
     copy->segment_count = msg->segment_count;
 
     return copy;
+}
+
+void
+lc_outbound_message_set_body(
+    LcOutboundMessage *msg,
+    const gchar       *body,
+    const gchar       *html_body
+){
+    g_return_if_fail(msg != NULL);
+    g_return_if_fail(body != NULL);
+
+    g_free(msg->body);
+    g_free(msg->html_body);
+    msg->body = g_strdup(body);
+    msg->html_body = g_strdup(html_body);
+}
+
+void
+lc_outbound_message_clear_segments(LcOutboundMessage *msg)
+{
+    g_return_if_fail(msg != NULL);
+
+    g_clear_pointer(&msg->segments, g_ptr_array_unref);
+    g_clear_pointer(&msg->segments_html, g_ptr_array_unref);
+    msg->segment_index = 0;
+    msg->segment_count = 0;
 }
 
 void

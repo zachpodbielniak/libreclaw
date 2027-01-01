@@ -803,6 +803,44 @@ lc_config_get_channel_string(
 );
 
 /**
+ * lc_config_get_reply_parts:
+ * @self: an #LcConfig
+ * @channel_id: identifier of the channel
+ * @room_id: (nullable): a Matrix room, or %NULL for the channel's own value
+ *
+ * How that channel sends the parts of one reply.  A Matrix room's
+ * `reply_parts` replaces the channel's.  An unknown value is a warning,
+ * once per load, and means %LC_REPLY_PARTS_END.  The clawtilla channel
+ * ignores the key, with a warning when it is set: each part would wake
+ * the agent that asked.
+ *
+ * Returns: the #LcReplyParts value
+ *
+ * Since: 0.53.0
+ */
+LcReplyParts
+lc_config_get_reply_parts(
+    LcConfig    *self,
+    const gchar *channel_id,
+    const gchar *room_id
+);
+
+/**
+ * lc_config_reply_parts_wants_early:
+ * @self: an #LcConfig
+ *
+ * Whether any channel, or any Matrix room, asks for %LC_REPLY_PARTS_LIVE
+ * or %LC_REPLY_PARTS_LAST.  A reply filter then has to be said once: those
+ * values are sent at the end instead, so nothing goes round the filter.
+ *
+ * Returns: %TRUE when one of them is set
+ *
+ * Since: 0.53.0
+ */
+gboolean
+lc_config_reply_parts_wants_early(LcConfig *self);
+
+/**
  * lc_config_get_channel_string_list:
  * @self: an #LcConfig
  * @channel_id: identifier of the channel
