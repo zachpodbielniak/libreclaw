@@ -19,6 +19,7 @@
 
 #include <libreclaw.h>
 #include "core/lc-app-private.h"
+#include "core/lc-message-private.h"
 #include "db/lc-sqlite-database-private.h"
 #include "session/lc-session-private.h"
 
@@ -278,6 +279,9 @@ typedef struct {
 	LcApp           *app;
 	TestSinkChannel *sink;
 } AppFx;
+
+/* Called with a new embedded app, before it is started. */
+static void (*app_made_hook)(AppFx *fx);
 
 /* An app on SQLite with one skill triggered by "deploy", not started. */
 static void
@@ -761,6 +765,7 @@ app_fx_remove(AppFx *fx)
 	claude_script = NULL;
 	extra_config = "";
 	send_takes_ms = 0;
+	app_made_hook = NULL;
 }
 
 static void
@@ -1565,6 +1570,10 @@ app_fx_restart(AppFx *fx)
 	g_free(config_path);
 	g_assert_true(lc_app_start_embedded(fx->app, &error));
 	g_assert_no_error(error);
+	/* After start the session manager exists, and before the sink is
+	 * registered no resumed turn has created a session. */
+	if (app_made_hook != NULL)
+		app_made_hook(fx);
 	g_assert_true(lc_channel_manager_register(
 		lc_app_get_channel_manager(fx->app), LC_CHANNEL(fx->sink)));
 }
@@ -2169,6 +2178,28 @@ sink_text_has(TestSinkChannel *sink, const gchar *needle)
 	return sink_has_needle(&wait);
 }
 
+static gint
+turn_started_of(LcApp *app, const gchar *preview)
+{
+	LcMessageTracker *tracker;
+	GList *list;
+	GList *link;
+	gint started = -2;
+
+	tracker = lc_app_peek_message_tracker(app);
+	g_assert_nonnull(tracker);
+	list = lc_message_tracker_list(tracker);
+	for (link = list; link != NULL; link = link->next) {
+		const LcTrackedMessage *msg = link->data;
+
+		if (g_strcmp0(lc_tracked_message_get_body_preview(msg),
+		              preview) == 0)
+			started = lc_tracked_message_get_turn_started(msg);
+	}
+	g_list_free(list);
+	return started;
+}
+
 static gchar *
 tracked_id_with_preview(LcMessageTracker *tracker, const gchar *preview)
 {
@@ -2201,22 +2232,6 @@ kill_pid_file(const gchar *path)
 	g_free(text);
 	g_assert_cmpint(pid, >, 1);
 	g_assert_cmpint(kill(pid, SIGTERM), ==, 0);
-}
-
-static void
-assert_mark_watch(gboolean want_trusted, gboolean want_overrides,
-                  const gchar *want_sender)
-{
-	gboolean trusted;
-	gboolean overrides;
-	const gchar *sender = NULL;
-
-	trusted = !want_trusted;
-	overrides = !want_overrides;
-	g_assert_true(lc_app_test_mark_watch(&trusted, &overrides, &sender));
-	g_assert_cmpint(trusted, ==, want_trusted);
-	g_assert_cmpint(overrides, ==, want_overrides);
-	g_assert_cmpstr(sender, ==, want_sender);
 }
 
 /* The id was taken off the tracker while its turn waited.  The turn
@@ -2385,6 +2400,96 @@ test_resume_mark_failure_tells_the_room(void)
 	app_fx_remove(&fx);
 }
 
+/* What a test's own before-CLI hook saw.  The app installs the mark
+ * hook on session-created; this one is connected after that, so it
+ * replaces the mark hook and does the mark itself. */
+typedef struct {
+	LcApp    *app;
+	gboolean  seen;
+	gboolean  trusted;
+	gboolean  overrides;
+	gchar    *sender;
+} SeenHook;
+
+static SeenHook seen_hook;
+
+static void
+seen_reset(void)
+{
+	seen_hook.seen = FALSE;
+	seen_hook.trusted = TRUE;
+	seen_hook.overrides = TRUE;
+	g_clear_pointer(&seen_hook.sender, g_free);
+}
+
+static gboolean
+seen_before_cli(LcSession *session, LcInboundMessage *msg, gpointer data)
+{
+	SeenHook *seen = data;
+	LcMessageTracker *tracker;
+	const gchar *id;
+	g_autoptr(GError) error = NULL;
+
+	(void)session;
+	seen->seen = TRUE;
+	seen->trusted = lc_inbound_message_get_sender_trusted(msg);
+	seen->overrides = lc_inbound_message_get_overrides_allowed(msg);
+	g_free(seen->sender);
+	seen->sender = g_strdup(lc_inbound_message_get_sender_id(msg));
+
+	tracker = lc_app_peek_message_tracker(seen->app);
+	id = lc_inbound_message_get_tracked_id(msg);
+	if (tracker == NULL || id == NULL)
+		return TRUE;
+	if (lc_message_tracker_mark_started(tracker, id, &error))
+		return TRUE;
+	return FALSE;
+}
+
+static void
+seen_on_session(LcSessionManager *manager, const gchar *key,
+                LcSession *session, gpointer data)
+{
+	(void)manager;
+	(void)key;
+	lc_session_set_before_cli(session, seen_before_cli, data, NULL);
+}
+
+/* The manager is created by start, and the resumed session by the
+ * sink connecting after that.  Arm between the two.  A session that
+ * already exists has the mark hook; this one replaces it. */
+static void
+seen_arm(AppFx *fx)
+{
+	LcSessionManager *mgr;
+	GList *sessions;
+	GList *link;
+
+	seen_hook.app = fx->app;
+	mgr = lc_app_get_session_manager(fx->app);
+	if (mgr == NULL)
+		return;
+	g_signal_connect(mgr, "session-created",
+	                 G_CALLBACK(seen_on_session), &seen_hook);
+	sessions = lc_session_manager_list_sessions(mgr);
+	for (link = sessions; link != NULL; link = link->next)
+		lc_session_set_before_cli(LC_SESSION(link->data),
+		                          seen_before_cli, &seen_hook, NULL);
+	g_list_free(sessions);
+}
+
+static void
+start_then_arm(AppFx *fx)
+{
+	g_autoptr(GError) error = NULL;
+
+	g_assert_true(lc_app_start_embedded(fx->app, &error));
+	g_assert_no_error(error);
+	seen_arm(fx);
+	g_assert_true(lc_channel_manager_register(
+		lc_app_get_channel_manager(fx->app), LC_CHANNEL(fx->sink)));
+}
+
 /* A kept body comes back as the person who sent it, and not vouched
  * for.  The turn that had already started is still "resume". */
 static void
@@ -2395,20 +2500,24 @@ test_resume_sender_and_trust(void)
 	gchar *prompt;
 
 	resume_config(STAYING_RECORD_CLI);
+	seen_reset();
+	app_made_hook = seen_arm;
 	app_fx_make(&fx, TRUE);
 	seed_tracked(&fx, "s-1", "SENDER-ibex-body");
 	stay = g_build_filename(fx.dir, "prompt-stay", NULL);
-	lc_app_test_reset_mark_watch();
-	start_made(&fx);
+	start_then_arm(&fx);
 	run_until(file_is_there, stay);
 	g_assert_true(file_contains(stay, "SENDER-ibex-body"));
 	g_assert_true(file_contains(stay, "matrix_id: someone"));
 	g_assert_false(file_contains(stay, "matrix_id: resume"));
-	assert_mark_watch(FALSE, FALSE, "someone");
+	g_assert_true(seen_hook.seen);
+	g_assert_false(seen_hook.trusted);
+	g_assert_false(seen_hook.overrides);
+	g_assert_cmpstr(seen_hook.sender, ==, "someone");
 
 	lc_app_stop_embedded(fx.app);
 	run_for(200);
-	lc_app_test_reset_mark_watch();
+	seen_reset();
 	write_claude(&fx, RECORDING_CLI);
 	app_fx_restart(&fx);
 	prompt = g_build_filename(fx.dir, "prompt-0", NULL);
@@ -2417,10 +2526,14 @@ test_resume_sender_and_trust(void)
 	g_assert_true(file_contains(prompt, "matrix_id: resume"));
 	g_assert_false(file_contains(prompt, "matrix_id: someone"));
 	g_assert_false(file_contains(prompt, "SENDER-ibex-body"));
-	assert_mark_watch(TRUE, TRUE, "resume");
+	g_assert_true(seen_hook.seen);
+	g_assert_true(seen_hook.trusted);
+	g_assert_true(seen_hook.overrides);
+	g_assert_cmpstr(seen_hook.sender, ==, "resume");
 
 	g_free(stay);
 	g_free(prompt);
+	seen_reset();
 	app_fx_remove(&fx);
 }
 
@@ -2432,18 +2545,22 @@ test_resume_empty_sender_untrusted(void)
 	gchar *prompt;
 
 	resume_config(RECORDING_CLI);
+	seen_reset();
 	app_fx_make(&fx, TRUE);
 	seed_tracked_as(&fx, "s-1", "", "EMPTY-sender-body");
 	prompt = g_build_filename(fx.dir, "prompt-0", NULL);
-	lc_app_test_reset_mark_watch();
-	start_made(&fx);
+	start_then_arm(&fx);
 	run_until(file_is_there, prompt);
 	g_assert_true(file_contains(prompt, "EMPTY-sender-body"));
 	g_assert_true(file_contains(prompt, "matrix_id: resume"));
 	g_assert_false(file_contains(prompt, "\ncontinue"));
-	assert_mark_watch(FALSE, FALSE, "resume");
+	g_assert_true(seen_hook.seen);
+	g_assert_false(seen_hook.trusted);
+	g_assert_false(seen_hook.overrides);
+	g_assert_cmpstr(seen_hook.sender, ==, "resume");
 
 	g_free(prompt);
+	seen_reset();
 	app_fx_remove(&fx);
 }
 
@@ -2508,50 +2625,56 @@ test_before_cli_is_per_session(void)
 /* Two apps.  CLAUDE_CODE_PATH, the sqlite write hook and the default
  * main context are process-global; the before-CLI hook is not.  B's
  * session exists before A is disposed, and A's dispose must not stop
- * B's hook from running. */
+ * B's hook from running.  The CLI stays up so the row is still there
+ * to read: a turn that finishes removes it. */
 static void
 test_two_apps_keep_their_hooks(void)
 {
 	AppFx a = { NULL, NULL, NULL };
 	AppFx b = { NULL, NULL, NULL };
-	gchar *prompt0;
-	gchar *prompt1;
+	gchar *stay;
+	gchar *cli;
 	gchar *cmd;
 
-	extra_config = "";
-	claude_script = RECORDING_CLI;
+	extra_config = "channels:\n  sink:\n    track_messages: true\n";
+	claude_script = STAYING_RECORD_CLI;
 	app_fx_make(&a, TRUE);
 	app_fx_make(&b, TRUE);
 	start_made(&a);
 	start_made(&b);
 	run_until(sink_is_open, b.sink);
 
-	prompt0 = g_build_filename(b.dir, "prompt-0", NULL);
-	lc_app_test_reset_mark_watch();
+	stay = g_build_filename(b.dir, "prompt-stay", NULL);
+	cli = g_build_filename(b.dir, "cli", NULL);
 	say(&b, "HOOK-warmup");
-	run_until(file_is_there, prompt0);
-	run_for(200);
-	g_assert_true(lc_app_test_mark_watch(NULL, NULL, NULL));
+	run_until(file_is_there, stay);
+	g_assert_true(file_contains(stay, "HOOK-warmup"));
+	g_assert_true(file_contains(stay, "matrix_id: someone"));
+	g_assert_cmpint(turn_started_of(b.app, "HOOK-warmup"), ==, 1);
 
-	lc_app_test_reset_mark_watch();
+	run_until(file_is_there, cli);
+	kill_pid_file(cli);
+	run_for(300);
+	g_assert_cmpint(g_unlink(stay), ==, 0);
+
 	lc_channel_manager_unregister(lc_app_get_channel_manager(a.app),
 	                              "sink");
 	lc_app_stop_embedded(a.app);
 	g_clear_object(&a.app);
 	g_clear_object(&a.sink);
 
-	prompt1 = g_build_filename(b.dir, "prompt-1", NULL);
 	say(&b, "HOOK-bison-body");
-	run_until(file_is_there, prompt1);
-	g_assert_true(file_contains(prompt1, "HOOK-bison-body"));
-	assert_mark_watch(TRUE, TRUE, "someone");
+	run_until(file_is_there, stay);
+	g_assert_true(file_contains(stay, "HOOK-bison-body"));
+	g_assert_true(file_contains(stay, "matrix_id: someone"));
+	g_assert_cmpint(turn_started_of(b.app, "HOOK-bison-body"), ==, 1);
 
 	cmd = g_strdup_printf("rm -rf '%s'", a.dir);
 	g_assert_cmpint(system(cmd), ==, 0);
 	g_free(cmd);
 	g_free(a.dir);
-	g_free(prompt0);
-	g_free(prompt1);
+	g_free(stay);
+	g_free(cli);
 	app_fx_remove(&b);
 }
 

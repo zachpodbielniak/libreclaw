@@ -3535,38 +3535,6 @@ app_answer_held_turns(LcApp *self)
     g_main_context_pop_thread_default(self->main_context);
 }
 
-/* What the hook last saw, for a test.  Written on the turn's worker
- * before it returns, read after that turn's prompt is on disk. */
-static gint   mark_watch_seen;
-static gint   mark_watch_trusted;
-static gint   mark_watch_overrides;
-static gchar *mark_watch_sender;
-
-void
-lc_app_test_reset_mark_watch(void)
-{
-    g_atomic_int_set(&mark_watch_seen, FALSE);
-    g_atomic_int_set(&mark_watch_trusted, TRUE);
-    g_atomic_int_set(&mark_watch_overrides, TRUE);
-    g_free(mark_watch_sender);
-    mark_watch_sender = NULL;
-}
-
-gboolean
-lc_app_test_mark_watch(gboolean *trusted, gboolean *overrides,
-                       const gchar **sender)
-{
-    if (g_atomic_int_get(&mark_watch_seen) == FALSE)
-        return FALSE;
-    if (trusted != NULL)
-        *trusted = g_atomic_int_get(&mark_watch_trusted) != FALSE;
-    if (overrides != NULL)
-        *overrides = g_atomic_int_get(&mark_watch_overrides) != FALSE;
-    if (sender != NULL)
-        *sender = mark_watch_sender;
-    return TRUE;
-}
-
 /*
  * Records, on the turn worker and before the CLI is given the text,
  * that this message's turn has started.  @data is the tracker, referenced
@@ -3585,14 +3553,6 @@ app_mark_turn_started(
     GError *error = NULL;
 
     (void)session;
-
-    g_atomic_int_set(&mark_watch_trusted,
-                     lc_inbound_message_get_sender_trusted(msg));
-    g_atomic_int_set(&mark_watch_overrides,
-                     lc_inbound_message_get_overrides_allowed(msg));
-    g_free(mark_watch_sender);
-    mark_watch_sender = g_strdup(lc_inbound_message_get_sender_id(msg));
-    g_atomic_int_set(&mark_watch_seen, TRUE);
 
     if (!LC_IS_MESSAGE_TRACKER(tracker))
         return TRUE;
