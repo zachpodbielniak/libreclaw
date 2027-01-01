@@ -226,6 +226,29 @@ void lc_turn_hold_release(LcTurnHold *hold);
 void lc_session_test_set_worker_hook(void (*hook)(void));
 
 /*
+ * LcSessionBeforeCli:
+ * @session: the session whose turn is on a worker
+ * @msg: the message about to be given to the CLI
+ * @data: what lc_session_set_before_cli() was given
+ *
+ * Called on the turn's worker, once, immediately before the first chat.
+ * %FALSE and the text is not given to the CLI.
+ */
+typedef gboolean (*LcSessionBeforeCli)(LcSession *session,
+                                       LcInboundMessage *msg,
+                                       gpointer data);
+
+/*
+ * lc_session_set_before_cli:
+ * @fn: (nullable): called before the first chat of every turn
+ * @data: (nullable): passed to @fn
+ *
+ * Process-wide, like the worker hook.  Cleared before the data it
+ * closes over is freed.
+ */
+void lc_session_set_before_cli(LcSessionBeforeCli fn, gpointer data);
+
+/*
  * lc_session_close:
  *
  * For a host that is stopping, before it cancels anything: a held turn is

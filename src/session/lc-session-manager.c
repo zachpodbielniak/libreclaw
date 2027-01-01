@@ -1387,8 +1387,11 @@ pending_room(LcInboundMessage *message)
 }
 
 /*
- * Hand @message to @session: prepare it, then start the turn.  From
- * here on @callback owns @user_data.
+ * Hand @message to @session.  prepare() runs in drain_next_message,
+ * when this message's own turn starts, and not here.  Calling it now
+ * prepared a second resume of a session whose first turn was still
+ * running, and lc_session_resume_ai_session_id asserts !turn_running.
+ * From here on @callback owns @user_data.
  */
 static void
 pending_run(
@@ -1398,11 +1401,8 @@ pending_run(
     GAsyncReadyCallback   callback,
     gpointer              user_data
 ){
-    if (prepare != NULL)
-        prepare(session, user_data);
-
-    lc_session_process_message_async(session, message, NULL,
-                                     callback, user_data);
+    lc_session_process_message_prepared(session, message, NULL,
+                                        prepare, callback, user_data);
 }
 
 static void

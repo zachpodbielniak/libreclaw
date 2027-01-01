@@ -1576,13 +1576,13 @@ Controls in-flight message tracking. When a channel has =track_messages: true=, 
 | =command_allowed_users= | list of strings | no       | ---     | User IDs allowed to run message tracking commands (=!messages=, =!rm_message=). If omitted, these commands are hidden and unavailable. |
 
 *** How It Works
-1. When a message arrives on a channel with =track_messages: true=, it is registered in the message tracker with a unique ID (e.g., =msg-1-1740000000=).
-2. The tracker persists to =messages.yaml= in the =persist_dir=.
-3. When the AI response is delivered (or fails, or is stopped with =!stop=), the message is removed from the tracker. A message that LibreClaw's own stop cut off, or that was still waiting, stays (Since 0.48.0).
-4. On restart, any messages still in the tracker are resumed: LibreClaw sets the AI session ID, sends ="continue"= to the session, and routes the response back to the original channel/room. A message that came to a session with no AI conversation yet has nothing to continue, and only its first words were kept: its room is told that it went unanswered and asked to send it again (Since 0.47.0). Only what the last run left is resumed: a message that arrives while another channel is still connecting is new, and is answered as one (since 0.51.0).
+1. When a message arrives on a channel with =track_messages: true=, it is registered in the message tracker with a unique ID (e.g., =msg-1-1740000000=). The full text is kept, up to 64 KiB (65536 bytes) of the body. A longer body, or a message that carries an attachment, keeps only the short preview.
+2. The tracker persists in the same store as the rest of the session data: the =messages= table when a database is open, otherwise =messages.yaml= inside =session.persist_dir=. That directory is created mode 0755, and the YAML file is written with the same mode the tracker already used. Message text is not given a wider permission than that store. =body_kept= and =turn_started= are -1 when unknown, 0 for no, and 1 for yes. An unknown value is omitted from the YAML file.
+3. The turn is recorded as started, in that store, before the text is given to the CLI. That write runs on the turn's worker, not on the main loop. When the AI response is delivered (or fails, or is stopped with =!stop=), the row is removed, and the text with it. A message that LibreClaw's own stop cut off, or that was still waiting, stays (Since 0.48.0). A turn that could not be recorded as started also stays, and the room is not told.
+4. On restart, messages still in the tracker are resumed in the order they arrived (received time, then the number in the id). A turn that had started is resumed with ="continue"= and the stored AI session id. A turn that had not started, and whose full text was kept, is given that text once, as its own turn, and not ="continue"=. A row from an older version (no started flag, only the ~50 character preview), a body that was not kept, or a started turn with no conversation id: the room is asked to send it again, and the preview is not sent to the CLI as if it were the message. The row is removed once that notice is sent. A second stop after the text reached the CLI resumes with ="continue"= once, because "started" was durable before the CLI. Only what the last run left is resumed: a message that arrives while another channel is still connecting is new, and is answered as one (since 0.51.0).
 
 *** Tracked Message State
-Messages are persisted to =messages.yaml=:
+Messages are persisted to =messages.yaml= (or the =messages= table, which has the same fields):
 
 #+begin_src yaml
 messages:
@@ -1594,6 +1594,9 @@ messages:
     sender: "@alice:example.com"
     body_preview: "Can you help me with..."
     received_at: 1740000000
+    body: "Can you help me with the deploy?"
+    body_kept: 1
+    turn_started: 0
 #+end_src
 
 Use =libreclaw --messages= to inspect in-flight messages from the CLI without starting the application.

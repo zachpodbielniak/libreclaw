@@ -44,6 +44,7 @@ struct _LcInboundMessage
     gchar     *session_dir; /* the room's own directory (Since 0.34.0) */
     gchar     *session_room; /* the room the session is keyed by (Since 0.43.0) */
     gchar     *thread_root;  /* the Matrix thread's root event (Since 0.44.0) */
+    gchar     *tracked_id;   /* in-flight tracker id, when one (Since 0.52.0) */
     gint64     timestamp;
     GPtrArray *attachments;
     gint       ref_count;
@@ -120,6 +121,7 @@ lc_inbound_message_copy(const LcInboundMessage *msg)
     copy->session_dir = g_strdup(msg->session_dir);
     copy->session_room = g_strdup(msg->session_room);
     copy->thread_root = g_strdup(msg->thread_root);
+    copy->tracked_id = g_strdup(msg->tracked_id);
 
     return copy;
 }
@@ -146,8 +148,27 @@ lc_inbound_message_free(LcInboundMessage *msg)
     g_free(msg->session_dir);
     g_free(msg->session_room);
     g_free(msg->thread_root);
+    g_free(msg->tracked_id);
     g_ptr_array_unref(msg->attachments);
     g_free(msg);
+}
+
+void
+lc_inbound_message_set_tracked_id(LcInboundMessage *msg, const gchar *id)
+{
+    g_return_if_fail(msg != NULL);
+
+    g_free(msg->tracked_id);
+    msg->tracked_id = g_strdup(id);
+}
+
+const gchar *
+lc_inbound_message_get_tracked_id(const LcInboundMessage *msg)
+{
+    if (msg == NULL)
+        return NULL;
+
+    return msg->tracked_id;
 }
 
 const gchar *

@@ -17,6 +17,16 @@
 
 G_BEGIN_DECLS
 
+/**
+ * LC_MESSAGE_TRACKER_BODY_MAX:
+ *
+ * The most of a message body the tracker keeps, in bytes. A longer
+ * body is not stored, and the room is asked to send it again.
+ *
+ * Since: 0.52.0
+ */
+#define LC_MESSAGE_TRACKER_BODY_MAX ((gsize)65536)
+
 #define LC_TYPE_MESSAGE_TRACKER (lc_message_tracker_get_type())
 G_DECLARE_FINAL_TYPE(LcMessageTracker, lc_message_tracker, LC, MESSAGE_TRACKER, GObject)
 
@@ -63,6 +73,59 @@ lc_message_tracker_add(
     const gchar      *room,
     const gchar      *sender,
     const gchar      *body
+);
+
+/**
+ * lc_message_tracker_add_tracked:
+ * @self: an #LcMessageTracker
+ * @session_key: the session key processing this message
+ * @ai_session_id: (nullable): the CLI session id
+ * @channel: the origin channel name
+ * @room: (nullable): the origin room ID
+ * @sender: the sender user ID
+ * @body: (nullable): the full message body
+ * @keep_body: %TRUE to store @body for a later resume
+ *
+ * Registers a new in-flight message. The turn is recorded as not
+ * started. @body is stored only when @keep_body is %TRUE, @body is
+ * not %NULL, and it is at most %LC_MESSAGE_TRACKER_BODY_MAX bytes.
+ * Anything else keeps the preview only.
+ *
+ * Returns: (transfer none): the auto-generated message ID
+ *
+ * Since: 0.52.0
+ */
+const gchar *
+lc_message_tracker_add_tracked(
+    LcMessageTracker *self,
+    const gchar      *session_key,
+    const gchar      *ai_session_id,
+    const gchar      *channel,
+    const gchar      *room,
+    const gchar      *sender,
+    const gchar      *body,
+    gboolean          keep_body
+);
+
+/**
+ * lc_message_tracker_mark_started:
+ * @self: an #LcMessageTracker
+ * @message_id: the tracked message
+ * @error: (nullable): return location for a #GError
+ *
+ * Records that this message's turn has reached the CLI. The record is
+ * durable before this function returns. A message already marked
+ * started is left as it is.
+ *
+ * Returns: %TRUE if the record is stored, or was already stored
+ *
+ * Since: 0.52.0
+ */
+gboolean
+lc_message_tracker_mark_started(
+    LcMessageTracker *self,
+    const gchar      *message_id,
+    GError          **error
 );
 
 /**
@@ -156,6 +219,37 @@ const gchar * lc_tracked_message_get_room(const LcTrackedMessage *msg);
 const gchar * lc_tracked_message_get_sender(const LcTrackedMessage *msg);
 const gchar * lc_tracked_message_get_body_preview(const LcTrackedMessage *msg);
 gint64        lc_tracked_message_get_received_at(const LcTrackedMessage *msg);
+
+/**
+ * lc_tracked_message_get_body:
+ * @msg: (nullable): a tracked message
+ *
+ * Returns: (nullable): the full body, when it was kept
+ *
+ * Since: 0.52.0
+ */
+const gchar * lc_tracked_message_get_body(const LcTrackedMessage *msg);
+
+/**
+ * lc_tracked_message_get_body_kept:
+ * @msg: (nullable): a tracked message
+ *
+ * Returns: -1 when unknown, 0 when the body was not kept, 1 when it was
+ *
+ * Since: 0.52.0
+ */
+gint          lc_tracked_message_get_body_kept(const LcTrackedMessage *msg);
+
+/**
+ * lc_tracked_message_get_turn_started:
+ * @msg: (nullable): a tracked message
+ *
+ * Returns: -1 when unknown, 0 when the turn had not reached the CLI,
+ *   1 when it had
+ *
+ * Since: 0.52.0
+ */
+gint          lc_tracked_message_get_turn_started(const LcTrackedMessage *msg);
 
 /**
  * lc_message_tracker_clear:

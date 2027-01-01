@@ -689,6 +689,64 @@ lc_database_save_next_seq(
     return iface->save_next_seq(self, seq, error);
 }
 
+gboolean
+lc_database_save_message_resume(
+    LcDatabase  *self,
+    const gchar *id,
+    const gchar *session_key,
+    const gchar *ai_session_id,
+    const gchar *channel,
+    const gchar *room,
+    const gchar *sender,
+    const gchar *body_preview,
+    gint64       received_at,
+    const gchar *body,
+    gint         body_kept,
+    gint         turn_started,
+    GError     **error
+){
+    LcDatabaseInterface *iface;
+
+    g_return_val_if_fail(LC_IS_DATABASE(self), FALSE);
+
+    iface = LC_DATABASE_GET_IFACE(self);
+    /*
+     * An out-of-tree backend that has not grown the slot keeps the older
+     * save.  That leaves the new columns unknown, and a resume then asks
+     * the room to send the message again rather than inventing it.
+     */
+    if (iface->save_message_resume == NULL)
+        return lc_database_save_message(self, id, session_key, ai_session_id,
+                                        channel, room, sender, body_preview,
+                                        received_at, error);
+
+    return iface->save_message_resume(self, id, session_key, ai_session_id,
+                                      channel, room, sender, body_preview,
+                                      received_at, body, body_kept,
+                                      turn_started, error);
+}
+
+gboolean
+lc_database_mark_message_started(
+    LcDatabase  *self,
+    const gchar *id,
+    GError     **error
+){
+    LcDatabaseInterface *iface;
+
+    g_return_val_if_fail(LC_IS_DATABASE(self), FALSE);
+    g_return_val_if_fail(id != NULL, FALSE);
+
+    iface = LC_DATABASE_GET_IFACE(self);
+    if (iface->mark_message_started == NULL) {
+        g_set_error_literal(error, LC_ERROR, LC_ERROR_UNSUPPORTED,
+                            "this database cannot record that a turn started");
+        return FALSE;
+    }
+
+    return iface->mark_message_started(self, id, error);
+}
+
 /* ---- audit ---- */
 
 gboolean
@@ -844,6 +902,9 @@ lc_db_message_new(
     row->sender         = g_strdup(sender);
     row->body_preview   = g_strdup(body_preview);
     row->received_at    = received_at;
+    /* 0 would mean "known, and no".  A fresh row has not been told. */
+    row->body_kept      = -1;
+    row->turn_started   = -1;
 
     return row;
 }
@@ -861,6 +922,7 @@ lc_db_message_free(LcDbMessage *row)
     g_free(row->room);
     g_free(row->sender);
     g_free(row->body_preview);
+    g_free(row->body);
     g_slice_free(LcDbMessage, row);
 }
 
@@ -1548,6 +1610,7 @@ lc_db_message_copy(const LcDbMessage *row)
 	copy->room = g_strdup(row->room);
 	copy->sender = g_strdup(row->sender);
 	copy->body_preview = g_strdup(row->body_preview);
+	copy->body = g_strdup(row->body);
 	return copy;
 }
 

@@ -324,6 +324,30 @@ struct _LcDatabaseInterface {
                                     const gchar *ai_session_id,
                                     const gchar *ai_logins,
                                     GError     **error);
+
+    /*
+     * The full tracked message, including whether its text was kept
+     * and whether its turn reached the CLI (Since 0.52.0).
+     * body_kept and turn_started are -1 when unknown, 0 for no, 1 for
+     * yes. A backend that leaves these slots NULL keeps the older
+     * save, which stores neither.
+     */
+    gboolean (*save_message_resume) (LcDatabase  *self,
+                                     const gchar *id,
+                                     const gchar *session_key,
+                                     const gchar *ai_session_id,
+                                     const gchar *channel,
+                                     const gchar *room,
+                                     const gchar *sender,
+                                     const gchar *body_preview,
+                                     gint64       received_at,
+                                     const gchar *body,
+                                     gint         body_kept,
+                                     gint         turn_started,
+                                     GError     **error);
+    gboolean (*mark_message_started) (LcDatabase  *self,
+                                      const gchar *id,
+                                      GError     **error);
 };
 
 /* ---- Convenience wrappers ---- */
@@ -656,6 +680,63 @@ gboolean    lc_database_remove_message  (LcDatabase *self, const gchar *id,
 guint       lc_database_load_next_seq   (LcDatabase *self);
 gboolean    lc_database_save_next_seq   (LcDatabase *self, guint seq,
                                          GError **error);
+
+/**
+ * lc_database_save_message_resume:
+ * @self: an #LcDatabase
+ * @id: the message id
+ * @session_key: the session key
+ * @ai_session_id: (nullable): the CLI session id
+ * @channel: (nullable): the origin channel
+ * @room: (nullable): the origin room
+ * @sender: (nullable): the sender
+ * @body_preview: (nullable): the short preview
+ * @received_at: when the message was tracked, unix seconds
+ * @body: (nullable): the full text, when it was kept
+ * @body_kept: -1 unknown, 0 not kept, 1 kept
+ * @turn_started: -1 unknown, 0 not started, 1 started
+ * @error: (nullable): return location for a #GError
+ *
+ * Writes the tracked message, including the text and the two flags.
+ * A negative flag is stored as unknown. A backend without this
+ * operation falls back to lc_database_save_message(), which leaves
+ * the new columns unknown.
+ *
+ * Returns: %TRUE on success
+ *
+ * Since: 0.52.0
+ */
+gboolean    lc_database_save_message_resume (LcDatabase  *self,
+                                             const gchar *id,
+                                             const gchar *session_key,
+                                             const gchar *ai_session_id,
+                                             const gchar *channel,
+                                             const gchar *room,
+                                             const gchar *sender,
+                                             const gchar *body_preview,
+                                             gint64       received_at,
+                                             const gchar *body,
+                                             gint         body_kept,
+                                             gint         turn_started,
+                                             GError     **error);
+
+/**
+ * lc_database_mark_message_started:
+ * @self: an #LcDatabase
+ * @id: the message id
+ * @error: (nullable): return location for a #GError
+ *
+ * Records that @id's turn has reached the CLI. The change is durable
+ * before this function returns. A backend without this operation
+ * fails with %LC_ERROR_UNSUPPORTED.
+ *
+ * Returns: %TRUE if a row was updated
+ *
+ * Since: 0.52.0
+ */
+gboolean    lc_database_mark_message_started (LcDatabase  *self,
+                                              const gchar *id,
+                                              GError     **error);
 
 /* audit */
 gboolean    lc_database_add_audit_entry (LcDatabase  *self,
@@ -1069,6 +1150,9 @@ typedef struct {
     gchar  *sender;
     gchar  *body_preview;
     gint64  received_at;
+    gchar  *body;         /* full text when it was kept (Since 0.52.0) */
+    gint    body_kept;    /* -1 unknown, 0 no, 1 yes (Since 0.52.0) */
+    gint    turn_started; /* -1 unknown, 0 no, 1 yes (Since 0.52.0) */
 } LcDbMessage;
 
 LcDbMessage * lc_db_message_new  (const gchar *id,

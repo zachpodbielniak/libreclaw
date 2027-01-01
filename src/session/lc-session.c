@@ -4223,6 +4223,14 @@ attachment_note_add(
 }
 
 /*
+ * Asked on the worker, once, immediately before the first CLI call.
+ * Process-wide: the app installs it when its tracker exists and clears
+ * it at the start of dispose.
+ */
+static LcSessionBeforeCli before_cli_fn;
+static gpointer before_cli_data;
+
+/*
  * Thread function for processing a message synchronously via the
  * AI CLI client. Runs in a GTask worker thread to avoid blocking
  * the main loop.
@@ -4413,6 +4421,21 @@ process_message_thread_func(
      * CLI path: all providers (claude-code, opencode) use stateful
      * subprocess that manages conversation history internally.
      */
+
+    /*
+     * The turn is recorded as started, durably, before the text is
+     * given to the CLI.  Later chats in this same turn are retries of
+     * a turn the CLI was already given, so the hook is not asked again.
+     * A stop during the hooks above has not reached here: the CLI never
+     * saw the text, and the row stays not-started.
+     */
+    if (before_cli_fn != NULL &&
+        !before_cli_fn(self, msg, before_cli_data)) {
+        g_task_return_new_error(task, LC_ERROR, LC_ERROR_RESUME_HELD,
+            "the message was not given to the CLI because its turn "
+            "could not be recorded as started");
+        return;
+    }
 
     /* Build a single user message from the (possibly augmented) body */
     messages = session_turn_messages(self, final_body, images);
@@ -5040,6 +5063,13 @@ void
 lc_session_test_set_worker_hook(void (*hook)(void))
 {
     test_worker_hook = hook;
+}
+
+void
+lc_session_set_before_cli(LcSessionBeforeCli fn, gpointer data)
+{
+    before_cli_fn = fn;
+    before_cli_data = data;
 }
 
 /* The worker of one turn, counted for lc_session_wait_worker(). */

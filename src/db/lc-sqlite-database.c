@@ -50,7 +50,10 @@ static const gchar *SCHEMA_SQL =
     "    room           TEXT,\n"
     "    sender         TEXT,\n"
     "    body_preview   TEXT,\n"
-    "    received_at    INTEGER\n"
+    "    received_at    INTEGER,\n"
+    "    body           TEXT,\n"
+    "    body_kept      INTEGER,\n"
+    "    turn_started   INTEGER\n"
     ");\n"
     "\n"
     "CREATE TABLE IF NOT EXISTS metadata (\n"
@@ -526,6 +529,19 @@ sqlite_open(LcDatabase *base, const gchar *path, GError **error)
     /* Whose the ids are: NULL in a row stored before 0.48.0. */
     if (!sqlite_add_column(self->db, "sessions", "ai_logins", "TEXT", error) ||
         !sqlite_add_column(self->db, "archived_sessions", "ai_logins", "TEXT",
+                           error))
+        goto fail;
+
+    /*
+     * The text of a tracked message, and whether its turn reached the
+     * CLI.  NULL is unknown: a row written before those columns existed.
+     * INSERT OR REPLACE of the older columns would wipe these, so that
+     * statement is an ON CONFLICT update of only the columns it names.
+     */
+    if (!sqlite_add_column(self->db, "messages", "body", "TEXT", error) ||
+        !sqlite_add_column(self->db, "messages", "body_kept", "INTEGER",
+                           error) ||
+        !sqlite_add_column(self->db, "messages", "turn_started", "INTEGER",
                            error))
         goto fail;
 
@@ -1119,11 +1135,24 @@ sqlite_save_message(
 
     g_return_val_if_fail(self->db != NULL, FALSE);
 
+    /*
+     * Not INSERT OR REPLACE: that deletes the row and inserts again, and
+     * a row's body and flags, which this statement does not name, would
+     * be gone.  A new id still leaves those columns NULL (unknown).
+     */
     rc = sqlite3_prepare_v2(self->db,
-        "INSERT OR REPLACE INTO messages "
+        "INSERT INTO messages "
         "(id, session_key, ai_session_id, channel, room, sender, "
         " body_preview, received_at) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
+        "ON CONFLICT(id) DO UPDATE SET "
+        "  session_key   = excluded.session_key, "
+        "  ai_session_id = excluded.ai_session_id, "
+        "  channel       = excluded.channel, "
+        "  room          = excluded.room, "
+        "  sender        = excluded.sender, "
+        "  body_preview  = excluded.body_preview, "
+        "  received_at   = excluded.received_at",
         -1, &stmt, NULL);
     if (rc != SQLITE_OK)
         return set_sqlite_error(error, self->db, "save_message prepare");
@@ -1149,6 +1178,134 @@ sqlite_save_message(
     return TRUE;
 }
 
+static void
+sqlite_bind_flag(sqlite3_stmt *stmt, gint idx, gint flag)
+{
+    if (flag < 0)
+        sqlite3_bind_null(stmt, idx);
+    else
+        sqlite3_bind_int(stmt, idx, flag);
+}
+
+static gboolean
+sqlite_save_message_resume(
+    LcDatabase  *base,
+    const gchar *id,
+    const gchar *session_key,
+    const gchar *ai_session_id,
+    const gchar *channel,
+    const gchar *room,
+    const gchar *sender,
+    const gchar *body_preview,
+    gint64       received_at,
+    const gchar *body,
+    gint         body_kept,
+    gint         turn_started,
+    GError     **error
+){
+    LcSqliteDatabase *self = LC_SQLITE_DATABASE(base);
+    sqlite3_stmt     *stmt = NULL;
+    gint              rc;
+
+    g_return_val_if_fail(self->db != NULL, FALSE);
+
+    rc = sqlite3_prepare_v2(self->db,
+        "INSERT INTO messages "
+        "(id, session_key, ai_session_id, channel, room, sender, "
+        " body_preview, received_at, body, body_kept, turn_started) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+        "ON CONFLICT(id) DO UPDATE SET "
+        "  session_key   = excluded.session_key, "
+        "  ai_session_id = excluded.ai_session_id, "
+        "  channel       = excluded.channel, "
+        "  room          = excluded.room, "
+        "  sender        = excluded.sender, "
+        "  body_preview  = excluded.body_preview, "
+        "  received_at   = excluded.received_at, "
+        "  body          = excluded.body, "
+        "  body_kept     = excluded.body_kept, "
+        "  turn_started  = excluded.turn_started",
+        -1, &stmt, NULL);
+    if (rc != SQLITE_OK)
+        return set_sqlite_error(error, self->db,
+                                "save_message_resume prepare");
+
+    sqlite3_bind_text(stmt, 1, null_safe(id), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 2, null_safe(session_key), -1,
+                      SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 3, null_safe(ai_session_id), -1,
+                      SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 4, null_safe(channel), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 5, null_safe(room), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 6, null_safe(sender), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 7, null_safe(body_preview), -1,
+                      SQLITE_TRANSIENT);
+    sqlite3_bind_int64(stmt, 8, received_at);
+    if (body_kept == 1 && body != NULL)
+        sqlite3_bind_text(stmt, 9, body, -1, SQLITE_TRANSIENT);
+    else
+        sqlite3_bind_null(stmt, 9);
+    sqlite_bind_flag(stmt, 10, body_kept);
+    sqlite_bind_flag(stmt, 11, turn_started);
+
+    rc = sqlite3_step(stmt);
+    sqlite3_finalize(stmt);
+
+    if (rc != SQLITE_DONE)
+        return set_sqlite_error(error, self->db,
+                                "save_message_resume step");
+
+    return TRUE;
+}
+
+static gboolean
+sqlite_mark_message_started(
+    LcDatabase  *base,
+    const gchar *id,
+    GError     **error
+){
+    LcSqliteDatabase *self = LC_SQLITE_DATABASE(base);
+    sqlite3_stmt     *stmt = NULL;
+    gint              rc;
+    gint              changed;
+
+    g_return_val_if_fail(self->db != NULL, FALSE);
+
+    rc = sqlite3_prepare_v2(self->db,
+        "UPDATE messages SET turn_started = 1 WHERE id = ?",
+        -1, &stmt, NULL);
+    if (rc != SQLITE_OK)
+        return set_sqlite_error(error, self->db,
+                                "mark_message_started prepare");
+
+    sqlite3_bind_text(stmt, 1, id, -1, SQLITE_TRANSIENT);
+
+    /*
+     * Before the step, so a stall here is a write that has not committed
+     * and the CLI has not been given the text.  The ordinary save does
+     * not call this: startup would stall the thread that loads.
+     */
+    sqlite_write_hook_call("message_started");
+
+    rc = sqlite3_step(stmt);
+    if (rc != SQLITE_DONE) {
+        sqlite3_finalize(stmt);
+        return set_sqlite_error(error, self->db,
+                                "mark_message_started step");
+    }
+
+    changed = sqlite3_changes(self->db);
+    sqlite3_finalize(stmt);
+
+    if (changed == 0) {
+        g_set_error(error, LC_ERROR, LC_ERROR_DATABASE,
+                    "mark_message_started: no message '%s'", id);
+        return FALSE;
+    }
+
+    return TRUE;
+}
+
 static GPtrArray *
 sqlite_load_messages(LcDatabase *base, GError **error)
 {
@@ -1161,7 +1318,8 @@ sqlite_load_messages(LcDatabase *base, GError **error)
 
     rc = sqlite3_prepare_v2(self->db,
         "SELECT id, session_key, ai_session_id, channel, room, "
-        "       sender, body_preview, received_at "
+        "       sender, body_preview, received_at, "
+        "       body, body_kept, turn_started "
         "FROM messages ORDER BY received_at ASC",
         -1, &stmt, NULL);
     if (rc != SQLITE_OK) {
@@ -1173,7 +1331,10 @@ sqlite_load_messages(LcDatabase *base, GError **error)
         (GDestroyNotify)lc_db_message_free);
 
     while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
-        g_ptr_array_add(rows, lc_db_message_new(
+        LcDbMessage *row;
+        gint kept;
+
+        row = lc_db_message_new(
             (const gchar *)sqlite3_column_text(stmt, 0),
             (const gchar *)sqlite3_column_text(stmt, 1),
             (const gchar *)sqlite3_column_text(stmt, 2),
@@ -1181,7 +1342,22 @@ sqlite_load_messages(LcDatabase *base, GError **error)
             (const gchar *)sqlite3_column_text(stmt, 4),
             (const gchar *)sqlite3_column_text(stmt, 5),
             (const gchar *)sqlite3_column_text(stmt, 6),
-            sqlite3_column_int64(stmt, 7)));
+            sqlite3_column_int64(stmt, 7));
+        kept = sqlite3_column_type(stmt, 9) == SQLITE_NULL
+            ? -1 : sqlite3_column_int(stmt, 9);
+        row->turn_started = sqlite3_column_type(stmt, 10) == SQLITE_NULL
+            ? -1 : sqlite3_column_int(stmt, 10);
+        row->body_kept = kept;
+        if (kept == 1) {
+            const gchar *body;
+
+            body = (const gchar *)sqlite3_column_text(stmt, 8);
+            if (body == NULL)
+                row->body_kept = 0;
+            else
+                row->body = g_strdup(body);
+        }
+        g_ptr_array_add(rows, row);
     }
 
     sqlite3_finalize(stmt);
@@ -3303,6 +3479,53 @@ sqlite_save_message_locked(
 
 
 static gboolean
+sqlite_save_message_resume_locked(
+    LcDatabase  *base,
+    const gchar *id,
+    const gchar *session_key,
+    const gchar *ai_session_id,
+    const gchar *channel,
+    const gchar *room,
+    const gchar *sender,
+    const gchar *body_preview,
+    gint64       received_at,
+    const gchar *body,
+    gint         body_kept,
+    gint         turn_started,
+    GError     **error
+)
+{
+    LcSqliteDatabase *self = LC_SQLITE_DATABASE(base);
+    gboolean result = FALSE;
+
+    sqlite_lock(self);
+    result = sqlite_save_message_resume(base, id, session_key, ai_session_id,
+                                        channel, room, sender, body_preview,
+                                        received_at, body, body_kept,
+                                        turn_started, error);
+    sqlite_unlock(self);
+    return result;
+}
+
+
+static gboolean
+sqlite_mark_message_started_locked(
+    LcDatabase  *base,
+    const gchar *id,
+    GError     **error
+)
+{
+    LcSqliteDatabase *self = LC_SQLITE_DATABASE(base);
+    gboolean result = FALSE;
+
+    sqlite_lock(self);
+    result = sqlite_mark_message_started(base, id, error);
+    sqlite_unlock(self);
+    return result;
+}
+
+
+static gboolean
 sqlite_remove_message_locked(
     LcDatabase  *base,
     const gchar *id,
@@ -3608,6 +3831,8 @@ lc_sqlite_database_iface_init(LcDatabaseInterface *iface)
     iface->remove_archived_session  = sqlite_remove_archived_session_locked;
 
     iface->save_message    = sqlite_save_message_locked;
+    iface->save_message_resume = sqlite_save_message_resume_locked;
+    iface->mark_message_started = sqlite_mark_message_started_locked;
     iface->load_messages   = sqlite_load_messages_locked;
     iface->remove_message  = sqlite_remove_message_locked;
     iface->load_next_seq   = sqlite_load_next_seq_locked;

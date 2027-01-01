@@ -95,7 +95,10 @@ typedef enum {
     LC_ERROR_QUEUE_FULL,         /* session message queue is at capacity */
     LC_ERROR_STEERED,
     LC_ERROR_TASK_ENDED,
-    LC_ERROR_BUDGET_EXCEEDED
+    LC_ERROR_BUDGET_EXCEEDED,
+    /* The turn was not given to the CLI: it could not be recorded as
+     * started, and the tracker row is kept (Since: 0.52.0). */
+    LC_ERROR_RESUME_HELD
 } LcError;
 
 GQuark lc_error_quark(void);

@@ -3413,10 +3413,49 @@ app_answer_held_turns(LcApp *self)
     g_main_context_pop_thread_default(self->main_context);
 }
 
+/*
+ * Records, on the turn worker and before the CLI is given the text,
+ * that this message's turn has started.  No tracked id: nothing to
+ * write, and the turn goes on.  A failed write keeps the text off the CLI.
+ */
+static gboolean
+app_mark_turn_started(
+    LcSession        *session,
+    LcInboundMessage *msg,
+    gpointer          data
+){
+    LcApp *self = (LcApp *)data;
+    const gchar *id;
+    GError *error = NULL;
+
+    (void)session;
+
+    if (self == NULL || self->message_tracker == NULL)
+        return TRUE;
+
+    id = lc_inbound_message_get_tracked_id(msg);
+    if (id == NULL)
+        return TRUE;
+
+    if (lc_message_tracker_mark_started(self->message_tracker, id, &error))
+        return TRUE;
+
+    g_warning("Could not record that '%s' reached the CLI: %s",
+              id, error != NULL ? error->message : "unknown");
+    g_clear_error(&error);
+    return FALSE;
+}
+
 static void
 lc_app_dispose(GObject *object)
 {
     LcApp *self = LC_APP(object);
+
+    /*
+     * Before the tracker this points at is freed.  Stop joins the turn
+     * worker first, so a mark is not in the database when this runs.
+     */
+    lc_session_set_before_cli(NULL, NULL);
 
     /* Before session_manager is cleared, and before the database closes. */
     lc_app_save_sessions_for_shutdown(self);
@@ -5529,6 +5568,8 @@ lc_app_run(LcApp *self)
         }
     }
 
+    lc_session_set_before_cli(app_mark_turn_started, self);
+
     /*
      * ---- 3c. The steer journal ----
      *
@@ -7103,6 +7144,11 @@ on_channels_connected(
             LcChannel        *chan;
             LcInboundMessage *resume_msg;
             ResumeData       *rdata;
+            gint              started;
+            gint              kept;
+            const gchar      *kept_body;
+            const gchar      *send_body;
+            gboolean          ask_again;
 
             tmsg = (LcTrackedMessage *)iter->data;
             msg_session_key  = lc_tracked_message_get_session_key(tmsg);
@@ -7125,12 +7171,26 @@ on_channels_connected(
                 continue;
             }
 
+            started = lc_tracked_message_get_turn_started(tmsg);
+            kept = lc_tracked_message_get_body_kept(tmsg);
+            kept_body = lc_tracked_message_get_body(tmsg);
             /*
-             * It came to a session with no conversation yet, and only its
-             * first words are kept: "continue" would continue nothing.
-             * Its sender is asked for it again.
+             * Unknown (a row from before the started flag, or one whose
+             * text was not stored), or a started turn with no conversation
+             * to continue: the preview is not the message.  Ask for it.
+             * Do not log the text.  It is private.
              */
-            if (msg_ai_session_id == NULL || *msg_ai_session_id == '\0') {
+            ask_again = FALSE;
+            if (started < 0)
+                ask_again = TRUE;
+            else if (started == 0 && (kept != 1 || kept_body == NULL))
+                ask_again = TRUE;
+            else if (started == 1 &&
+                     (msg_ai_session_id == NULL ||
+                      *msg_ai_session_id == '\0'))
+                ask_again = TRUE;
+
+            if (ask_again) {
                 g_autofree gchar *id = g_strdup(msg_id);
                 g_autofree gchar *notice = g_strdup_printf(
                     "I was restarted before I could answer your message "
@@ -7145,23 +7205,28 @@ on_channels_connected(
                 continue;
             }
 
-            /* Send "continue" as a synthetic inbound message */
+            /* Started: "continue".  Not started, text kept: that text. */
+            send_body = (started == 1) ? "continue" : kept_body;
             resume_msg = lc_inbound_message_new(
                 msg_channel,
                 "resume",
                 "Resume",
                 msg_room,
                 NULL,       /* thread_id */
-                "continue",
+                send_body,
                 0           /* timestamp */
             );
+            lc_inbound_message_set_tracked_id(resume_msg, msg_id);
 
             rdata = resume_data_new(self, msg_id, msg_channel, msg_room);
-            /* Restored by resume_prepare() for --resume */
-            rdata->ai_session_id = g_strdup(msg_ai_session_id);
+            /* Restored by resume_prepare() for --resume, when there is one. */
+            if (msg_ai_session_id != NULL && *msg_ai_session_id != '\0')
+                rdata->ai_session_id = g_strdup(msg_ai_session_id);
 
-            g_info("Resume '%s': sending 'continue' to session '%s'",
-                   msg_id, msg_session_key);
+            g_info("Resume '%s': sending %s to session '%s'",
+                   msg_id,
+                   started == 1 ? "'continue'" : "its text",
+                   msg_session_key);
 
             /*
              * Now, or once a session is free.  Every resumed turn is
@@ -7499,6 +7564,10 @@ lc_app_error_to_user_message(const GError *error)
         return NULL;
 
     if (g_error_matches(error, LC_ERROR, LC_ERROR_TASK_ENDED))
+        return NULL;
+
+    /* The row stays.  The room is not told: the text was not delivered. */
+    if (g_error_matches(error, LC_ERROR, LC_ERROR_RESUME_HELD))
         return NULL;
 
     /* Context window full: a tailored, actionable message. */
@@ -8720,18 +8789,25 @@ dispatch_to_ai_session(
 		                                   "track_messages", FALSE))
 		{
 			const gchar *msg_id;
+			const GPtrArray *attachments;
+			gboolean keep_body;
 
-			msg_id = lc_message_tracker_add(
+			attachments = lc_inbound_message_get_attachments(final_msg);
+			keep_body = (attachments == NULL || attachments->len == 0);
+			msg_id = lc_message_tracker_add_tracked(
 			    self->message_tracker,
 			    session_key,
 			    lc_session_get_ai_session_id(session),
 			    ch_id,
 			    lc_inbound_message_get_room_id(final_msg),
 			    lc_inbound_message_get_sender_id(final_msg),
-			    lc_inbound_message_get_body(final_msg));
+			    lc_inbound_message_get_body(final_msg),
+			    keep_body);
 
-			if (msg_id != NULL)
+			if (msg_id != NULL) {
 				data->tracked_message_id = g_strdup(msg_id);
+				lc_inbound_message_set_tracked_id(final_msg, msg_id);
+			}
 		}
 	}
 
@@ -12359,6 +12435,22 @@ on_process_message_finish(
     }
 
     /*
+     * The turn never reached the CLI: its "started" row could not be
+     * written.  Leave the tracker row, say nothing to the room, and
+     * drop the typing indicator this turn had already raised.
+     */
+    if (g_error_matches(error, LC_ERROR, LC_ERROR_RESUME_HELD)) {
+        stop_progress_timer(data);
+        turn_typing_stop(app, session, data);
+        g_warning("Message '%s' was not given to the CLI: %s",
+                  data->tracked_message_id != NULL
+                      ? data->tracked_message_id : "(untracked)",
+                  error->message);
+        g_clear_error(&error);
+        goto out;
+    }
+
+    /*
      * Turned away by a full queue (rejected, or dropped as the oldest):
      * this message never became a turn.  A queue fills only while a
      * turn runs, so the session's typing indicator belongs to that
@@ -14778,6 +14870,35 @@ on_resume_message_finish(
 
     /* Cut off again, by our own stop: the next run has another go. */
     if (app_stop_cut_off(app, error, NULL)) {
+        g_clear_error(&error);
+        goto out;
+    }
+
+    /*
+     * The text was not given to the CLI.  The row stays for the next
+     * start.  Typing was armed when the turn was taken off the queue,
+     * before the worker found it could not record that.
+     */
+    if (g_error_matches(error, LC_ERROR, LC_ERROR_RESUME_HELD)) {
+        TurnTyping *tt;
+        LcChannel  *held_channel;
+
+        tt = (TurnTyping *)g_object_steal_data(G_OBJECT(session),
+                                               TURN_TYPING_KEY);
+        if (tt != NULL) {
+            held_channel = lc_channel_manager_get_channel(
+                app->channel_manager, tt->channel_id);
+            if (held_channel != NULL && tt->capped &&
+                LC_IS_CLAWTILLA_CHANNEL(held_channel))
+                lc_clawtilla_channel_end_typing(
+                    LC_CLAWTILLA_CHANNEL(held_channel), tt->room_id,
+                    LC_CLAWTILLA_ENDED_STOP_HOOK_CAPPED);
+            else if (held_channel != NULL)
+                lc_channel_set_typing(held_channel, tt->room_id, FALSE);
+            turn_typing_free(tt);
+        }
+        g_warning("Resume '%s' was not given to the CLI: %s",
+                  data->tracked_message_id, error->message);
         g_clear_error(&error);
         goto out;
     }

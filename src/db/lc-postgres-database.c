@@ -48,7 +48,10 @@ static const gchar *SCHEMA_SQL =
     "    room           TEXT,\n"
     "    sender         TEXT,\n"
     "    body_preview   TEXT,\n"
-    "    received_at    BIGINT\n"
+    "    received_at    BIGINT,\n"
+    "    body           TEXT,\n"
+    "    body_kept      INTEGER,\n"
+    "    turn_started   INTEGER\n"
     ");\n"
     "\n"
     "CREATE TABLE IF NOT EXISTS metadata (\n"
@@ -438,6 +441,43 @@ pg_add_text_column(
     return ok;
 }
 
+/*
+ * pg_add_text_column for a column whose type is not text.  The caller
+ * holds the connection lock.  Looked up first: ALTER TABLE locks the
+ * table even when the column is already there.
+ */
+static gboolean
+pg_add_column(
+    PGconn      *conn,
+    const gchar *table,
+    const gchar *column,
+    const gchar *sql_type,
+    GError     **error
+){
+    g_autofree gchar *find = g_strdup_printf(
+        "SELECT 1 FROM information_schema.columns "
+        "WHERE table_schema = current_schema() "
+        "  AND table_name = '%s' AND column_name = '%s'", table, column);
+    PGresult *res = PQexec(conn, find);
+    gboolean ok = PQresultStatus(res) == PGRES_TUPLES_OK;
+
+    if (ok && PQntuples(res) == 0) {
+        g_autofree gchar *add = g_strdup_printf(
+            "ALTER TABLE %s ADD COLUMN IF NOT EXISTS %s %s",
+            table, column, sql_type);
+
+        PQclear(res);
+        res = PQexec(conn, add);
+        ok = PQresultStatus(res) == PGRES_COMMAND_OK;
+    }
+    if (!ok)
+        g_set_error(error, LC_ERROR, LC_ERROR_DATABASE,
+                    "Failed to add %s.%s: %s", table, column,
+                    PQerrorMessage(conn));
+    PQclear(res);
+    return ok;
+}
+
 static gboolean
 pg_restate_token_usage_totals(PGconn *conn, GError **error)
 {
@@ -687,6 +727,21 @@ postgres_open(LcDatabase *base, const gchar *connstr, GError **error)
     }
 
     if (!pg_restate_token_usage_totals(self->conn, error)) {
+        PQfinish(self->conn);
+        self->conn = NULL;
+        g_mutex_unlock(&self->lock);
+        return FALSE;
+    }
+
+    /*
+     * The text of a tracked message, and whether its turn reached the
+     * CLI.  NULL is unknown: a row written before those columns existed.
+     */
+    if (!pg_add_column(self->conn, "messages", "body", "TEXT", error) ||
+        !pg_add_column(self->conn, "messages", "body_kept", "INTEGER",
+                       error) ||
+        !pg_add_column(self->conn, "messages", "turn_started", "INTEGER",
+                       error)) {
         PQfinish(self->conn);
         self->conn = NULL;
         g_mutex_unlock(&self->lock);
@@ -1157,6 +1212,119 @@ postgres_save_message(
     return TRUE;
 }
 
+static gboolean
+postgres_save_message_resume(
+    LcDatabase  *base,
+    const gchar *id,
+    const gchar *session_key,
+    const gchar *ai_session_id,
+    const gchar *channel,
+    const gchar *room,
+    const gchar *sender,
+    const gchar *body_preview,
+    gint64       received_at,
+    const gchar *body,
+    gint         body_kept,
+    gint         turn_started,
+    GError     **error
+){
+    LcPostgresDatabase *self = LC_POSTGRES_DATABASE(base);
+    PGresult           *res;
+    g_autofree gchar   *received_str = NULL;
+    g_autofree gchar   *kept_str = NULL;
+    g_autofree gchar   *started_str = NULL;
+    const gchar        *params[11];
+
+    g_return_val_if_fail(self->conn != NULL, FALSE);
+
+    received_str = g_strdup_printf("%" G_GINT64_FORMAT, received_at);
+    if (body_kept >= 0)
+        kept_str = g_strdup_printf("%d", body_kept);
+    if (turn_started >= 0)
+        started_str = g_strdup_printf("%d", turn_started);
+
+    params[0] = null_safe(id);
+    params[1] = null_safe(session_key);
+    params[2] = null_safe(ai_session_id);
+    params[3] = null_safe(channel);
+    params[4] = null_safe(room);
+    params[5] = null_safe(sender);
+    params[6] = null_safe(body_preview);
+    params[7] = received_str;
+    params[8] = (body_kept == 1 && body != NULL) ? body : NULL;
+    params[9] = kept_str;
+    params[10] = started_str;
+
+    g_mutex_lock(&self->lock);
+    res = pg_exec_params(self,
+        "INSERT INTO messages "
+        "(id, session_key, ai_session_id, channel, room, sender, "
+        " body_preview, received_at, body, body_kept, turn_started) "
+        "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) "
+        "ON CONFLICT (id) DO UPDATE SET "
+        "  session_key    = EXCLUDED.session_key, "
+        "  ai_session_id  = EXCLUDED.ai_session_id, "
+        "  channel        = EXCLUDED.channel, "
+        "  room           = EXCLUDED.room, "
+        "  sender         = EXCLUDED.sender, "
+        "  body_preview   = EXCLUDED.body_preview, "
+        "  received_at    = EXCLUDED.received_at, "
+        "  body           = EXCLUDED.body, "
+        "  body_kept      = EXCLUDED.body_kept, "
+        "  turn_started   = EXCLUDED.turn_started",
+        11, NULL, params, NULL, NULL, 0);
+
+    if (PQresultStatus(res) != PGRES_COMMAND_OK) {
+        set_pg_error(error, self->conn, "save_message_resume");
+        PQclear(res);
+        g_mutex_unlock(&self->lock);
+        return FALSE;
+    }
+
+    PQclear(res);
+    g_mutex_unlock(&self->lock);
+    return TRUE;
+}
+
+static gboolean
+postgres_mark_message_started(
+    LcDatabase  *base,
+    const gchar *id,
+    GError     **error
+){
+    LcPostgresDatabase *self = LC_POSTGRES_DATABASE(base);
+    PGresult           *res;
+    const gchar        *params[1];
+
+    g_return_val_if_fail(self->conn != NULL, FALSE);
+
+    params[0] = id;
+
+    g_mutex_lock(&self->lock);
+    res = pg_exec_params(self,
+        "UPDATE messages SET turn_started = 1 WHERE id = $1",
+        1, NULL, params, NULL, NULL, 0);
+
+    if (PQresultStatus(res) != PGRES_COMMAND_OK) {
+        set_pg_error(error, self->conn, "mark_message_started");
+        PQclear(res);
+        g_mutex_unlock(&self->lock);
+        return FALSE;
+    }
+
+    if (g_strcmp0(PQcmdTuples(res), "0") == 0) {
+        g_set_error(error, LC_ERROR, LC_ERROR_DATABASE,
+                    "mark_message_started: no message '%s'", id);
+        PQclear(res);
+        g_mutex_unlock(&self->lock);
+        return FALSE;
+    }
+
+    PQclear(res);
+    g_mutex_unlock(&self->lock);
+    return TRUE;
+}
+
 static GPtrArray *
 postgres_load_messages(LcDatabase *base, GError **error)
 {
@@ -1170,7 +1338,8 @@ postgres_load_messages(LcDatabase *base, GError **error)
     g_mutex_lock(&self->lock);
     res = pg_exec_params(self,
         "SELECT id, session_key, ai_session_id, channel, room, "
-        "       sender, body_preview, received_at "
+        "       sender, body_preview, received_at, "
+        "       body, body_kept, turn_started "
         "FROM messages ORDER BY received_at ASC",
         0, NULL, NULL, NULL, NULL, 0);
 
@@ -1186,7 +1355,10 @@ postgres_load_messages(LcDatabase *base, GError **error)
         (GDestroyNotify)lc_db_message_free);
 
     for (ri = 0; ri < ntuples; ri++) {
-        g_ptr_array_add(rows, lc_db_message_new(
+        LcDbMessage *row;
+        gint kept;
+
+        row = lc_db_message_new(
             pg_getval(res, ri, 0),
             pg_getval(res, ri, 1),
             pg_getval(res, ri, 2),
@@ -1194,7 +1366,22 @@ postgres_load_messages(LcDatabase *base, GError **error)
             pg_getval(res, ri, 4),
             pg_getval(res, ri, 5),
             pg_getval(res, ri, 6),
-            g_ascii_strtoll(PQgetvalue(res, ri, 7), NULL, 10)));
+            g_ascii_strtoll(PQgetvalue(res, ri, 7), NULL, 10));
+        kept = PQgetisnull(res, ri, 9)
+            ? -1 : (gint)g_ascii_strtoll(PQgetvalue(res, ri, 9), NULL, 10);
+        row->turn_started = PQgetisnull(res, ri, 10)
+            ? -1 : (gint)g_ascii_strtoll(PQgetvalue(res, ri, 10), NULL, 10);
+        row->body_kept = kept;
+        if (kept == 1) {
+            const gchar *body;
+
+            body = pg_getval(res, ri, 8);
+            if (body == NULL)
+                row->body_kept = 0;
+            else
+                row->body = g_strdup(body);
+        }
+        g_ptr_array_add(rows, row);
     }
 
     PQclear(res);
@@ -3100,6 +3287,8 @@ lc_postgres_database_iface_init(LcDatabaseInterface *iface)
     iface->remove_archived_session  = postgres_remove_archived_session;
 
     iface->save_message    = postgres_save_message;
+    iface->save_message_resume = postgres_save_message_resume;
+    iface->mark_message_started = postgres_mark_message_started;
     iface->load_messages   = postgres_load_messages;
     iface->remove_message  = postgres_remove_message;
     iface->load_next_seq   = postgres_load_next_seq;
