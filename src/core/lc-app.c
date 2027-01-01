@@ -3212,35 +3212,65 @@ app_sessions_mark_loaded(LcApp *self)
 static void
 on_migrate_rename_done(GObject *source, GAsyncResult *result, gpointer data)
 {
-    LcApp       *self = (LcApp *)data;
-    GError      *error = NULL;
-    const gchar *from;
-    const gchar *to;
+    GWeakRef         *app_ref = (GWeakRef *)data;
+    g_autoptr(LcApp)  app = (LcApp *)g_weak_ref_get(app_ref);
+    LcSessionManager *mgr = LC_SESSION_MANAGER(source);
+    GError           *error = NULL;
+    const gchar      *from;
+    const gchar      *to;
+    gboolean          renamed;
+
+    g_weak_ref_clear(app_ref);
+    g_free(app_ref);
 
     from = g_object_get_data(source, "lc-migrate-yaml");
     to = g_object_get_data(source, "lc-migrate-bak");
-    if (lc_session_manager_rename_file_finish(LC_SESSION_MANAGER(source),
-                                              result, &error) &&
-        from != NULL && to != NULL)
+    renamed = lc_session_manager_rename_file_finish(mgr, result, &error);
+    /*
+     * A quick stop frees the app before this callback.  The load
+     * path already drops that case.  Warning here is reported
+     * against whichever test is running now, and GLib 2.88 makes
+     * that warning fatal.
+     */
+    if (app == NULL || app->session_manager != mgr) {
+        g_clear_error(&error);
+        return;
+    }
+    if (renamed && from != NULL && to != NULL)
         g_warning("Renamed %s -> %s", from, to);
     g_clear_error(&error);
-    app_sessions_mark_loaded(self);
+    app_sessions_mark_loaded(app);
 }
 
 static void
 on_migrate_saved(GObject *source, GAsyncResult *result, gpointer data)
 {
-    LcApp            *self = (LcApp *)data;
+    GWeakRef         *app_ref = (GWeakRef *)data;
+    g_autoptr(LcApp)  app = (LcApp *)g_weak_ref_get(app_ref);
     LcSessionManager *mgr = LC_SESSION_MANAGER(source);
     GError           *error = NULL;
     const gchar      *yaml_path;
     gchar            *bak;
+    gboolean          saved;
+    gboolean          live;
 
-    if (!lc_session_manager_save_sessions_finish(mgr, result, &error)) {
-        g_warning("Session migration save failed: %s",
-                  error != NULL ? error->message : "unknown error");
+    g_weak_ref_clear(app_ref);
+    g_free(app_ref);
+
+    saved = lc_session_manager_save_sessions_finish(mgr, result, &error);
+    live = app != NULL && app->session_manager == mgr;
+    if (!saved) {
+        if (live)
+            g_warning("Session migration save failed: %s",
+                      error != NULL ? error->message : "unknown error");
         g_clear_error(&error);
-        app_sessions_mark_loaded(self);
+        if (live)
+            app_sessions_mark_loaded(app);
+        return;
+    }
+
+    if (!live) {
+        g_clear_error(&error);
         return;
     }
 
@@ -3254,14 +3284,15 @@ on_migrate_saved(GObject *source, GAsyncResult *result, gpointer data)
 
     yaml_path = g_object_get_data(G_OBJECT(mgr), "lc-migrate-yaml");
     if (yaml_path == NULL) {
-        app_sessions_mark_loaded(self);
+        app_sessions_mark_loaded(app);
         return;
     }
 
     bak = g_strconcat(yaml_path, ".not-needed", NULL);
     g_object_set_data_full(G_OBJECT(mgr), "lc-migrate-bak", bak, g_free);
     lc_session_manager_rename_file_async(mgr, yaml_path, bak, NULL,
-                                         on_migrate_rename_done, self);
+                                         on_migrate_rename_done,
+                                         app_weak_ref_new(app));
 }
 
 static void
@@ -3322,7 +3353,8 @@ on_sessions_startup_loaded(GObject *source, GAsyncResult *result, gpointer data)
         if (self->database != NULL)
             lc_session_manager_set_database(mgr, self->database);
         lc_session_manager_save_sessions_async(mgr, NULL,
-                                               on_migrate_saved, self);
+                                               on_migrate_saved,
+                                               app_weak_ref_new(self));
         return;
     }
 
@@ -3371,6 +3403,18 @@ lc_app_save_sessions_for_shutdown(LcApp *self)
         return;
 
     lc_session_manager_flush_store(self->session_manager);
+
+    /*
+     * The startup load applies on this context and attaches the
+     * database there.  The flush waits for the read, not for that
+     * callback.  Saving first writes the empty memory to
+     * sessions.yaml, because the manager has no database yet, and
+     * the next start migrates that file.  Channels have not
+     * connected, so there is nothing new to keep.  The file on disk
+     * stays as it was.
+     */
+    if (!self->sessions_loaded)
+        return;
 
     if (lc_session_manager_save_sessions(self->session_manager, &error))
         return;

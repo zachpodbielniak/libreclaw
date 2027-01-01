@@ -340,7 +340,21 @@ test_unread_stdin_keeps_output(void)
 int
 main(int argc, char *argv[])
 {
+	g_autofree gchar *home = NULL;
+	g_autofree gchar *cmd = NULL;
 	gint ret;
+
+	home = g_dir_make_tmp("lc-webhook-shell-home-XXXXXX", NULL);
+	g_assert_nonnull(home);
+	/* Before g_test_init(): GLib caches these on first use.  The
+	 * default state dir is shared with every other test in this
+	 * container.  A sessions.yaml left there is migrated on the
+	 * next start, and that warning aborts this process. */
+	g_setenv("HOME", home, TRUE);
+	g_setenv("XDG_CONFIG_HOME", home, TRUE);
+	g_setenv("XDG_DATA_HOME", home, TRUE);
+	g_setenv("XDG_STATE_HOME", home, TRUE);
+	g_setenv("XDG_CACHE_HOME", home, TRUE);
 
 	g_test_init(&argc, &argv, NULL);
 	test_dir = g_dir_make_tmp("lc-webhook-shell-XXXXXX", NULL);
@@ -355,6 +369,10 @@ main(int argc, char *argv[])
 	                test_unread_stdin_keeps_output);
 
 	ret = g_test_run();
+
+	cmd = g_strdup_printf("rm -rf '%s'", home);
+	if (system(cmd) != 0)
+		g_warning("could not remove %s", home);
 
 	{
 		g_autofree gchar *config = g_build_filename(test_dir,
