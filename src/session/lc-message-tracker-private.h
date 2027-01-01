@@ -44,6 +44,9 @@ void  lc_message_tracker_test_set_yaml_stall_ms(guint ms);
 void  lc_message_tracker_test_reset_yaml_writes(void);
 guint lc_message_tracker_test_yaml_writes(void);
 
+/* Called at the start of each writer job.  NULL clears it. */
+void lc_message_tracker_test_set_job_stall(void (*fn)(void));
+
 #endif /* __GI_SCANNER__ */
 
 G_END_DECLS

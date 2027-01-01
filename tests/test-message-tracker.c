@@ -1246,8 +1246,25 @@ typedef struct {
 } CloseStall;
 
 static CloseStall close_stall;
+static CloseStall job_gate;
 static LcMessageTracker *close_stall_tracker;
 static const gchar *close_stall_id;
+
+/* The next writer job, once.  The mark's statement has finished by then. */
+static void
+stall_remove_job(void)
+{
+    g_mutex_lock(&job_gate.mu);
+    if (job_gate.entered) {
+        g_mutex_unlock(&job_gate.mu);
+        return;
+    }
+    job_gate.entered = TRUE;
+    g_cond_signal(&job_gate.cond);
+    while (!job_gate.release)
+        g_cond_wait(&job_gate.cond, &job_gate.mu);
+    g_mutex_unlock(&job_gate.mu);
+}
 
 static void
 stall_message_started(const gchar *what)
@@ -1322,6 +1339,8 @@ test_tracker_closed_db_remove(void)
 
     close_stall.entered = FALSE;
     close_stall.release = FALSE;
+    job_gate.entered = FALSE;
+    job_gate.release = FALSE;
     close_stall_tracker = tracker;
     close_stall_id = id_mark;
     lc_sqlite_database_test_set_connection_lock(FALSE);
@@ -1341,21 +1360,40 @@ test_tracker_closed_db_remove(void)
     g_assert_true(g_main_context_acquire(ctx));
     g_assert_true(lc_message_tracker_remove(tracker, id_drop));
     lc_message_tracker_clear(tracker);
-    lc_database_close(LC_DATABASE(sqlite_db));
     g_main_context_release(ctx);
 
-    /* The closed-database path warns and still returns.  A critical
-     * from the remove stays fatal, which is the failure before the fix. */
+    /*
+     * The mark still holds its statement.  Close once that statement
+     * is finished and before the queued remove runs: closing under the
+     * statement leaves the connection open.
+     */
+    lc_message_tracker_test_set_job_stall(stall_remove_job);
     g_log_set_always_fatal(G_LOG_FATAL_MASK | G_LOG_LEVEL_CRITICAL);
     g_mutex_lock(&close_stall.mu);
     close_stall.release = TRUE;
     g_cond_signal(&close_stall.cond);
     g_mutex_unlock(&close_stall.mu);
 
+    deadline = g_get_monotonic_time() + 5 * G_TIME_SPAN_SECOND;
+    g_mutex_lock(&job_gate.mu);
+    while (!job_gate.entered)
+        g_cond_wait_until(&job_gate.cond, &job_gate.mu, deadline);
+    waited = job_gate.entered;
+    g_mutex_unlock(&job_gate.mu);
+    g_assert_true(waited);
+
+    lc_database_close(LC_DATABASE(sqlite_db));
+
+    g_mutex_lock(&job_gate.mu);
+    job_gate.release = TRUE;
+    g_cond_signal(&job_gate.cond);
+    g_mutex_unlock(&job_gate.mu);
+
     g_thread_join(marker);
     g_assert_true(lc_message_tracker_save(tracker, &error));
     g_assert_no_error(error);
 
+    lc_message_tracker_test_set_job_stall(NULL);
     lc_sqlite_database_test_set_write_hook(NULL);
     lc_sqlite_database_test_set_write_fail(NULL);
     lc_sqlite_database_test_set_connection_lock(TRUE);

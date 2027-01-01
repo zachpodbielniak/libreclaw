@@ -591,6 +591,13 @@ tracker_db_write_all(
 
 static gint  yaml_write_count;
 static guint yaml_stall_ms;
+static void (*tracker_job_stall)(void);
+
+void
+lc_message_tracker_test_set_job_stall(void (*fn)(void))
+{
+    tracker_job_stall = fn;
+}
 
 void
 lc_message_tracker_test_set_yaml_stall_ms(guint ms)
@@ -894,6 +901,10 @@ tracker_job_run(LcMessageTracker *self, TrackJob *job)
     gboolean ok = TRUE;
     gboolean unsupported = FALSE;
     gboolean missing = FALSE;
+
+    /* A test holds the writer here, before this job touches the store. */
+    if (tracker_job_stall != NULL)
+        tracker_job_stall();
 
     switch (job->kind) {
     case TRACK_JOB_ROW:
