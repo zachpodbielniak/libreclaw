@@ -42,6 +42,10 @@ void lc_sqlite_database_test_set_write_fail(gboolean (*fail)(const gchar *what))
 /* Proof only. Committed tests leave the lock enabled. */
 void lc_sqlite_database_test_set_connection_lock(gboolean enabled);
 
+/* What PRAGMA secure_delete is on this connection.  The pragma is not
+ * stored in the file. */
+gboolean lc_sqlite_database_test_secure_delete(LcSqliteDatabase *self);
+
 G_END_DECLS
 
 #endif /* __GI_SCANNER__ */

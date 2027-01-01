@@ -12,6 +12,7 @@
 #include "db/lc-sqlite-database-private.h"
 #include "session/lc-message-tracker-private.h"
 #include <glib/gstdio.h>
+#include <sys/stat.h>
 
 /* ========================================================================= */
 /* Helper: create a temp directory for persistence tests                     */
@@ -977,6 +978,83 @@ test_tracker_yaml_mode(void)
 }
 
 /**
+ * test_tracker_db_file_mode:
+ *
+ * libreclaw.db holds whole messages when tracking is on, so the
+ * database and the WAL and shared-memory files beside it are mode
+ * 0600, including a file that was already wider.  The directory stays
+ * 0755.  secure_delete is on for the connection.
+ */
+static void
+test_tracker_db_file_mode(void)
+{
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *dir = NULL;
+    g_autofree gchar *db_path = NULL;
+    g_autofree gchar *wal = NULL;
+    g_autofree gchar *shm = NULL;
+    LcSqliteDatabase *sqlite_db;
+    GStatBuf st;
+    mode_t old;
+    gboolean ret;
+
+    old = umask(022);
+    dir = g_dir_make_tmp("lc-test-dbmode-XXXXXX", NULL);
+    g_assert_nonnull(dir);
+    g_assert_cmpint(g_chmod(dir, 0755), ==, 0);
+    db_path = g_build_filename(dir, "libreclaw.db", NULL);
+    wal = g_strconcat(db_path, "-wal", NULL);
+    shm = g_strconcat(db_path, "-shm", NULL);
+
+    sqlite_db = lc_sqlite_database_new();
+    ret = lc_database_open(LC_DATABASE(sqlite_db), db_path, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+    g_assert_cmpint(g_stat(db_path, &st), ==, 0);
+    g_assert_cmpint((gint)(st.st_mode & 0777), ==, 0600);
+    g_assert_cmpint(g_stat(wal, &st), ==, 0);
+    g_assert_cmpint((gint)(st.st_mode & 0777), ==, 0600);
+    g_assert_cmpint(g_stat(shm, &st), ==, 0);
+    g_assert_cmpint((gint)(st.st_mode & 0777), ==, 0600);
+    g_assert_cmpint(g_stat(dir, &st), ==, 0);
+    g_assert_cmpint((gint)(st.st_mode & 0777), ==, 0755);
+    g_assert_true(lc_sqlite_database_test_secure_delete(sqlite_db));
+
+    /*
+     * A close checkpoints and may remove the journals, so widen them
+     * while this connection still holds them.  The next open narrows
+     * the database and those journals.
+     */
+    g_assert_cmpint(g_chmod(db_path, 0644), ==, 0);
+    g_assert_cmpint(g_chmod(wal, 0644), ==, 0);
+    g_assert_cmpint(g_chmod(shm, 0644), ==, 0);
+    {
+        LcSqliteDatabase *again = lc_sqlite_database_new();
+
+        ret = lc_database_open(LC_DATABASE(again), db_path, &error);
+        g_assert_no_error(error);
+        g_assert_true(ret);
+        g_assert_cmpint(g_stat(db_path, &st), ==, 0);
+        g_assert_cmpint((gint)(st.st_mode & 0777), ==, 0600);
+        g_assert_cmpint(g_stat(wal, &st), ==, 0);
+        g_assert_cmpint((gint)(st.st_mode & 0777), ==, 0600);
+        g_assert_cmpint(g_stat(shm, &st), ==, 0);
+        g_assert_cmpint((gint)(st.st_mode & 0777), ==, 0600);
+        g_assert_cmpint(g_stat(dir, &st), ==, 0);
+        g_assert_cmpint((gint)(st.st_mode & 0777), ==, 0755);
+        g_assert_true(lc_sqlite_database_test_secure_delete(again));
+        g_object_unref(again);
+    }
+
+    g_object_unref(sqlite_db);
+    g_unlink(db_path);
+    g_unlink(wal);
+    g_unlink(shm);
+    g_rmdir(dir);
+    umask(old);
+}
+
+/**
  * test_tracker_mark_missing:
  *
  * An id the tracker does not have is not an error, and it is not
@@ -1814,6 +1892,8 @@ main(int argc, char *argv[])
                     test_tracker_db_remove);
     g_test_add_func("/message-tracker/yaml-mode-0600",
                     test_tracker_yaml_mode);
+    g_test_add_func("/message-tracker/db-file-mode",
+                    test_tracker_db_file_mode);
     g_test_add_func("/message-tracker/mark-missing",
                     test_tracker_mark_missing);
     g_test_add_func("/message-tracker/mark-monotonic",

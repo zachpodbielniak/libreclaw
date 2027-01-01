@@ -12,8 +12,10 @@
 #include "lc-sqlite-database-private.h"
 #include "lc-database-private.h"
 #include <errno.h>
+#include <fcntl.h>
 #include <sqlite3.h>
 #include <string.h>
+#include <unistd.h>
 
 /* ================================================================= */
 /* Schema                                                             */
@@ -393,6 +395,24 @@ lc_sqlite_database_test_set_connection_lock(gboolean enabled)
     g_atomic_int_set(&sqlite_lock_enabled, enabled ? 1 : 0);
 }
 
+gboolean
+lc_sqlite_database_test_secure_delete(LcSqliteDatabase *self)
+{
+    sqlite3_stmt *stmt = NULL;
+    gint value = 0;
+
+    g_return_val_if_fail(LC_IS_SQLITE_DATABASE(self), FALSE);
+    if (self->db == NULL)
+        return FALSE;
+    if (sqlite3_prepare_v2(self->db, "PRAGMA secure_delete;",
+                           -1, &stmt, NULL) != SQLITE_OK)
+        return FALSE;
+    if (sqlite3_step(stmt) == SQLITE_ROW)
+        value = sqlite3_column_int(stmt, 0);
+    sqlite3_finalize(stmt);
+    return value != 0;
+}
+
 #endif /* __GI_SCANNER__ */
 
 
@@ -433,6 +453,53 @@ bind_text_or_null(sqlite3_stmt *stmt, gint idx, const gchar *value)
 /* Interface implementation: lifecycle                                */
 /* ================================================================= */
 
+/* The database holds whole messages.  0600 before SQLite creates the
+ * WAL and shared-memory files, which copy the database file's mode.
+ * A failure is logged and the open continues: a mode we could not
+ * narrow is still a database the caller asked to open. */
+static void
+sqlite_prepare_private_file(const gchar *path)
+{
+    gint fd;
+
+    if (path == NULL || g_strcmp0(path, ":memory:") == 0)
+        return;
+
+    fd = lc_guarded_open(path, O_CREAT | O_RDWR, 0600);
+    if (fd < 0) {
+        g_warning("Failed to create '%s' mode 0600: %s",
+                  path, g_strerror(errno));
+        return;
+    }
+    if (fchmod(fd, 0600) != 0)
+        g_warning("Failed to set mode 0600 on '%s': %s",
+                  path, g_strerror(errno));
+    close(fd);
+}
+
+/* An existing file libreclaw owns.  ENOENT is the journal that WAL
+ * has not created yet. */
+static void
+sqlite_narrow_file(const gchar *path)
+{
+    gint fd;
+
+    if (path == NULL || path[0] == '\0')
+        return;
+
+    fd = lc_guarded_open(path, O_RDWR, 0);
+    if (fd < 0) {
+        if (errno != ENOENT)
+            g_warning("Failed to narrow '%s' to mode 0600: %s",
+                      path, g_strerror(errno));
+        return;
+    }
+    if (fchmod(fd, 0600) != 0)
+        g_warning("Failed to narrow '%s' to mode 0600: %s",
+                  path, g_strerror(errno));
+    close(fd);
+}
+
 static gboolean sqlite_add_column(sqlite3      *db,
                                   const gchar  *table,
                                   const gchar  *column,
@@ -452,6 +519,8 @@ sqlite_open(LcDatabase *base, const gchar *path, GError **error)
     gint              rc;
     gchar            *errmsg = NULL;
     g_autofree gchar *name = NULL;
+    g_autofree gchar *wal = NULL;
+    g_autofree gchar *shm = NULL;
     gboolean          guarded = FALSE;
 
     if (self->db != NULL) {
@@ -474,6 +543,8 @@ sqlite_open(LcDatabase *base, const gchar *path, GError **error)
                         path, g_strerror(errno));
             return FALSE;
         }
+        /* Before SQLite opens it, so -wal and -shm copy 0600. */
+        sqlite_prepare_private_file(path);
     }
     rc = sqlite3_open_v2(name != NULL ? name : path, &self->db,
                          SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE |
@@ -497,6 +568,21 @@ sqlite_open(LcDatabase *base, const gchar *path, GError **error)
     if (rc != SQLITE_OK) {
         g_warning("Failed to set WAL mode: %s", errmsg);
         sqlite3_free(errmsg);
+        errmsg = NULL;
+    }
+
+    /*
+     * The directory stays 0755.  The daemon writes beside this file,
+     * and a container whose uid is mapped cannot traverse a 0700
+     * directory it does not own.  The files themselves are 0600.
+     * A journal SQLite has not created yet is ENOENT.
+     */
+    if (g_strcmp0(path, ":memory:") != 0) {
+        wal = g_strconcat(path, "-wal", NULL);
+        shm = g_strconcat(path, "-shm", NULL);
+        sqlite_narrow_file(path);
+        sqlite_narrow_file(wal);
+        sqlite_narrow_file(shm);
     }
 
     /* NORMAL sync is safe with WAL (no fdatasync per frame write) */
@@ -504,6 +590,15 @@ sqlite_open(LcDatabase *base, const gchar *path, GError **error)
     if (rc != SQLITE_OK) {
         g_warning("Failed to set synchronous=NORMAL: %s", errmsg);
         sqlite3_free(errmsg);
+        errmsg = NULL;
+    }
+
+    /* Per connection.  Not stored in the file.  Deleted pages are overwritten. */
+    rc = sqlite3_exec(self->db, "PRAGMA secure_delete=ON;", NULL, NULL, &errmsg);
+    if (rc != SQLITE_OK) {
+        g_warning("Failed to set secure_delete: %s", errmsg);
+        sqlite3_free(errmsg);
+        errmsg = NULL;
     }
 
     /* Create schema */
