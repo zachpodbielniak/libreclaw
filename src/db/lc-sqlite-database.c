@@ -651,7 +651,11 @@ sqlite_open(LcDatabase *base, const gchar *path, GError **error)
          * Before the file is created.  An existing file is not new,
          * even when its messages table is empty.
          */
-        self->created = !lc_guarded_exists(path);
+        {
+            struct stat st;
+
+            self->created = lstat(name, &st) != 0;
+        }
         /* Before sqlite3_open_v2(), so new -wal and -shm copy 0600. */
         sqlite_modes_before_open(name, path, self->created);
     } else {
@@ -1416,14 +1420,15 @@ sqlite_bind_flag(sqlite3_stmt *stmt, gint idx, gint flag)
 static gint
 sqlite_flag_01(sqlite3_stmt *stmt, gint idx)
 {
-    int value;
+    sqlite3_int64 value;
 
     if (sqlite3_column_type(stmt, idx) != SQLITE_INTEGER)
         return -1;
-    value = sqlite3_column_int(stmt, idx);
+    /* All 64 bits: the low 32 of 1 << 32 are a 0 that nobody stored. */
+    value = sqlite3_column_int64(stmt, idx);
     if (value != 0 && value != 1)
         return -1;
-    return value;
+    return (gint)value;
 }
 
 /* NULL stays unknown.  An empty string is a fact that is absent. */
@@ -1708,23 +1713,44 @@ sqlite_mark_message_started(
     return TRUE;
 }
 
+/* See LC_DB_MESSAGE_ROWS_MAX.  Bytes, not characters. */
+#define BOUNDED(col, max) \
+    "CASE WHEN length(CAST(" col " AS BLOB)) > " max \
+    " THEN hex(zeroblob(" max " / 2 + 1)) ELSE " col " END"
+
 static GPtrArray *
 sqlite_load_messages(LcDatabase *base, GError **error)
 {
     LcSqliteDatabase *self = LC_SQLITE_DATABASE(base);
     sqlite3_stmt     *stmt = NULL;
     GPtrArray        *rows;
+    gsize             kept_bytes = 0;
+    guint             left_out = 0;
+    guint             seen = 0;
     gint              rc;
 
     g_return_val_if_fail(self->db != NULL, NULL);
 
     rc = sqlite3_prepare_v2(self->db,
-        "SELECT id, session_key, ai_session_id, channel, room, "
-        "       sender, body_preview, received_at, "
-        "       body, body_kept, turn_started, "
-        "       relayed, message_id, thread_id, task_id, task_cgroup, "
-        "       session_dir, turn_facts "
-        "FROM messages ORDER BY received_at ASC",
+        "SELECT CASE WHEN length(CAST(id AS BLOB)) <= "
+        LC_DB_MESSAGE_ID_READ " THEN id END, "
+        BOUNDED("session_key", LC_DB_MESSAGE_WORD_READ) ", "
+        BOUNDED("ai_session_id", LC_DB_MESSAGE_WORD_READ) ", "
+        BOUNDED("channel", LC_DB_MESSAGE_WORD_READ) ", "
+        BOUNDED("room", LC_DB_MESSAGE_WORD_READ) ", "
+        BOUNDED("sender", LC_DB_MESSAGE_WORD_READ) ", "
+        BOUNDED("body_preview", LC_DB_MESSAGE_BODY_READ) ", "
+        "received_at, "
+        BOUNDED("body", LC_DB_MESSAGE_BODY_READ) ", "
+        "body_kept, turn_started, relayed, "
+        BOUNDED("message_id", LC_DB_MESSAGE_WORD_READ) ", "
+        BOUNDED("thread_id", LC_DB_MESSAGE_WORD_READ) ", "
+        BOUNDED("task_id", LC_DB_MESSAGE_WORD_READ) ", "
+        BOUNDED("task_cgroup", LC_DB_MESSAGE_PATH_READ) ", "
+        BOUNDED("session_dir", LC_DB_MESSAGE_PATH_READ) ", "
+        "turn_facts "
+        "FROM messages ORDER BY received_at ASC "
+        "LIMIT " LC_DB_MESSAGE_ROWS_LIMIT,
         -1, &stmt, NULL);
     if (rc != SQLITE_OK) {
         set_sqlite_error(error, self->db, "load_messages prepare");
@@ -1737,6 +1763,12 @@ sqlite_load_messages(LcDatabase *base, GError **error)
     while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
         LcDbMessage *row;
         gint kept;
+
+        if (++seen > LC_DB_MESSAGE_ROWS_MAX ||
+            sqlite3_column_type(stmt, 0) == SQLITE_NULL) {
+            left_out++;
+            continue;
+        }
 
         row = lc_db_message_new(
             (const gchar *)sqlite3_column_text(stmt, 0),
@@ -1768,6 +1800,9 @@ sqlite_load_messages(LcDatabase *base, GError **error)
             body = (const gchar *)sqlite3_column_text(stmt, 8);
             if (body == NULL)
                 row->body_kept = 0;
+            else if ((kept_bytes += strlen(body)) >
+                     LC_MESSAGE_TRACKER_KEPT_MAX)
+                row->body_kept = -1;
             else
                 row->body = g_strdup(body);
         }
@@ -1775,6 +1810,10 @@ sqlite_load_messages(LcDatabase *base, GError **error)
     }
 
     sqlite3_finalize(stmt);
+    if (left_out > 0)
+        g_warning("Tracked messages: some rows were not read: the table has "
+                  "more than %d, or an id is too long",
+                  LC_DB_MESSAGE_ROWS_MAX);
 
     if (rc != SQLITE_DONE) {
         set_sqlite_error(error, self->db, "load_messages step");

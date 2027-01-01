@@ -502,8 +502,6 @@ pg_restate_token_usage_totals(PGconn *conn, GError **error)
     if (has)
         return TRUE;
 
-    if (!pg_exec_expect(conn, "BEGIN", 0, NULL, PGRES_COMMAND_OK, NULL))
-        goto fail;
     if (!pg_exec_expect(conn,
             "LOCK TABLE token_usage IN ACCESS EXCLUSIVE MODE",
             0, NULL, PGRES_COMMAND_OK, NULL))
@@ -511,7 +509,7 @@ pg_restate_token_usage_totals(PGconn *conn, GError **error)
     if (!pg_token_usage_has_totals(conn, &has))
         goto fail;
     if (has)
-        goto commit;
+        return TRUE;
 
     if (!pg_exec_expect(conn,
             "ALTER TABLE token_usage ADD COLUMN provider_session TEXT, "
@@ -589,17 +587,11 @@ pg_restate_token_usage_totals(PGconn *conn, GError **error)
             goto fail;
     }
 
-commit:
-    if (!pg_exec_expect(conn, "COMMIT", 0, NULL, PGRES_COMMAND_OK, NULL))
-        goto fail;
-
     return TRUE;
 
 fail:
-    set_pg_error(error, conn, "restate token usage");
-    res = PQexec(conn, "ROLLBACK");
-    PQclear(res);
-    return FALSE;
+    /* The caller drops the connection, and its transaction with it. */
+    return set_pg_error(error, conn, "restate token usage");
 }
 
 /* ================================================================= */
@@ -1557,24 +1549,44 @@ pg_flag_01(PGresult *res, gint row, gint col)
     return -1;
 }
 
+/* See LC_DB_MESSAGE_ROWS_MAX.  Bytes, not characters. */
+#define BOUNDED(col, max) \
+    "CASE WHEN octet_length(" col ") > " max \
+    " THEN repeat('0', " max " + 1) ELSE " col " END"
+
 static GPtrArray *
 postgres_load_messages(LcDatabase *base, GError **error)
 {
     LcPostgresDatabase *self = LC_POSTGRES_DATABASE(base);
     PGresult           *res;
     GPtrArray          *rows;
+    gsize               kept_bytes = 0;
+    guint               left_out = 0;
     gint                ntuples, ri;
 
     g_return_val_if_fail(self->conn != NULL, NULL);
 
     g_mutex_lock(&self->lock);
     res = pg_exec_params(self,
-        "SELECT id, session_key, ai_session_id, channel, room, "
-        "       sender, body_preview, received_at, "
-        "       body, body_kept, turn_started, "
-        "       relayed, message_id, thread_id, task_id, task_cgroup, "
-        "       session_dir, turn_facts "
-        "FROM messages ORDER BY received_at ASC",
+        "SELECT CASE WHEN octet_length(id) <= "
+        LC_DB_MESSAGE_ID_READ " THEN id END, "
+        BOUNDED("session_key", LC_DB_MESSAGE_WORD_READ) ", "
+        BOUNDED("ai_session_id", LC_DB_MESSAGE_WORD_READ) ", "
+        BOUNDED("channel", LC_DB_MESSAGE_WORD_READ) ", "
+        BOUNDED("room", LC_DB_MESSAGE_WORD_READ) ", "
+        BOUNDED("sender", LC_DB_MESSAGE_WORD_READ) ", "
+        BOUNDED("body_preview", LC_DB_MESSAGE_BODY_READ) ", "
+        "received_at, "
+        BOUNDED("body", LC_DB_MESSAGE_BODY_READ) ", "
+        "body_kept, turn_started, relayed, "
+        BOUNDED("message_id", LC_DB_MESSAGE_WORD_READ) ", "
+        BOUNDED("thread_id", LC_DB_MESSAGE_WORD_READ) ", "
+        BOUNDED("task_id", LC_DB_MESSAGE_WORD_READ) ", "
+        BOUNDED("task_cgroup", LC_DB_MESSAGE_PATH_READ) ", "
+        BOUNDED("session_dir", LC_DB_MESSAGE_PATH_READ) ", "
+        "turn_facts "
+        "FROM messages ORDER BY received_at ASC "
+        "LIMIT " LC_DB_MESSAGE_ROWS_LIMIT,
         0, NULL, NULL, NULL, NULL, 0);
 
     if (PQresultStatus(res) != PGRES_TUPLES_OK) {
@@ -1591,6 +1603,11 @@ postgres_load_messages(LcDatabase *base, GError **error)
     for (ri = 0; ri < ntuples; ri++) {
         LcDbMessage *row;
         gint kept;
+
+        if (ri >= LC_DB_MESSAGE_ROWS_MAX || PQgetisnull(res, ri, 0)) {
+            left_out++;
+            continue;
+        }
 
         row = lc_db_message_new(
             pg_getval(res, ri, 0),
@@ -1622,6 +1639,9 @@ postgres_load_messages(LcDatabase *base, GError **error)
             body = pg_getval(res, ri, 8);
             if (body == NULL)
                 row->body_kept = 0;
+            else if ((kept_bytes += strlen(body)) >
+                     LC_MESSAGE_TRACKER_KEPT_MAX)
+                row->body_kept = -1;
             else
                 row->body = g_strdup(body);
         }
@@ -1630,6 +1650,10 @@ postgres_load_messages(LcDatabase *base, GError **error)
 
     PQclear(res);
     g_mutex_unlock(&self->lock);
+    if (left_out > 0)
+        g_warning("Tracked messages: some rows were not read: the table has "
+                  "more than %d, or an id is too long",
+                  LC_DB_MESSAGE_ROWS_MAX);
     return rows;
 }
 

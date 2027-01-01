@@ -35,6 +35,25 @@ void lc_db_token_usage_restate_totals(GPtrArray  *rows,
 G_GNUC_INTERNAL
 gchar *lc_stored_session_id(const gchar *what, const gchar *id);
 
+/*
+ * What of the messages table is read at all.  The tracker's own limits
+ * come after the row is in memory, and the load is on the caller's thread,
+ * so a store somebody else wrote could hold the process for seconds.  A
+ * text past its limit is replaced in the query by one just as unusable: it
+ * is longer than the limit too, so the tracker takes the row as unknown.  An id
+ * past LC_DB_MESSAGE_ID_READ comes back NULL, and the row is left out: a
+ * shortened id would name no row that could be removed again.
+ *
+ * Strings, because they are words of a query.  They follow the tracker's
+ * limits; test-message-tracker's load-bounds fails when they do not.
+ */
+#define LC_DB_MESSAGE_ROWS_MAX   10000
+#define LC_DB_MESSAGE_ROWS_LIMIT "10001"
+#define LC_DB_MESSAGE_ID_READ    "4096"
+#define LC_DB_MESSAGE_WORD_READ  "1024"
+#define LC_DB_MESSAGE_PATH_READ  "4095"
+#define LC_DB_MESSAGE_BODY_READ  "65536"
+
 G_END_DECLS
 
 #endif

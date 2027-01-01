@@ -2747,6 +2747,23 @@ test_tracker_flag_not_integer(void)
     g_assert_no_error(error);
     g_assert_true(ret);
 
+    /* 1 << 32 is not a 0, and a relayed message is not a person's. */
+    ret = lc_database_exec(LC_DATABASE(sqlite_db),
+        "UPDATE messages SET relayed = 4294967296, "
+        "turn_started = 4294967297", &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+    loaded = reload_tracked(LC_DATABASE(sqlite_db));
+    msg = only_tracked(loaded);
+    g_assert_cmpint(lc_tracked_message_get_relayed(msg), ==, 1);
+    g_assert_cmpint(lc_tracked_message_get_turn_started(msg), ==, -1);
+    lc_tracked_message_free((LcTrackedMessage *)msg);
+    g_object_unref(loaded);
+    ret = lc_database_exec(LC_DATABASE(sqlite_db),
+        "UPDATE messages SET relayed = 'yes', turn_started = 2", &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+
     loaded = reload_tracked(LC_DATABASE(sqlite_db));
     msg = only_tracked(loaded);
     g_assert_cmpint(lc_tracked_message_get_turn_facts(msg), ==, 1);
@@ -2981,6 +2998,62 @@ test_tracker_load_bounds(void)
     g_object_unref(sqlite_db);
     g_unlink(db_path);
     g_rmdir(dir);
+}
+
+/*
+ * test_tracker_load_rows:
+ *
+ * What is read has a bound as well: so many rows, and so many bytes of
+ * bodies.  The rest stays in the table, and one warning says so.
+ */
+static void
+test_tracker_load_rows(void)
+{
+    g_autoptr(GError) error = NULL;
+    g_autoptr(LcSqliteDatabase) db = lc_sqlite_database_new();
+    g_autoptr(GPtrArray) rows = NULL;
+    guint kept = 0;
+    guint i;
+
+    g_assert_true(lc_database_open(LC_DATABASE(db), ":memory:", &error));
+    g_assert_no_error(error);
+    g_assert_true(lc_database_exec(LC_DATABASE(db),
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n "
+        "WHERE i < 300) INSERT INTO messages (id, session_key, channel, "
+        "room, sender, body_preview, received_at, body, body_kept) "
+        "SELECT 'm' || i, 'k', 'c', 'r', 's', 'p', i, "
+        "hex(zeroblob(32768)), 1 FROM n", &error));
+    g_assert_no_error(error);
+    rows = lc_database_load_messages(LC_DATABASE(db), &error);
+    g_assert_no_error(error);
+    g_assert_cmpuint(rows->len, ==, 300);
+    for (i = 0; i < rows->len; i++) {
+        LcDbMessage *row = g_ptr_array_index(rows, i);
+
+        if (row->body != NULL)
+            kept++;
+        else
+            g_assert_cmpint(row->body_kept, ==, -1);
+    }
+    g_assert_cmpuint(kept, ==, LC_MESSAGE_TRACKER_KEPT_MAX / 65536);
+    g_clear_pointer(&rows, g_ptr_array_unref);
+
+    g_assert_true(lc_database_exec(LC_DATABASE(db),
+        "WITH RECURSIVE n(i) AS (SELECT 301 UNION ALL SELECT i + 1 FROM n "
+        "WHERE i < 10500) INSERT INTO messages (id, session_key, channel, "
+        "room, sender, body_preview, received_at) "
+        "SELECT 'm' || i, 'k', 'c', 'r', 's', 'p', i FROM n", &error));
+    g_assert_no_error(error);
+    g_assert_true(lc_database_exec(LC_DATABASE(db),
+        "UPDATE messages SET id = hex(zeroblob(3000)) WHERE id = 'm1'",
+        &error));
+    g_assert_no_error(error);
+    g_test_expect_message("LibreClaw", G_LOG_LEVEL_WARNING,
+                          "Tracked messages: some rows were not read*");
+    rows = lc_database_load_messages(LC_DATABASE(db), &error);
+    g_test_assert_expected_messages();
+    g_assert_no_error(error);
+    g_assert_cmpuint(rows->len, ==, 9999);
 }
 
 static void
@@ -3361,6 +3434,7 @@ main(int argc, char *argv[])
                     test_tracker_flag_not_integer);
     g_test_add_func("/message-tracker/load-bounds",
                     test_tracker_load_bounds);
+    g_test_add_func("/message-tracker/load-rows", test_tracker_load_rows);
     g_test_add_func("/message-tracker/owned-copies",
                     test_tracker_owned_copies);
     g_test_add_func("/message-tracker/postgres",
