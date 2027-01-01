@@ -670,6 +670,15 @@ static void on_resume_message_finish(GObject      *source,
                                      GAsyncResult *result,
                                      gpointer      user_data);
 
+static TurnChoice *turn_choice_new(LcApp                  *self,
+                                   const LcInboundMessage *msg,
+                                   gboolean                no_routing,
+                                   const gchar            *model,
+                                   const gchar            *effort);
+static void turn_choice_apply(LcApp      *self,
+                              LcSession  *session,
+                              TurnChoice *choice);
+
 static void on_config_reloaded(LcConfig *config, gpointer user_data);
 static void app_guard_agent_dirs(LcApp *self);
 static gboolean apply_provider_to_session(LcApp       *self,
@@ -1255,11 +1264,12 @@ handle_subagent_command(
  * Context for resuming an in-flight message after restart.
  */
 typedef struct {
-    GWeakRef  app_ref;
-    gchar    *tracked_message_id;
-    gchar    *channel_id;
-    gchar    *room_id;
-    gchar    *ai_session_id;  /* the conversation to resume, nullable */
+    GWeakRef          app_ref;
+    gchar            *tracked_message_id;
+    gchar            *channel_id;
+    gchar            *room_id;
+    gchar            *ai_session_id;  /* the conversation to resume, nullable */
+    LcInboundMessage *message;        /* the restored message, or NULL */
 } ResumeData;
 
 static ResumeData *
@@ -1291,6 +1301,8 @@ resume_data_free(ResumeData *data)
     g_free(data->channel_id);
     g_free(data->room_id);
     g_free(data->ai_session_id);
+    if (data->message != NULL)
+        lc_inbound_message_free(data->message);
     g_slice_free(ResumeData, data);
 }
 
@@ -1366,7 +1378,10 @@ session_put_baseline(LcApp *self, LcSession *session)
     lc_session_settle_restored(session);
 }
 
-/* The conversation a resumed turn continues, for --resume */
+/* The conversation a resumed turn continues, for --resume.
+ * The room's model, routing and effort go on the same way a live
+ * message's do.  model and effort are NULL: a restored text is not
+ * an $OVERRIDE. */
 static void
 resume_prepare(LcSession *session, gpointer user_data)
 {
@@ -1376,6 +1391,13 @@ resume_prepare(LcSession *session, gpointer user_data)
     /* The agent's own backend: a session is made on Claude Code. */
     if (self != NULL)
         session_put_baseline(self, session);
+    if (self != NULL && data->message != NULL) {
+        TurnChoice *choice;
+
+        choice = turn_choice_new(self, data->message, FALSE, NULL, NULL);
+        turn_choice_apply(self, session, choice);
+        turn_choice_free(choice);
+    }
     lc_session_resume_ai_session_id(session, data->ai_session_id);
 }
 
@@ -7378,6 +7400,9 @@ on_channels_connected(
             /* Restored by resume_prepare() for --resume, when there is one. */
             if (msg_ai_session_id != NULL && *msg_ai_session_id != '\0')
                 rdata->ai_session_id = g_strdup(msg_ai_session_id);
+            /* The room's choice is read from this message when the turn
+             * starts.  The one handed to the manager is freed below. */
+            rdata->message = lc_inbound_message_copy(resume_msg);
 
             g_info("Resume '%s': sending %s to session '%s'",
                    msg_id,
@@ -8806,28 +8831,19 @@ turn_choice_new(
 }
 
 /*
- * The session is about to run the message of @user_data (its
- * #MessageHandlerData): its choice goes on the session, over what the
- * turn before it left there.
+ * Puts @choice on @session, over the baseline the caller just set.
+ * What !swap_model chose is applied first: the baseline is put back on
+ * every turn, and used to undo the swap on the very next one.  A
+ * per-room model, $OVERRIDE and smart routing still win, in that order.
  */
 static void
-on_turn_prepare(LcSession *session, gpointer user_data)
+turn_choice_apply(LcApp *self, LcSession *session, TurnChoice *choice)
 {
-    MessageHandlerData *data = user_data;
-    TurnChoice *choice = data->choice;
-    g_autoptr(LcApp) self = g_weak_ref_get(&data->app);
     guint i;
 
-    if (self == NULL || choice == NULL)
+    if (self == NULL || session == NULL || choice == NULL)
         return;
 
-    session_put_baseline(self, session);
-
-    /*
-     * Then what !swap_model chose for this session: the baseline is put
-     * back on every turn, and used to undo the swap on the very next
-     * one.  A per-room model, $OVERRIDE and smart routing still win.
-     */
     apply_provider_to_session(self, session,
                               lc_session_get_chosen_model(session));
 
@@ -8846,6 +8862,24 @@ on_turn_prepare(LcSession *session, gpointer user_data)
 
     /* None as well, or one message's effort would stay for the rest */
     lc_session_set_effort_level(session, choice->effort);
+}
+
+/*
+ * The session is about to run the message of @user_data (its
+ * #MessageHandlerData): its choice goes on the session, over what the
+ * turn before it left there.
+ */
+static void
+on_turn_prepare(LcSession *session, gpointer user_data)
+{
+    MessageHandlerData *data = user_data;
+    g_autoptr(LcApp) self = g_weak_ref_get(&data->app);
+
+    if (self == NULL || data->choice == NULL)
+        return;
+
+    session_put_baseline(self, session);
+    turn_choice_apply(self, session, data->choice);
 }
 
 /*

@@ -1670,6 +1670,74 @@ file_contains_sent_preview(TestSinkChannel *sink)
 	return FALSE;
 }
 
+/*
+ * Records the CLI's arguments, then the prompt, as one finished file.
+ * A reader that sees argv-N sees the whole invocation.
+ */
+#define ARGV_CLI \
+	"#!/bin/sh\n" \
+	"d=$(dirname \"$0\")\n" \
+	"n=0\n" \
+	"while [ -e \"$d/argv-$n\" ]; do n=$((n+1)); done\n" \
+	"{\n" \
+	"printf 'argv:\\n'\n" \
+	"for a in \"$@\"; do printf '%s\\n' \"$a\"; done\n" \
+	"printf 'prompt:\\n'\n" \
+	"cat\n" \
+	"printf 'done\\n'\n" \
+	"} > \"$d/argv-$n.tmp\"\n" \
+	"mv \"$d/argv-$n.tmp\" \"$d/argv-$n\"\n" \
+	"echo '{\"type\":\"result\",\"subtype\":\"success\"," \
+	"\"is_error\":false,\"result\":\"done\",\"session_id\":\"s-1\"," \
+	"\"total_cost_usd\":0.01," \
+	"\"usage\":{\"input_tokens\":10,\"output_tokens\":5}}'\n"
+
+/*
+ * A restored message takes its room's model, routing and effort.  The
+ * room is pinned to opus and the text names an $OVERRIDE, and routing
+ * sends every tier to haiku at high effort: that is what the CLI gets.
+ */
+static void
+test_resume_room_choice(void)
+{
+	AppFx fx = { NULL, NULL, NULL };
+	gchar *argv;
+
+	extra_config =
+		"channels:\n"
+		"  matrix:\n"
+		"    rooms:\n"
+		"      - room_id: room\n"
+		"        model: opus\n"
+		"        routing_profile: auto\n"
+		"        effort_level: high\n"
+		"  sink:\n"
+		"    track_messages: true\n"
+		"routing:\n"
+		"  enabled: true\n"
+		"  default_profile: auto\n"
+		"  profiles:\n"
+		"    auto:\n"
+		"      simple: haiku\n"
+		"      moderate: haiku\n"
+		"      complex: haiku\n"
+		"      reasoning: haiku\n";
+	claude_script = ARGV_CLI;
+	app_fx_make(&fx, TRUE);
+	seed_tracked(&fx, NULL,
+	             "ROOM-CHOICE-body $OVERRIDE(model=opus,effort=low)");
+	argv = g_build_filename(fx.dir, "argv-0", NULL);
+	start_made(&fx);
+	run_until(file_is_there, argv);
+	g_assert_true(file_contains(argv, "ROOM-CHOICE-body"));
+	g_assert_true(file_contains(argv, "--model\nhaiku\n"));
+	g_assert_true(file_contains(argv, "--effort\nhigh\n"));
+	g_assert_false(file_contains(argv, "--model\nsonnet\n"));
+	g_assert_false(file_contains(argv, "--model\nopus\n"));
+	g_free(argv);
+	app_fx_remove(&fx);
+}
+
 /* A message whose turn never started is given to the CLI as itself. */
 static void
 test_resume_not_started(void)
@@ -2524,6 +2592,8 @@ main(int argc, char *argv[])
 	                     GINT_TO_POINTER(TRUE), test_stop_keeps_tracked);
 	g_test_add_func("/app/embedded/stop-keeps-resumed-message",
 	                test_stop_keeps_resumed);
+	g_test_add_func("/app/embedded/resume-room-choice",
+	                test_resume_room_choice);
 	g_test_add_func("/app/embedded/resume-not-started",
 	                test_resume_not_started);
 	g_test_add_func("/app/embedded/resume-started-and-waiting",
