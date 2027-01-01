@@ -1361,6 +1361,7 @@ lc_session_manager_get_waiting(LcSessionManager *self)
  */
 typedef struct {
     LcInboundMessage     *message;
+    GCancellable         *cancellable;
     LcSessionPrepareFunc  prepare;
     LcSessionRefusedFunc  refused;
     GAsyncReadyCallback   callback;
@@ -1397,11 +1398,12 @@ static void
 pending_run(
     LcSession            *session,
     LcInboundMessage     *message,
+    GCancellable         *cancellable,
     LcSessionPrepareFunc  prepare,
     GAsyncReadyCallback   callback,
     gpointer              user_data
 ){
-    lc_session_process_message_prepared(session, message, NULL,
+    lc_session_process_message_prepared(session, message, cancellable,
                                         prepare, callback, user_data);
 }
 
@@ -1422,7 +1424,8 @@ on_pending_turn_ready(
 
     /* Ownership moves to the callback, so the destroy notify skips it */
     data = g_steal_pointer(&p->user_data);
-    pending_run(session, p->message, p->prepare, p->callback, data);
+    pending_run(session, p->message, p->cancellable, p->prepare,
+                p->callback, data);
 }
 
 static void
@@ -1465,6 +1468,7 @@ lc_pending_turn_free(LcPendingTurn *p)
     }
 
     lc_inbound_message_free(p->message);
+    g_clear_object(&p->cancellable);
     g_slice_free(LcPendingTurn, p);
 }
 
@@ -1480,6 +1484,7 @@ lc_session_manager_process_when_free(
     LcSessionManager      *self,
     const gchar           *session_key,
     LcInboundMessage      *message,
+    GCancellable          *cancellable,
     LcSessionPrepareFunc   prepare,
     LcSessionRefusedFunc   refused,
     GAsyncReadyCallback    callback,
@@ -1497,7 +1502,8 @@ lc_session_manager_process_when_free(
     /* The same ordering rule a channel message follows */
     session = lc_session_manager_get_for_message(self, session_key);
     if (session != NULL) {
-        pending_run(session, message, prepare, callback, user_data);
+        pending_run(session, message, cancellable, prepare, callback,
+                    user_data);
         return;
     }
 
@@ -1516,6 +1522,7 @@ lc_session_manager_process_when_free(
 
     p = g_slice_new0(LcPendingTurn);
     p->message   = lc_inbound_message_copy(message);
+    p->cancellable = cancellable != NULL ? g_object_ref(cancellable) : NULL;
     p->prepare   = prepare;
     p->refused   = refused;
     p->callback  = callback;

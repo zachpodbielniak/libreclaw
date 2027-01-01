@@ -4318,7 +4318,7 @@ test_session_manager_cap_busy_cron_waits(void)
 
     cron = lc_inbound_message_new("cron", "cron", "Cron Job", NULL, NULL,
                                   "nightly report", 0);
-    lc_session_manager_process_when_free(mgr, "cron::nightly", cron,
+    lc_session_manager_process_when_free(mgr, "cron::nightly", cron, NULL,
                                          on_cap_prepare, on_cap_refused,
                                          on_cap_finish, &c,
                                          on_cap_destroy);
@@ -4376,7 +4376,7 @@ test_session_manager_cap_busy_refused_is_told(void)
 
     hook = lc_inbound_message_new("webhook", "webhook", "deploy", NULL,
                                   NULL, "a deploy finished", 0);
-    lc_session_manager_process_when_free(mgr, "webhook::deploy", hook,
+    lc_session_manager_process_when_free(mgr, "webhook::deploy", hook, NULL,
                                          on_cap_prepare, on_cap_refused,
                                          on_cap_finish, &c,
                                          on_cap_destroy);
@@ -4426,7 +4426,7 @@ test_session_manager_cap_idle_makes_room_for_resume(void)
 
     resume = lc_inbound_message_new("test", "resume", "Resume", "!r:x",
                                     NULL, "continue", 0);
-    lc_session_manager_process_when_free(mgr, "room-r", resume,
+    lc_session_manager_process_when_free(mgr, "room-r", resume, NULL,
                                          on_cap_prepare, on_cap_refused,
                                          on_cap_finish, &c,
                                          on_cap_destroy);

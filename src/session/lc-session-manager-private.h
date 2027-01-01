@@ -130,6 +130,7 @@ typedef void (*LcSessionPrepareFunc)(LcSession *session,
  * @self: an #LcSessionManager
  * @session_key: the session the message is for
  * @message: (transfer none): the message; copied if it has to wait
+ * @cancellable: (nullable): the turn's cancellable, or %NULL
  * @prepare: (nullable): adjusts the session before the message runs
  * @refused: (nullable): told when the message will never run
  * @callback: finishes lc_session_process_message_async()
@@ -157,6 +158,7 @@ lc_session_manager_process_when_free(
     LcSessionManager      *self,
     const gchar           *session_key,
     LcInboundMessage      *message,
+    GCancellable          *cancellable,
     LcSessionPrepareFunc   prepare,
     LcSessionRefusedFunc   refused,
     GAsyncReadyCallback    callback,

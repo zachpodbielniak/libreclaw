@@ -1269,7 +1269,9 @@ typedef struct {
     gchar            *channel_id;
     gchar            *room_id;
     gchar            *ai_session_id;  /* the conversation to resume, nullable */
+    gchar            *session_key;    /* where !stop finds the cancellable */
     LcInboundMessage *message;        /* the restored message, or NULL */
+    GCancellable     *cancellable;    /* this restored turn; owned */
 } ResumeData;
 
 static ResumeData *
@@ -1290,19 +1292,73 @@ resume_data_new(
     return data;
 }
 
+/* Files @cancellable under @session_key, oldest first.  The table holds
+ * its own ref.  A second drop of the same one is a no-op. */
+static void
+session_cancellable_file(
+    LcApp        *app,
+    const gchar  *session_key,
+    GCancellable *cancellable
+){
+    GPtrArray *pending;
+
+    if (app == NULL || session_key == NULL || cancellable == NULL)
+        return;
+    if (app->session_cancellables == NULL)
+        return;
+
+    pending = g_hash_table_lookup(app->session_cancellables, session_key);
+    if (pending == NULL) {
+        pending = g_ptr_array_new_with_free_func(g_object_unref);
+        g_hash_table_insert(app->session_cancellables,
+                            g_strdup(session_key), pending);
+    }
+    g_ptr_array_add(pending, g_object_ref(cancellable));
+}
+
+static void
+session_cancellable_drop(
+    LcApp        *app,
+    const gchar  *session_key,
+    GCancellable *cancellable
+){
+    GPtrArray *pending;
+
+    if (app == NULL || session_key == NULL || cancellable == NULL)
+        return;
+    if (app->session_cancellables == NULL)
+        return;
+
+    pending = g_hash_table_lookup(app->session_cancellables, session_key);
+    if (pending == NULL)
+        return;
+
+    g_ptr_array_remove(pending, cancellable);
+    if (pending->len == 0)
+        g_hash_table_remove(app->session_cancellables, session_key);
+}
+
 static void
 resume_data_free(ResumeData *data)
 {
+    g_autoptr(LcApp) app = NULL;
+
     if (data == NULL)
         return;
+
+    /* A refused wait never finishes, and must not keep the slot. */
+    app = (LcApp *)g_weak_ref_get(&data->app_ref);
+    session_cancellable_drop(app, data->session_key, data->cancellable);
 
     g_weak_ref_clear(&data->app_ref);
     g_free(data->tracked_message_id);
     g_free(data->channel_id);
     g_free(data->room_id);
     g_free(data->ai_session_id);
+    g_free(data->session_key);
     if (data->message != NULL)
         lc_inbound_message_free(data->message);
+    g_clear_object(&data->cancellable);
     g_slice_free(ResumeData, data);
 }
 
@@ -7403,6 +7459,19 @@ on_channels_connected(
             /* The room's choice is read from this message when the turn
              * starts.  The one handed to the manager is freed below. */
             rdata->message = lc_inbound_message_copy(resume_msg);
+            rdata->session_key = g_strdup(msg_session_key);
+            rdata->cancellable = g_cancellable_new();
+            if (g_strcmp0(msg_channel, "clawtilla") == 0) {
+                g_object_set_data_full(G_OBJECT(rdata->cancellable),
+                    CANCEL_ROOM_KEY, g_strdup(msg_room), g_free);
+                g_object_set_data_full(G_OBJECT(rdata->cancellable),
+                    CANCEL_MESSAGE_KEY,
+                    g_strdup(lc_inbound_message_get_message_id(resume_msg)),
+                    g_free);
+            }
+            /* Before the turn is queued, so !stop finds it while it waits. */
+            session_cancellable_file(self, msg_session_key,
+                                     rdata->cancellable);
 
             g_info("Resume '%s': sending %s to session '%s'",
                    msg_id,
@@ -7416,6 +7485,7 @@ on_channels_connected(
              */
             lc_session_manager_process_when_free(
                 self->session_manager, msg_session_key, resume_msg,
+                rdata->cancellable,
                 resume_prepare, resume_refused,
                 on_resume_message_finish, rdata,
                 (GDestroyNotify)resume_data_free);
@@ -9059,8 +9129,6 @@ dispatch_to_ai_session(
 	 * them to finish removed the other's (VENTURE #888).
 	 */
 	{
-		GPtrArray *pending;
-
 		data->session_key = g_strdup(session_key);
 		data->cancellable = g_cancellable_new();
 		if (g_strcmp0(lc_inbound_message_get_channel_id(final_msg),
@@ -9075,14 +9143,7 @@ dispatch_to_ai_session(
 			    g_free);
 		}
 
-		pending = g_hash_table_lookup(self->session_cancellables,
-		                              session_key);
-		if (pending == NULL) {
-			pending = g_ptr_array_new_with_free_func(g_object_unref);
-			g_hash_table_insert(self->session_cancellables,
-			                    g_strdup(session_key), pending);
-		}
-		g_ptr_array_add(pending, g_object_ref(data->cancellable));
+		session_cancellable_file(self, session_key, data->cancellable);
 
 		lc_session_process_message_prepared(session, final_msg,
 		                                    data->cancellable,
@@ -12542,19 +12603,10 @@ session_cancellable_forget(
     LcApp              *app,
     MessageHandlerData *data
 ){
-    GPtrArray *pending;
-
-    if (data->session_key == NULL || data->cancellable == NULL)
+    if (data == NULL)
         return;
 
-    pending = g_hash_table_lookup(app->session_cancellables,
-                                  data->session_key);
-    if (pending == NULL)
-        return;
-
-    g_ptr_array_remove(pending, data->cancellable);
-    if (pending->len == 0)
-        g_hash_table_remove(app->session_cancellables, data->session_key);
+    session_cancellable_drop(app, data->session_key, data->cancellable);
 }
 
 /*
@@ -13868,7 +13920,7 @@ on_cron_job_triggered(
 
         /* Now, or once a session is free -- never dropped silently */
         lc_session_manager_process_when_free(
-            self->session_manager, session_key, msg,
+            self->session_manager, session_key, msg, NULL,
             cron_ai_prepare, NULL,
             on_cron_ai_finish, data,
             (GDestroyNotify)cron_finish_data_free);
@@ -14400,7 +14452,7 @@ on_webhook_request_received(
 
         /* Now, or once a session is free -- never dropped silently */
         lc_session_manager_process_when_free(
-            self->session_manager, session_key, msg,
+            self->session_manager, session_key, msg, NULL,
             webhook_ai_prepare, NULL,
             on_webhook_ai_finish, data,
             (GDestroyNotify)webhook_finish_data_free);
@@ -14538,7 +14590,7 @@ on_heartbeat_file_read_done(
 
     /* Now, or once a session is free -- never dropped silently */
     lc_session_manager_process_when_free(
-        self->session_manager, "heartbeat::", msg,
+        self->session_manager, "heartbeat::", msg, NULL,
         heartbeat_ai_prepare, NULL,
         on_heartbeat_ai_finish, data,
         (GDestroyNotify)cron_finish_data_free);
@@ -15122,10 +15174,15 @@ on_resume_message_finish(
     if (app == NULL)
         goto out;
 
+    /* Off the list before the turn is judged, so a late !stop does not
+     * find a turn that has already ended.  The object stays: our own
+     * stop and a person's are told apart by the key on it. */
+    session_cancellable_drop(app, data->session_key, data->cancellable);
+
     outbound = lc_session_process_message_finish(session, result, &error);
 
     /* Cut off again, by our own stop: the next run has another go. */
-    if (app_stop_cut_off(app, error, NULL)) {
+    if (app_stop_cut_off(app, error, data->cancellable)) {
         g_clear_error(&error);
         goto out;
     }

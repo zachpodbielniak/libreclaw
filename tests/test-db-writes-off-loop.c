@@ -1738,6 +1738,37 @@ test_resume_room_choice(void)
 	app_fx_remove(&fx);
 }
 
+/*
+ * A person's !stop reaches a restored turn.  The row is done with, the
+ * same as a live turn they stopped.  Our own stop still keeps it: that
+ * is test_stop_keeps_resumed().
+ */
+static void
+test_stop_drops_resumed(void)
+{
+	AppFx fx = { NULL, NULL, NULL };
+	g_autofree gchar *cli = NULL;
+
+	extra_config =
+		"  command_allowed_users:\n    - someone\n"
+		"channels:\n  sink:\n    track_messages: true\n";
+	claude_script = STAYING_CLI;
+	app_fx_make(&fx, TRUE);
+	seed_tracked(&fx, NULL, "STOP-restored-body");
+	cli = g_build_filename(fx.dir, "cli", NULL);
+	start_made(&fx);
+	run_until(file_is_there, cli);
+	say(&fx, "!stop");
+	g_assert_cmpuint(fx.sink->sent->len, ==, 1);
+	g_assert_cmpstr(g_ptr_array_index(fx.sink->sent, 0), ==, "Stopped.");
+	run_for(300);
+	lc_app_stop_embedded(fx.app);
+	run_for(300);
+	g_clear_object(&fx.app);
+	g_assert_cmpuint(messages_left(&fx), ==, 0);
+	app_fx_remove(&fx);
+}
+
 /* A message whose turn never started is given to the CLI as itself. */
 static void
 test_resume_not_started(void)
@@ -2592,6 +2623,8 @@ main(int argc, char *argv[])
 	                     GINT_TO_POINTER(TRUE), test_stop_keeps_tracked);
 	g_test_add_func("/app/embedded/stop-keeps-resumed-message",
 	                test_stop_keeps_resumed);
+	g_test_add_func("/app/embedded/stop-drops-resumed-message",
+	                test_stop_drops_resumed);
 	g_test_add_func("/app/embedded/resume-room-choice",
 	                test_resume_room_choice);
 	g_test_add_func("/app/embedded/resume-not-started",
