@@ -100,6 +100,8 @@ static guint      cancelled;   /* waits that ended with CANCELLED */
 static gboolean   nest_go;
 static guint      nested;      /* park->nest() calls on the stack */
 static guint      deepest;
+static GPtrArray *events;      /* GVariant*: what park->note() was called for */
+static PodModule *late_module; /* asked to block by a wait that was cancelled */
 
 static void
 parked_free(gpointer data)
@@ -126,7 +128,6 @@ park_handle_event(
 	Parked *one;
 
 	(void)handler;
-	(void)event_data;
 	if (params != NULL && g_variant_is_of_type(params, G_VARIANT_TYPE_TUPLE)
 	    && g_variant_n_children(params) > 0)
 		g_variant_get_child(params, 0, "&s", &text);
@@ -135,6 +136,7 @@ park_handle_event(
 		return FALSE;
 	if (strcmp(name, "note") == 0) {
 		g_ptr_array_add(notes, g_strdup(text));
+		g_ptr_array_add(events, g_variant_ref(event_data));
 		return TRUE;
 	}
 	if (strcmp(name, "nest") == 0) {
@@ -154,8 +156,14 @@ park_handle_event(
 	g_ptr_array_add(parked, one);
 	if (pod_pending_wait(pending, result, &error))
 		return TRUE;
-	if (g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
+	if (g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED)) {
 		cancelled++;
+		if (late_module != NULL)
+			g_assert_true(pod_event_handler_handle_event(
+				POD_EVENT_HANDLER(late_module),
+				LC_POD_HANDLER_BLOCK_MESSAGE, event_data,
+				params, NULL));
+	}
 	return FALSE;
 }
 
@@ -459,6 +467,9 @@ fx_init_ex(
 
 	parked = g_ptr_array_new_with_free_func(parked_free);
 	notes = g_ptr_array_new_with_free_func(g_free);
+	events = g_ptr_array_new_with_free_func(
+		(GDestroyNotify)g_variant_unref);
+	late_module = NULL;
 	cancelled = 0;
 	nest_go = FALSE;
 	nested = 0;
@@ -505,6 +516,7 @@ fx_clear(Fx *fx)
 	g_free(fx->dir);
 	g_clear_pointer(&parked, g_ptr_array_unref);
 	g_clear_pointer(&notes, g_ptr_array_unref);
+	g_clear_pointer(&events, g_ptr_array_unref);
 }
 
 static void
@@ -892,6 +904,29 @@ test_reply_verdicts(void)
 	fx_clear(&fx);
 }
 
+/*
+ * Each pod is asked with an event of its own: podomation finds the event a
+ * worker's pod_dispatch_end_pipe() is about by that address alone.
+ */
+static void
+test_each_pod_its_event(void)
+{
+	Fx fx = { 0 };
+
+	fx_init(&fx, NULL,
+	        "lc->on_message => park->note(\"one\");\n"
+	        "pod two = lc_event->new();\n"
+	        "two->on_message => park->note(\"two\");\n");
+	say(&fx, "r", "w-a");
+	PUMP_UNTIL(fx.sink->sent->len == 1);
+	g_assert_cmpuint(events->len, ==, 2);
+	g_assert_true(g_ptr_array_index(events, 0) !=
+	              g_ptr_array_index(events, 1));
+	g_assert_true(g_variant_equal(g_ptr_array_index(events, 0),
+	                              g_ptr_array_index(events, 1)));
+	fx_clear(&fx);
+}
+
 /* The rules see who wrote it and where, and every field is there. */
 static void
 test_fields(void)
@@ -1106,6 +1141,10 @@ test_host_reload(void)
 	PUMP_UNTIL(fx.sink->sent->len == 2);
 	g_assert_cmpstr(sent(&fx, 1), ==, "r|th|" NOTICE);
 	assert_turns(&fx, "w-a ");
+
+	/* An event that is still emitted on the template */
+	g_assert_true(lc_config_reload(lc_app_get_config(fx.app), &error));
+	g_assert_no_error(error);
 	fx_clear(&fx);
 }
 
@@ -1552,6 +1591,35 @@ test_cancel(void)
 	fx_clear(&fx);
 }
 
+/*
+ * A handler that is given up and calls block_message as it ends is too late:
+ * the message is not filtered, which is another thing than blocked.
+ */
+static void
+test_block_while_cancelled(void)
+{
+	Fx fx = { 0 };
+	g_autoptr(PodEngine) engine = pod_engine_new();
+	g_autoptr(LcPodomation) pod = NULL;
+	LcPodFilter *request = NULL;
+	Told told;
+
+	fx_init(&fx, NULL, "");
+	pod = own_pod(&fx, engine, HOLD_IN ";\n");
+	lc_podomation_set_filter_times(pod, 50, G_USEC_PER_SEC);
+	late_module = POD_MODULE(lc_podomation_get_module(pod));
+	g_assert_false(begin(pod, "s", "hold", &request, &told));
+	PUMP_UNTIL(told.told);
+	g_assert_cmpuint(cancelled, ==, 1);
+	g_assert_cmpint(told.verdict, ==, LC_POD_FILTER_UNDECIDED);
+
+	late_module = NULL;
+	lc_podomation_stop(pod);
+	g_clear_object(&pod);
+	pod_engine_stop(engine);
+	fx_clear(&fx);
+}
+
 static guint try_warnings;
 
 static void
@@ -1643,6 +1711,8 @@ main(int argc, char *argv[])
 	g_test_add_func("/pod-hold/reply/order", test_reply_order);
 	g_test_add_func("/pod-hold/reply/verdicts", test_reply_verdicts);
 	g_test_add_func("/pod-hold/reply/audio", test_audio);
+	g_test_add_func("/pod-hold/each-pod-its-event",
+	                test_each_pod_its_event);
 	g_test_add_func("/pod-hold/fields", test_fields);
 	g_test_add_data_func("/pod-hold/app-stop/block", GINT_TO_POINTER(FALSE),
 	                     test_app_stop);
@@ -1667,6 +1737,8 @@ main(int argc, char *argv[])
 #ifndef HOLD_BASE
 	g_test_add_func("/pod-hold/dead-rule", test_dead_rule);
 	g_test_add_func("/pod-hold/cancel", test_cancel);
+	g_test_add_func("/pod-hold/block-while-cancelled",
+	                test_block_while_cancelled);
 	g_test_add_func("/pod-hold/block-in-try", test_block_in_try);
 #endif
 
