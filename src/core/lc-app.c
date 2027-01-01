@@ -5690,14 +5690,17 @@ lc_app_run(LcApp *self)
                                       "from YAML to SQLite",
                                       lc_message_tracker_get_count(
                                           self->message_tracker));
-                            {
-                                g_autofree gchar *bak = NULL;
-                                bak = g_strconcat(yaml_path,
-                                    ".not-needed", NULL);
-                                if (lc_guarded_rename(yaml_path, bak) == 0)
-                                    g_warning("Renamed %s -> %s",
-                                              yaml_path, bak);
-                            }
+                            /*
+                             * The file holds whole messages.  The rows
+                             * are in the database now, so the file goes.
+                             * sessions.yaml is still renamed aside.
+                             */
+                            if (lc_guarded_unlink(yaml_path) == 0)
+                                g_warning("Removed %s after migrating it",
+                                          yaml_path);
+                            else
+                                g_warning("Could not remove %s: %s",
+                                          yaml_path, g_strerror(errno));
                         } else {
                             g_warning("Message migration save "
                                       "failed: %s",

@@ -1308,7 +1308,7 @@ Queuing rather than refusing was the choice for every path because a refusal cos
 =session.max_queue_depth= (default =0=, unlimited) and =session.queue_overflow= are the queue inside one session while its turn runs.  Before 0.45.2 they were read by nothing, so every session's queue was unbounded whatever they said (VENTURE #888); they now apply to every session a channel message reaches, including one already open when the config is reloaded.  A message turned away by a full queue is answered in its room with the error, and leaves the running turn's typing indicator alone: before 0.45.2 it sent =typing: false= for that turn, which a clawtilla host reads as the turn ending. They do not bound the line of messages waiting for a session slot. That line is =max_wait_queue_depth= and =max_queue_wait_seconds=.
 
 *** Session Persistence
-When =persist_dir= is set, LibreClaw opens a SQLite database (=libreclaw.db=) in the persist directory for storing sessions, messages, and audit log entries. If the database does not exist but =sessions.yaml= or =messages.yaml= files do, they are automatically migrated to SQLite on first run (the YAML files are left as backups).
+When =persist_dir= is set, LibreClaw opens a SQLite database (=libreclaw.db=) in the persist directory for storing sessions, messages, and audit log entries. If the database does not exist but =sessions.yaml= or =messages.yaml= files do, they are automatically migrated to SQLite on first run. =sessions.yaml= is left as a backup. =messages.yaml= is deleted once the messages are in the database, because it holds the whole text.
 
 The database uses WAL mode for concurrent read/write access and stores sessions, messages, and audit entries in indexed tables.
 
