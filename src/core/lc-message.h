@@ -890,6 +890,30 @@ void          lc_outbound_message_set_body(LcOutboundMessage *msg,
 void          lc_outbound_message_clear_segments(LcOutboundMessage *msg);
 
 /**
+ * lc_outbound_message_set_run_parts:
+ * @msg: an #LcOutboundMessage
+ * @run_parts: whether the segments are the last live run's parts
+ *
+ * Set only by the session, when it installed those parts itself.  A
+ * caller that sends the reply drops that many leading segments, by
+ * count.  Clearing the segments clears this too.
+ *
+ * Since: 0.53.0
+ */
+void          lc_outbound_message_set_run_parts(LcOutboundMessage *msg,
+                                                gboolean           run_parts);
+
+/**
+ * lc_outbound_message_get_run_parts:
+ * @msg: an #LcOutboundMessage
+ *
+ * Returns: whether the segments are the last live run's parts
+ *
+ * Since: 0.53.0
+ */
+gboolean      lc_outbound_message_get_run_parts(const LcOutboundMessage *msg);
+
+/**
  * lc_outbound_message_set_segment_position:
  * @msg: an #LcOutboundMessage
  * @segment: which part of the reply this message is, counting from 1;

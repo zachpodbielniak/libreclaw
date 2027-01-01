@@ -637,6 +637,39 @@ lc_plugin_manager_scan(
 }
 
 /*
+ * lc_plugin_manager_load_file:
+ * @self: an #LcPluginManager
+ * @so_path: full path to one plugin .so
+ * @config: (nullable): the application configuration
+ *
+ * One file, not a directory scan.  A scan walks search paths, the
+ * operator's plugin directory and the executable's plugins/, which is
+ * the wrong thing to do while a turn is already sending.
+ *
+ * Returns: %TRUE if the plugin activated
+ *
+ * Since: 0.53.0
+ */
+gboolean
+lc_plugin_manager_load_file(
+    LcPluginManager *self,
+    const gchar     *so_path,
+    LcConfig        *config
+){
+    gboolean ok;
+
+    g_return_val_if_fail(LC_IS_PLUGIN_MANAGER(self), FALSE);
+    g_return_val_if_fail(so_path != NULL, FALSE);
+
+    ok = load_plugin_from_path(self, so_path, config);
+
+    if (ok && self->filter_plugins->len > 1)
+        g_ptr_array_sort(self->filter_plugins, compare_filter_priority);
+
+    return ok;
+}
+
+/*
  * lc_plugin_manager_get_plugins:
  * @self: an #LcPluginManager
  *

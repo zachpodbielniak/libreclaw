@@ -469,8 +469,6 @@ struct _LcApp {
      */
     gboolean          stopping;
 
-    /* A reply filter is active, so live and last are sent at the end. */
-    gboolean          reply_parts_filtered;
     AppStopState      stop_state;
     GPtrArray        *stop_tasks;         /* (element-type GTask) waiting */
     gboolean          stop_timed_out;     /* a turn outlived the bound */
@@ -2235,10 +2233,12 @@ on_turn_typing_refresh(gpointer user_data)
  * process invisibly now shows as typing too -- which is the honest
  * reading: the agent is working.
  */
-static void reply_lane_bind(LcApp *app, LcSession *session,
-                            LcInboundMessage *msg);
 static void on_session_reply_part(LcSession *session, const gchar *text,
-                                  gpointer user_data);
+                                  const gchar *html, const gchar *channel_id,
+                                  const gchar *room_id, const gchar *thread_id,
+                                  const gchar *target_user, guint turn_id,
+                                  guint run, guint index, gpointer user_data);
+static gboolean app_reply_filter_active(LcApp *self);
 
 static void
 on_session_turn_started(
@@ -2251,11 +2251,14 @@ on_session_turn_started(
     TurnTyping *tt;
 
     /*
-     * The room the live parts of this turn are sent to.  This signal
-     * runs on the worker; the lane is the main thread's, so the bind
-     * is queued there and the message's fields are copied first.
+     * A filter that would run on this turn is decided here, when the
+     * turn starts, not from a note made at startup.  The session then
+     * gives nothing out early.  The message still says live or last;
+     * the send path reads the filter again.
      */
-    reply_lane_bind(self, session, msg);
+    if (lc_inbound_message_get_reply_parts(msg) != LC_REPLY_PARTS_END &&
+        app_reply_filter_active(self))
+        lc_session_hold_reply_parts(session);
 
     /*
      * A message with no room has nowhere to type, and one whose channel
@@ -5000,39 +5003,35 @@ apply_provider_to_session(
  * would send text it has not seen, so they fall back to end.  Said here,
  * at start and at reload, and not on every turn.
  */
-static void
-app_note_reply_parts(LcApp *self)
+/*
+ * What would really run on a reply right now.  A filter plugin that
+ * has been activated, or podomation running with a handler for the
+ * response event -- including one bound on a shared engine, or added
+ * after startup.  Not a search of the configuration text.
+ */
+static gboolean
+app_reply_filter_active(LcApp *self)
 {
-    const gchar *dsl;
-    g_autofree gchar *yaml = NULL;
-    gboolean filtered = FALSE;
-
     if (self->plugin_manager != NULL) {
         GPtrArray *filters;
 
         filters = lc_plugin_manager_get_filter_plugins(self->plugin_manager);
 
         if (filters != NULL && filters->len > 0)
-            filtered = TRUE;
+            return TRUE;
     }
 
-    if (!filtered && self->config != NULL) {
-        dsl = lc_config_get_podomation_dsl(self->config);
+    if (self->podomation != NULL &&
+        lc_podomation_blocks_reply_parts(self->podomation))
+        return TRUE;
 
-        if (dsl != NULL && strstr(dsl, "on_response") != NULL)
-            filtered = TRUE;
-    }
+    return FALSE;
+}
 
-    if (!filtered && self->config != NULL) {
-        yaml = lc_config_get_podomation_config_yaml(self->config);
-
-        if (yaml != NULL && strstr(yaml, "on_response") != NULL)
-            filtered = TRUE;
-    }
-
-    self->reply_parts_filtered = filtered;
-
-    if (filtered && self->config != NULL &&
+static void
+app_note_reply_parts(LcApp *self)
+{
+    if (app_reply_filter_active(self) && self->config != NULL &&
         lc_config_reply_parts_wants_early(self->config))
         g_warning("reply_parts live and last are sent at the end "
                   "because a reply filter is active");
@@ -8021,6 +8020,13 @@ lc_app_get_channel_manager(LcApp *self)
     return self->channel_manager;
 }
 
+struct _LcPluginManager *
+lc_app_get_plugin_manager(LcApp *self)
+{
+    g_return_val_if_fail(LC_IS_APP(self), NULL);
+    return self->plugin_manager;
+}
+
 LcSessionManager *
 lc_app_get_session_manager(LcApp *self)
 {
@@ -9099,7 +9105,7 @@ dispatch_to_ai_session(
 			lc_inbound_message_get_channel_id(final_msg),
 			lc_inbound_message_get_room_id(final_msg));
 
-		if (parts != LC_REPLY_PARTS_END && self->reply_parts_filtered)
+		if (parts != LC_REPLY_PARTS_END && app_reply_filter_active(self))
 			parts = LC_REPLY_PARTS_END;
 
 		lc_inbound_message_set_reply_parts(final_msg, parts);
@@ -12623,45 +12629,94 @@ app_send_unspoken(LcApp *self)
 }
 
 /*
- * One turn's early parts, sent one at a time so a slow send cannot
- * arrive after the part that follows it.  The final reply waits behind
- * them and is cut down to what has not already gone out.
+ * One turn's early parts, sent one at a time, and the turns of one
+ * session in the order they started.  A slow send holds the queue.
+ * It does not change the room, the thread or the run of the part
+ * behind it.  What was sent is a count of parts of that run, not a
+ * string the next reply is compared with.
  */
 #define REPLY_LANE_KEY "lc-reply-lane"
 
 typedef struct {
+    guint run;
+    guint index;
+} ReplyMark;
+
+typedef struct {
+    gchar *text;
+    guint  run;
+    guint  index;
+} ReplyCarry;
+
+typedef struct {
     gboolean            is_final;
     gboolean            notice;     /* an error, sent whole */
-    gchar              *text;       /* the early part, as flushed */
+    gboolean            early;      /* a part the session gave out */
+    gchar              *text;
+    gchar              *html;
     gchar              *channel_id;
     gchar              *room_id;
     gchar              *thread_id;
     gchar              *target_user;
+    guint               turn_id;
+    guint               run;
+    guint               index;
     LcOutboundMessage  *outbound;
     MessageHandlerData *data;
     LcSession          *session;
 } ReplyItem;
 
 typedef struct {
-    GWeakRef  app;
+    guint     id;
     gchar    *channel_id;
     gchar    *room_id;
     gchar    *thread_id;
     gchar    *target_user;
-    GQueue   *pending;
-    gboolean  in_flight;
-    gboolean  seal;       /* the turn ended; no further reply prefix */
-    GString  *sent;       /* the text that reached the room, joined */
-    gchar    *carry;      /* an early part whose send failed */
+    GWeakRef  channel;     /* the room's channel, so typing can end
+                            * after the app has already gone */
+    GArray   *ok;          /* ReplyMark, a sent prefix of some run */
+    GQueue   *carry;       /* ReplyCarry*, a send that failed */
+    GQueue   *pending;     /* ReplyItem* */
+    gboolean  seal;        /* this turn was stopped */
+    gboolean  held;        /* a filter appeared; send the reply whole */
+    gboolean  closed;      /* its final has been started, or it was dropped */
+} ReplyTurn;
+
+typedef struct {
+    GWeakRef   app;
+    LcSession *session;    /* borrowed: the data notify runs on it */
+    GQueue    *turns;      /* ReplyTurn*, oldest first */
+    gboolean   in_flight;
+    gboolean   rendering;  /* a worker is rendering a joined part */
 } ReplyLane;
 
 typedef struct {
-    LcSession *session;
-    gchar     *wire;
-    gboolean   is_final;
+    LcSession         *session;
+    guint              turn_id;
+    gboolean           is_final;
+    gchar             *wire;
+    GArray            *marks;     /* ReplyMark included in @wire */
+    ReplyCarry        *failed;    /* the new piece, if this send fails */
+    LcOutboundMessage *msg;
 } ReplyFlight;
 
 static void reply_lane_pump(LcApp *app, LcSession *session);
+static void reply_lane_send(LcApp *app, LcSession *session, ReplyLane *lane,
+                            ReplyTurn *turn, LcOutboundMessage *msg,
+                            const gchar *wire, gboolean is_final,
+                            GArray *marks, ReplyCarry *failed);
+
+static void
+reply_carry_free(gpointer data)
+{
+    ReplyCarry *carry = data;
+
+    if (carry == NULL)
+        return;
+
+    g_free(carry->text);
+    g_free(carry);
+}
 
 static void
 reply_item_release(LcApp *app, ReplyItem *item)
@@ -12674,6 +12729,7 @@ reply_item_release(LcApp *app, ReplyItem *item)
     }
 
     g_free(item->text);
+    g_free(item->html);
     g_free(item->channel_id);
     g_free(item->room_id);
     g_free(item->thread_id);
@@ -12685,41 +12741,105 @@ reply_item_release(LcApp *app, ReplyItem *item)
 }
 
 static void
+reply_turn_free(ReplyTurn *turn)
+{
+    if (turn == NULL)
+        return;
+
+    g_free(turn->channel_id);
+    g_free(turn->room_id);
+    g_free(turn->thread_id);
+    g_free(turn->target_user);
+    g_weak_ref_clear(&turn->channel);
+    g_array_free(turn->ok, TRUE);
+    g_queue_free_full(turn->carry, reply_carry_free);
+    g_queue_free(turn->pending);
+    g_free(turn);
+}
+
+static void
+reply_lane_stop_typing(LcApp *app, LcSession *session)
+{
+    MessageHandlerData blank;
+
+    if (app == NULL || session == NULL)
+        return;
+
+    memset(&blank, 0, sizeof(blank));
+    turn_typing_stop(app, session, &blank);
+}
+
+static void
 reply_lane_free(gpointer data)
 {
     ReplyLane *lane = data;
+    g_autoptr(LcApp) app = NULL;
 
+    /*
+     * The weak ref is cleared after it is read.  Clearing it first
+     * made every waiting part look like the app was already gone, so
+     * typing stayed up and the tracker row was left behind.
+     */
+    app = g_weak_ref_get(&lane->app);
     g_weak_ref_clear(&lane->app);
 
-    while (!g_queue_is_empty(lane->pending)) {
-        ReplyItem *item = g_queue_pop_head(lane->pending);
-        g_autoptr(LcApp) app = g_weak_ref_get(&lane->app);
+    while (!g_queue_is_empty(lane->turns)) {
+        ReplyTurn *turn = g_queue_pop_head(lane->turns);
 
-        /*
-         * The weak ref was just cleared, so this is the session going
-         * away: there is no app left to stop typing on.  Drop the item.
-         */
-        (void)app;
-        g_free(item->text);
-        g_free(item->channel_id);
-        g_free(item->room_id);
-        g_free(item->thread_id);
-        g_free(item->target_user);
-        if (item->outbound != NULL)
-            lc_outbound_message_free(item->outbound);
-        if (item->data != NULL)
-            message_handler_data_free(item->data);
-        g_clear_object(&item->session);
-        g_free(item);
+        while (!g_queue_is_empty(turn->pending)) {
+            ReplyItem *item = g_queue_pop_head(turn->pending);
+
+            if (app != NULL && item->data != NULL &&
+                item->data->tracked_message_id != NULL &&
+                app->message_tracker != NULL)
+                lc_message_tracker_remove(app->message_tracker,
+                                          item->data->tracked_message_id);
+
+            if (app != NULL)
+                reply_item_release(app, item);
+            else {
+                g_free(item->text);
+                g_free(item->html);
+                g_free(item->channel_id);
+                g_free(item->room_id);
+                g_free(item->thread_id);
+                g_free(item->target_user);
+                if (item->outbound != NULL)
+                    lc_outbound_message_free(item->outbound);
+                if (item->data != NULL)
+                    message_handler_data_free(item->data);
+                g_clear_object(&item->session);
+                g_free(item);
+            }
+        }
+
+        if (app == NULL || app->channel_manager == NULL) {
+            g_autoptr(LcChannel) channel = g_weak_ref_get(&turn->channel);
+
+            if (channel != NULL && turn->room_id != NULL)
+                lc_channel_set_typing(channel, turn->room_id, FALSE);
+        }
+
+        reply_turn_free(turn);
     }
 
-    g_queue_free(lane->pending);
-    g_string_free(lane->sent, TRUE);
-    g_free(lane->carry);
-    g_free(lane->channel_id);
-    g_free(lane->room_id);
-    g_free(lane->thread_id);
-    g_free(lane->target_user);
+    /*
+     * The app is still here: it owns the typing indicator.  It is not
+     * (a send was in flight when the app was destroyed, and that send
+     * held the session): tell the channel directly, then drop the
+     * indicator the session was still holding.
+     */
+    if (app != NULL && app->channel_manager != NULL)
+        reply_lane_stop_typing(app, lane->session);
+    else if (lane->session != NULL) {
+        TurnTyping *tt;
+
+        tt = (TurnTyping *)g_object_steal_data(G_OBJECT(lane->session),
+                                               TURN_TYPING_KEY);
+        turn_typing_free(tt);
+    }
+
+    g_queue_free(lane->turns);
     g_free(lane);
 }
 
@@ -12735,128 +12855,231 @@ reply_lane_ensure(LcApp *app, LcSession *session)
 
     lane = g_new0(ReplyLane, 1);
     g_weak_ref_init(&lane->app, app);
-    lane->pending = g_queue_new();
-    lane->sent = g_string_new(NULL);
+    lane->session = session;
+    lane->turns = g_queue_new();
     g_object_set_data_full(G_OBJECT(session), REPLY_LANE_KEY, lane,
                            reply_lane_free);
 
     return lane;
 }
 
-typedef struct {
-    GWeakRef   app;
-    LcSession *session;
-    gchar     *channel_id;
-    gchar     *room_id;
-    gchar     *thread_id;
-    gchar     *target_user;
-} ReplyBind;
-
-static void
-reply_bind_free(gpointer data)
+static ReplyTurn *
+reply_turn_find(ReplyLane *lane, guint id, gboolean create)
 {
-    ReplyBind *bind = data;
+    GList *l;
 
-    g_weak_ref_clear(&bind->app);
-    g_clear_object(&bind->session);
-    g_free(bind->channel_id);
-    g_free(bind->room_id);
-    g_free(bind->thread_id);
-    g_free(bind->target_user);
-    g_free(bind);
-}
+    for (l = lane->turns->head; l != NULL; l = l->next) {
+        ReplyTurn *turn = l->data;
 
-/* Main thread.  The worker only copied the ids. */
-static gboolean
-reply_lane_bind_main(gpointer data)
-{
-    ReplyBind *bind = data;
-    g_autoptr(LcApp) app = g_weak_ref_get(&bind->app);
-    ReplyLane *lane;
+        if (turn->id == id)
+            return turn;
+    }
 
-    if (app == NULL)
-        return G_SOURCE_REMOVE;
+    if (!create)
+        return NULL;
 
-    lane = reply_lane_ensure(app, bind->session);
-    lane->seal = FALSE;
-    g_free(lane->channel_id);
-    g_free(lane->room_id);
-    g_free(lane->thread_id);
-    g_free(lane->target_user);
-    lane->channel_id = g_strdup(bind->channel_id);
-    lane->room_id = g_strdup(bind->room_id);
-    lane->thread_id = g_strdup(bind->thread_id);
-    lane->target_user = g_strdup(bind->target_user);
+    {
+        ReplyTurn *turn = g_new0(ReplyTurn, 1);
 
-    return G_SOURCE_REMOVE;
-}
+        turn->id = id;
+        g_weak_ref_init(&turn->channel, NULL);
+        turn->ok = g_array_new(FALSE, FALSE, sizeof(ReplyMark));
+        turn->carry = g_queue_new();
+        turn->pending = g_queue_new();
+        g_queue_push_tail(lane->turns, turn);
 
-static void
-reply_lane_bind(LcApp *app, LcSession *session, LcInboundMessage *msg)
-{
-    ReplyBind *bind;
-    GSource *source;
-
-    bind = g_new0(ReplyBind, 1);
-    g_weak_ref_init(&bind->app, app);
-    bind->session = g_object_ref(session);
-    bind->channel_id = g_strdup(lc_inbound_message_get_channel_id(msg));
-    bind->room_id = g_strdup(lc_inbound_message_get_room_id(msg));
-    bind->thread_id = g_strdup(lc_inbound_message_get_thread_id(msg));
-    bind->target_user = g_strdup(lc_inbound_message_get_sender_id(msg));
-
-    source = g_idle_source_new();
-    g_source_set_callback(source, reply_lane_bind_main, bind, reply_bind_free);
-    g_source_attach(source, g_main_context_default());
-    g_source_unref(source);
+        return turn;
+    }
 }
 
 static gboolean
 reply_lane_busy(LcSession *session)
 {
     ReplyLane *lane;
+    GList *l;
 
     lane = g_object_get_data(G_OBJECT(session), REPLY_LANE_KEY);
 
-    return lane != NULL && lane->in_flight;
+    if (lane == NULL)
+        return FALSE;
+
+    if (lane->in_flight || lane->rendering)
+        return TRUE;
+
+    for (l = lane->turns->head; l != NULL; l = l->next) {
+        ReplyTurn *turn = l->data;
+
+        if (!g_queue_is_empty(turn->pending))
+            return TRUE;
+    }
+
+    return FALSE;
 }
 
-/* The turn ended in the middle.  What is in flight may finish.  The
- * rest of the reply is not sent.  A notice queued after this still goes. */
+/* The notice went out beside the lane.  This turn is done, so the
+ * next one is not stuck behind a record that will never get a final. */
 static void
-reply_lane_seal(LcApp *app, LcSession *session)
+reply_lane_finish_open(LcSession *session)
 {
     ReplyLane *lane;
+    ReplyTurn *turn;
+
+    lane = g_object_get_data(G_OBJECT(session), REPLY_LANE_KEY);
+
+    if (lane == NULL || lane->in_flight || lane->rendering)
+        return;
+
+    turn = g_queue_peek_head(lane->turns);
+
+    if (turn == NULL || !g_queue_is_empty(turn->pending))
+        return;
+
+    turn->closed = TRUE;
+}
+
+static gboolean
+reply_lane_engaged(LcSession *session)
+{
+    ReplyLane *lane;
+    GList *l;
+
+    lane = g_object_get_data(G_OBJECT(session), REPLY_LANE_KEY);
+
+    if (lane == NULL)
+        return FALSE;
+
+    if (lane->in_flight || lane->rendering)
+        return TRUE;
+
+    for (l = lane->turns->head; l != NULL; l = l->next) {
+        ReplyTurn *turn = l->data;
+
+        if (!turn->closed || !g_queue_is_empty(turn->pending))
+            return TRUE;
+    }
+
+    return FALSE;
+}
+
+static void
+reply_lane_hold(LcSession *session)
+{
+    ReplyLane *lane;
+    guint id;
+    GList *l;
 
     lane = g_object_get_data(G_OBJECT(session), REPLY_LANE_KEY);
 
     if (lane == NULL)
         return;
 
-    lane->seal = TRUE;
-    g_string_truncate(lane->sent, 0);
-    g_clear_pointer(&lane->carry, g_free);
+    id = lc_session_get_reply_part_turn(session);
 
-    while (!g_queue_is_empty(lane->pending))
-        reply_item_release(app, g_queue_pop_head(lane->pending));
+    for (l = lane->turns->head; l != NULL; l = l->next) {
+        ReplyTurn *turn = l->data;
+
+        if (turn->id >= id)
+            turn->held = TRUE;
+    }
+}
+
+/* !stop seals the turn it cancelled.  A final still queued for an
+ * earlier turn stays queued. */
+static void
+reply_lane_seal(LcApp *app, LcSession *session)
+{
+    ReplyLane *lane;
+    ReplyTurn *turn;
+
+    lane = g_object_get_data(G_OBJECT(session), REPLY_LANE_KEY);
+
+    if (lane == NULL)
+        return;
+
+    turn = reply_turn_find(lane, lc_session_get_reply_part_turn(session),
+                           FALSE);
+
+    if (turn == NULL)
+        return;
+
+    turn->seal = TRUE;
+    turn->closed = TRUE;
+    g_queue_clear_full(turn->carry, reply_carry_free);
+
+    while (!g_queue_is_empty(turn->pending))
+        reply_item_release(app, g_queue_pop_head(turn->pending));
+}
+
+static guint
+turn_sent_prefix(ReplyTurn *turn, guint run)
+{
+    guint n = 0;
+
+    for (;;) {
+        guint i;
+        gboolean found = FALSE;
+
+        for (i = 0; i < turn->ok->len; i++) {
+            ReplyMark *mark = &g_array_index(turn->ok, ReplyMark, i);
+
+            if (mark->run == run && mark->index == n) {
+                found = TRUE;
+                break;
+            }
+        }
+
+        if (!found)
+            return n;
+
+        n++;
+    }
 }
 
 static void
-reply_lane_carry(ReplyLane *lane, const gchar *text)
+turn_mark(ReplyTurn *turn, GArray *marks)
 {
-    gchar *joined;
+    guint i;
 
-    if (text == NULL || text[0] == '\0')
+    if (marks == NULL)
         return;
 
-    if (lane->carry == NULL) {
-        lane->carry = g_strdup(text);
-        return;
+    for (i = 0; i < marks->len; i++) {
+        ReplyMark mark = g_array_index(marks, ReplyMark, i);
+
+        g_array_append_val(turn->ok, mark);
+    }
+}
+
+static gchar *
+turn_join_carry(ReplyTurn *turn, const gchar *text, GArray **marks_out)
+{
+    GString *wire = g_string_new(NULL);
+    GArray *marks = g_array_new(FALSE, FALSE, sizeof(ReplyMark));
+    GList *l;
+
+    for (l = turn->carry->head; l != NULL; l = l->next) {
+        ReplyCarry *carry = l->data;
+        ReplyMark mark;
+
+        if (wire->len > 0)
+            g_string_append_c(wire, '\n');
+
+        g_string_append(wire, carry->text);
+        mark.run = carry->run;
+        mark.index = carry->index;
+        g_array_append_val(marks, mark);
     }
 
-    joined = g_strdup_printf("%s\n%s", lane->carry, text);
-    g_free(lane->carry);
-    lane->carry = joined;
+    if (text != NULL && text[0] != '\0') {
+        if (wire->len > 0)
+            g_string_append_c(wire, '\n');
+
+        g_string_append(wire, text);
+    }
+
+    *marks_out = marks;
+
+    return g_string_free(wire, FALSE);
 }
 
 static void
@@ -12867,6 +13090,7 @@ on_reply_flight(GObject *source, GAsyncResult *result, gpointer user_data)
     g_autoptr(LcSession) session = NULL;
     g_autoptr(LcApp) app = NULL;
     ReplyLane *lane;
+    ReplyTurn *turn = NULL;
     gboolean ok;
 
     session = flight->session;
@@ -12876,6 +13100,7 @@ on_reply_flight(GObject *source, GAsyncResult *result, gpointer user_data)
     if (lane != NULL) {
         lane->in_flight = FALSE;
         app = g_weak_ref_get(&lane->app);
+        turn = reply_turn_find(lane, flight->turn_id, FALSE);
     }
 
     if (!ok) {
@@ -12883,28 +13108,118 @@ on_reply_flight(GObject *source, GAsyncResult *result, gpointer user_data)
                   "the next part",
                   error != NULL ? error->message : "unknown");
 
-        if (lane != NULL && !flight->is_final && !lane->seal)
-            reply_lane_carry(lane, flight->wire);
-    } else if (lane != NULL && !flight->is_final && !lane->seal) {
-        if (lane->sent->len > 0)
-            g_string_append_c(lane->sent, '\n');
+        if (turn != NULL && flight->failed != NULL && !turn->seal)
+            g_queue_push_tail(turn->carry, flight->failed);
+        else
+            reply_carry_free(flight->failed);
 
-        g_string_append(lane->sent, flight->wire);
+        flight->failed = NULL;
+    } else if (turn != NULL && !turn->seal) {
+        turn_mark(turn, flight->marks);
+        g_queue_clear_full(turn->carry, reply_carry_free);
+        reply_carry_free(flight->failed);
+        flight->failed = NULL;
+    } else {
+        reply_carry_free(flight->failed);
+        flight->failed = NULL;
     }
 
     if (app != NULL && lane != NULL)
         reply_lane_pump(app, session);
 
+    if (flight->msg != NULL)
+        lc_outbound_message_free(flight->msg);
+
+    g_array_free(flight->marks, TRUE);
     g_free(flight->wire);
     g_free(flight);
 }
 
 static void
+on_reply_rendered(GObject *source, GAsyncResult *result, gpointer user_data)
+{
+    ReplyFlight *flight = user_data;
+    g_autoptr(LcSession) session = NULL;
+    g_autoptr(LcApp) app = NULL;
+    ReplyLane *lane;
+    gchar *html;
+
+    (void)source;
+    html = g_task_propagate_pointer(G_TASK(result), NULL);
+    session = g_object_ref(flight->session);
+    lane = g_object_get_data(G_OBJECT(session), REPLY_LANE_KEY);
+
+    if (lane != NULL) {
+        lane->rendering = FALSE;
+        app = g_weak_ref_get(&lane->app);
+    }
+
+    if (html != NULL && flight->msg != NULL) {
+        gchar *plain;
+
+        /*
+         * set_body frees the current text and then copies the pointer
+         * it was given.  That pointer is the current text, so copy it
+         * first or the new body is whatever was just freed.
+         */
+        plain = g_strdup(lc_outbound_message_get_body(flight->msg));
+
+        if (plain != NULL)
+            lc_outbound_message_set_body(flight->msg, plain, html);
+
+        g_free(plain);
+    }
+
+    g_free(html);
+
+    if (app != NULL && lane != NULL)
+        reply_lane_send(app, session, lane,
+                        reply_turn_find(lane, flight->turn_id, FALSE),
+                        flight->msg, flight->wire, flight->is_final,
+                        flight->marks, flight->failed);
+    else {
+        reply_carry_free(flight->failed);
+        if (flight->msg != NULL)
+            lc_outbound_message_free(flight->msg);
+        if (flight->marks != NULL)
+            g_array_free(flight->marks, TRUE);
+    }
+
+    /* reply_lane_send copied the wire and took the message. */
+    g_free(flight->wire);
+    g_clear_object(&flight->session);
+    g_free(flight);
+}
+
+static void
+reply_render_thread(GTask *task, gpointer source, gpointer data,
+                    GCancellable *cancellable)
+{
+    const gchar *wire = data;
+    gchar *html;
+
+    (void)source;
+    (void)cancellable;
+    html = cmark_markdown_to_html(wire, strlen(wire), CMARK_OPT_DEFAULT);
+    g_task_return_pointer(task, html, g_free);
+}
+
+static void
 reply_lane_send(LcApp *app, LcSession *session, ReplyLane *lane,
-                LcOutboundMessage *msg, const gchar *wire, gboolean is_final)
+                ReplyTurn *turn, LcOutboundMessage *msg, const gchar *wire,
+                gboolean is_final, GArray *marks, ReplyCarry *failed)
 {
     LcChannel *channel;
     ReplyFlight *flight;
+
+    if (turn == NULL || msg == NULL) {
+        reply_carry_free(failed);
+        if (marks != NULL)
+            g_array_free(marks, TRUE);
+        if (msg != NULL)
+            lc_outbound_message_free(msg);
+        return;
+    }
 
     channel = lc_channel_manager_get_channel(app->channel_manager,
                                              lc_outbound_message_get_channel_id(msg));
@@ -12915,9 +13230,15 @@ reply_lane_send(LcApp *app, LcSession *session, ReplyLane *lane,
                   "it goes out with the next part",
                   lc_outbound_message_get_channel_id(msg));
 
-        if (!is_final && !lane->seal)
-            reply_lane_carry(lane, wire);
+        if (!is_final && failed != NULL && !turn->seal)
+            g_queue_push_tail(turn->carry, failed);
+        else
+            reply_carry_free(failed);
 
+        if (marks != NULL)
+            g_array_free(marks, TRUE);
+
+        lc_outbound_message_free(msg);
         lane->in_flight = FALSE;
         reply_lane_pump(app, session);
         return;
@@ -12925,152 +13246,504 @@ reply_lane_send(LcApp *app, LcSession *session, ReplyLane *lane,
 
     flight = g_new0(ReplyFlight, 1);
     flight->session = g_object_ref(session);
+    flight->turn_id = turn->id;
     flight->wire = g_strdup(wire);
     flight->is_final = is_final;
+    flight->marks = marks != NULL
+        ? marks : g_array_new(FALSE, FALSE, sizeof(ReplyMark));
+    flight->failed = failed;
+    flight->msg = msg;
     lane->in_flight = TRUE;
     lc_channel_send_message_async(channel, msg, NULL, on_reply_flight, flight);
 }
 
-static gboolean
-reply_body_unsent(const gchar *body, const gchar *sent, gchar **suffix)
+static void
+reply_lane_render_then_send(LcApp *app, LcSession *session, ReplyLane *lane,
+                            ReplyTurn *turn, LcOutboundMessage *msg,
+                            const gchar *wire, gboolean is_final,
+                            GArray *marks, ReplyCarry *failed)
 {
-    const gchar *rest;
+    g_autoptr(GTask) task = NULL;
+    ReplyFlight *flight;
 
-    if (sent == NULL || sent[0] == '\0') {
-        *suffix = g_strdup(body != NULL ? body : "");
-        return TRUE;
+    flight = g_new0(ReplyFlight, 1);
+    flight->session = g_object_ref(session);
+    flight->turn_id = turn->id;
+    flight->wire = g_strdup(wire);
+    flight->is_final = is_final;
+    flight->marks = marks;
+    flight->failed = failed;
+    flight->msg = msg;
+    lane->rendering = TRUE;
+    task = g_task_new(session, NULL, on_reply_rendered, flight);
+    g_task_set_task_data(task, g_strdup(wire), g_free);
+    g_task_run_in_thread(task, reply_render_thread);
+}
+
+static ReplyTurn *
+lane_head(ReplyLane *lane)
+{
+    ReplyTurn *turn;
+
+    while ((turn = g_queue_peek_head(lane->turns)) != NULL) {
+        if (!g_queue_is_empty(turn->pending))
+            return turn;
+
+        if (!turn->closed)
+            return NULL;
+
+        reply_turn_free(g_queue_pop_head(lane->turns));
     }
 
-    if (body == NULL || !g_str_has_prefix(body, sent)) {
-        *suffix = g_strdup(body != NULL ? body : "");
-        return TRUE;
+    return NULL;
+}
+
+/*
+ * A filter that appeared after some parts were sent holds the rest.
+ * They go out once, as the final message, without the parts whose
+ * send already succeeded.  Same-run carry is already one of those
+ * segments.  Text from another run is still owed.
+ */
+static void
+reply_lane_collapse_unsent(ReplyTurn *turn, ReplyItem *final, guint run)
+{
+    GPtrArray *segments;
+    GString *wire;
+    GList *l;
+    guint k;
+    guint n;
+    guint i;
+
+    segments = lc_outbound_message_get_segments(final->outbound);
+    k = turn_sent_prefix(turn, run);
+    n = segments != NULL ? segments->len : 0;
+
+    if (k > n)
+        k = n;
+
+    l = turn->carry->head;
+
+    while (l != NULL) {
+        ReplyCarry *carry = l->data;
+        GList *next = l->next;
+
+        if (carry->run == run) {
+            reply_carry_free(carry);
+            g_queue_delete_link(turn->carry, l);
+        }
+
+        l = next;
     }
 
-    rest = body + strlen(sent);
+    wire = g_string_new(NULL);
 
-    while (*rest == '\n')
-        rest++;
+    for (l = turn->carry->head; l != NULL; l = l->next) {
+        ReplyCarry *carry = l->data;
 
-    *suffix = g_strdup(rest);
+        if (wire->len > 0)
+            g_string_append_c(wire, '\n');
 
-    return TRUE;
+        g_string_append(wire, carry->text);
+    }
+
+    for (i = k; i < n; i++) {
+        if (wire->len > 0)
+            g_string_append_c(wire, '\n');
+
+        g_string_append(wire, g_ptr_array_index(segments, i));
+    }
+
+    lc_outbound_message_set_body(final->outbound, wire->str, NULL);
+    lc_outbound_message_clear_segments(final->outbound);
+    g_string_free(wire, TRUE);
+    g_queue_clear_full(turn->carry, reply_carry_free);
+}
+
+static gboolean
+segments_are_run(LcOutboundMessage *msg)
+{
+    GPtrArray *segments;
+    GString *joined;
+    const gchar *body;
+    guint i;
+    gboolean match;
+
+    if (!lc_outbound_message_get_run_parts(msg))
+        return FALSE;
+
+    segments = lc_outbound_message_get_segments(msg);
+
+    if (segments == NULL || segments->len == 0)
+        return FALSE;
+
+    joined = g_string_new(NULL);
+
+    for (i = 0; i < segments->len; i++) {
+        if (i > 0)
+            g_string_append_c(joined, '\n');
+
+        g_string_append(joined, g_ptr_array_index(segments, i));
+    }
+
+    body = lc_outbound_message_get_body(msg);
+    match = body != NULL && strcmp(body, joined->str) == 0;
+    g_string_free(joined, TRUE);
+
+    return match;
+}
+
+static void
+reply_lane_queue_segments(ReplyTurn *turn, ReplyItem *final, guint run)
+{
+    GPtrArray *segments;
+    guint k;
+    guint i;
+    guint n;
+    GString *foreign;
+    GList *l;
+
+    segments = lc_outbound_message_get_segments(final->outbound);
+    k = turn_sent_prefix(turn, run);
+    n = segments->len;
+    foreign = g_string_new(NULL);
+    l = turn->carry->head;
+
+    while (l != NULL) {
+        ReplyCarry *carry = l->data;
+        GList *next = l->next;
+
+        if (carry->run == run) {
+            reply_carry_free(carry);
+            g_queue_delete_link(turn->carry, l);
+        }
+
+        l = next;
+    }
+
+    for (l = turn->carry->head; l != NULL; l = l->next) {
+        ReplyCarry *carry = l->data;
+
+        if (foreign->len > 0)
+            g_string_append_c(foreign, '\n');
+
+        g_string_append(foreign, carry->text);
+    }
+
+    if (k > n)
+        k = n;
+
+    /*
+     * Every segment of this run already went out.  What is left is text
+     * from another run that failed to send, or nothing.  The outbound
+     * still has to travel: mentions, attachments and the failure mark
+     * ride this last message, even when its text is empty.
+     */
+    if (k >= n) {
+        ReplyItem *item = g_new0(ReplyItem, 1);
+
+        item->session = g_object_ref(final->session);
+        item->turn_id = turn->id;
+        item->run = run;
+        item->index = k;
+        item->is_final = TRUE;
+        item->text = g_strdup(foreign->len > 0 ? foreign->str : "");
+        item->outbound = final->outbound;
+        item->data = final->data;
+        final->outbound = NULL;
+        final->data = NULL;
+        lc_outbound_message_set_body(item->outbound, item->text, NULL);
+        lc_outbound_message_clear_segments(item->outbound);
+        g_queue_push_tail(turn->pending, item);
+        g_string_free(foreign, TRUE);
+        g_queue_clear_full(turn->carry, reply_carry_free);
+        return;
+    }
+
+    for (i = k; i < n; i++) {
+        ReplyItem *item = g_new0(ReplyItem, 1);
+        const gchar *part = g_ptr_array_index(segments, i);
+
+        item->session = g_object_ref(final->session);
+        item->turn_id = turn->id;
+        item->run = run;
+        item->index = i;
+        item->early = TRUE;
+
+        if (i == k && foreign->len > 0) {
+            item->text = g_strdup_printf("%s\n%s", foreign->str, part);
+            item->html = NULL;
+        } else {
+            item->text = g_strdup(part);
+            item->html = g_strdup(
+                lc_outbound_message_get_segment_html(final->outbound, i));
+        }
+
+        if (i + 1 == n) {
+            item->is_final = TRUE;
+            item->outbound = final->outbound;
+            item->data = final->data;
+            final->outbound = NULL;
+            final->data = NULL;
+            /*
+             * Joined text has no rendered HTML yet.  NULL here, not the
+             * whole reply's HTML: the send renders this piece on a worker.
+             */
+            lc_outbound_message_set_body(item->outbound, item->text,
+                                         item->html);
+            lc_outbound_message_clear_segments(item->outbound);
+        }
+
+        g_queue_push_tail(turn->pending, item);
+    }
+
+    g_string_free(foreign, TRUE);
+    g_queue_clear_full(turn->carry, reply_carry_free);
 }
 
 static void
 reply_lane_pump(LcApp *app, LcSession *session)
 {
     ReplyLane *lane;
+    ReplyTurn *turn;
     ReplyItem *item;
-    g_autofree gchar *wire = NULL;
-    g_autofree gchar *suffix = NULL;
-    LcOutboundMessage *msg;
-    GPtrArray *files;
 
     lane = g_object_get_data(G_OBJECT(session), REPLY_LANE_KEY);
 
-    if (lane == NULL || lane->in_flight)
+    if (lane == NULL || lane->in_flight || lane->rendering)
         return;
 
-    item = g_queue_pop_head(lane->pending);
+    turn = lane_head(lane);
+
+    if (turn == NULL)
+        return;
+
+    item = g_queue_pop_head(turn->pending);
 
     if (item == NULL)
         return;
 
-    if (!item->is_final) {
-        if (lane->carry != NULL) {
-            wire = g_strdup_printf("%s\n%s", lane->carry, item->text);
-            g_clear_pointer(&lane->carry, g_free);
-        } else {
-            wire = g_strdup(item->text);
-        }
-
-        msg = lc_outbound_message_new(item->channel_id, item->room_id,
-                                      item->target_user, wire, NULL,
-                                      item->thread_id);
-        reply_item_release(app, item);
-        reply_lane_send(app, session, lane, msg, wire, FALSE);
-        lc_outbound_message_free(msg);
-        return;
-    }
-
-    /* The last part.  What has gone is left out.  A failed early part
-     * is still in the body, so it is not carried a second time. */
-    reply_body_unsent(lc_outbound_message_get_body(item->outbound),
-                      lane->seal || item->notice ? "" : lane->sent->str,
-                      &suffix);
-    lc_outbound_message_set_body(item->outbound, suffix, NULL);
-    lc_outbound_message_clear_segments(item->outbound);
-    g_string_truncate(lane->sent, 0);
-    g_clear_pointer(&lane->carry, g_free);
-
-    files = lc_outbound_message_get_attachments(item->outbound);
-
-    if (suffix[0] == '\0' &&
-        (files == NULL || files->len == 0) &&
-        lc_outbound_message_get_failure(item->outbound) == NULL) {
-        lane->in_flight = FALSE;
+    if (item->early && !item->is_final &&
+        (turn->seal || turn->held || app_reply_filter_active(app))) {
+        turn->held = TRUE;
         reply_item_release(app, item);
         reply_lane_pump(app, session);
         return;
     }
 
-    {
-        LcChannel *channel;
+    if (!item->is_final) {
+        GArray *marks = NULL;
+        g_autofree gchar *wire = NULL;
+        ReplyCarry *failed;
+        LcOutboundMessage *msg;
+        ReplyMark mark;
 
-        channel = lc_channel_manager_get_channel(
-            app->channel_manager,
-            lc_outbound_message_get_channel_id(item->outbound));
+        wire = turn_join_carry(turn, item->text, &marks);
+        mark.run = item->run;
+        mark.index = item->index;
+        g_array_append_val(marks, mark);
+        failed = g_new0(ReplyCarry, 1);
+        failed->text = g_strdup(item->text);
+        failed->run = item->run;
+        failed->index = item->index;
+        msg = lc_outbound_message_new(item->channel_id, item->room_id,
+                                      item->target_user, wire,
+                                      turn->carry->length == 0 ? item->html : NULL,
+                                      item->thread_id);
+        lc_outbound_message_clear_segments(msg);
 
-        if (channel != NULL &&
-            app_reply_as_reaction(item->data, channel, item->outbound)) {
-            lane->in_flight = FALSE;
+        if (turn->carry->length == 0 && item->html != NULL) {
+            reply_item_release(app, item);
+            reply_lane_send(app, session, lane, turn, msg, wire, FALSE,
+                            marks, failed);
+        } else {
+            reply_item_release(app, item);
+            reply_lane_render_then_send(app, session, lane, turn, msg, wire,
+                                        FALSE, marks, failed);
+        }
+
+        return;
+    }
+
+    /* The last part of this turn. */
+    if (item->outbound == NULL) {
+        reply_item_release(app, item);
+        reply_lane_pump(app, session);
+        return;
+    }
+
+    if (!item->notice && !turn->seal &&
+        segments_are_run(item->outbound)) {
+        guint run = lc_session_get_reply_part_run(session);
+
+        if (turn->held)
+            reply_lane_collapse_unsent(turn, item, run);
+        else {
+            /*
+             * queue_segments takes the outbound.  Releasing this shell
+             * must not free it, and must not stop typing: the last
+             * queued piece still owns the handler data.
+             */
+            reply_lane_queue_segments(turn, item, run);
             reply_item_release(app, item);
             reply_lane_pump(app, session);
             return;
         }
     }
 
-    /* Typing stops as this part goes, and stays up until then. */
-    turn_typing_stop(app, item->session, item->data);
-    lc_otel_span_end(item->data->otel_span);
-    item->data->otel_span = NULL;
-    message_handler_data_free(item->data);
-    item->data = NULL;
+    {
+        GPtrArray *files;
+        const gchar *body;
+        g_autofree gchar *wire = NULL;
+        GArray *marks = NULL;
+        gboolean prepend = !item->notice && !turn->seal && !turn->held &&
+                           !g_queue_is_empty(turn->carry);
 
-    msg = item->outbound;
-    item->outbound = NULL;
-    wire = g_strdup(lc_outbound_message_get_body(msg));
-    reply_item_release(app, item);
-    reply_lane_send(app, session, lane, msg, wire, TRUE);
-    lc_outbound_message_free(msg);
+        if (prepend)
+            wire = turn_join_carry(turn, lc_outbound_message_get_body(item->outbound),
+                                   &marks);
+        else
+            wire = g_strdup(lc_outbound_message_get_body(item->outbound));
+
+        if (prepend)
+            lc_outbound_message_set_body(item->outbound, wire, NULL);
+
+        lc_outbound_message_clear_segments(item->outbound);
+        body = lc_outbound_message_get_body(item->outbound);
+        files = lc_outbound_message_get_attachments(item->outbound);
+
+        if ((body == NULL || body[0] == '\0') &&
+            (files == NULL || files->len == 0) &&
+            lc_outbound_message_get_failure(item->outbound) == NULL) {
+            turn->closed = TRUE;
+            if (marks != NULL)
+                g_array_free(marks, TRUE);
+            reply_item_release(app, item);
+            reply_lane_pump(app, session);
+            return;
+        }
+
+        {
+            LcChannel *channel;
+
+            channel = lc_channel_manager_get_channel(
+                app->channel_manager,
+                lc_outbound_message_get_channel_id(item->outbound));
+
+            if (channel != NULL && item->data != NULL &&
+                app_reply_as_reaction(item->data, channel, item->outbound)) {
+                turn->closed = TRUE;
+                if (marks != NULL)
+                    g_array_free(marks, TRUE);
+                reply_item_release(app, item);
+                reply_lane_pump(app, session);
+                return;
+            }
+        }
+
+        if (item->data != NULL) {
+            turn_typing_stop(app, item->session, item->data);
+            lc_otel_span_end(item->data->otel_span);
+            item->data->otel_span = NULL;
+            message_handler_data_free(item->data);
+            item->data = NULL;
+        }
+
+        turn->closed = TRUE;
+        {
+            LcOutboundMessage *msg = item->outbound;
+            const gchar *html_body = lc_outbound_message_get_html_body(msg);
+            const gchar *plain = lc_outbound_message_get_body(msg);
+            gboolean render = prepend ||
+                (html_body == NULL && plain != NULL && plain[0] != '\0');
+
+            item->outbound = NULL;
+            reply_item_release(app, item);
+
+            if (render)
+                reply_lane_render_then_send(app, session, lane, turn, msg,
+                                            wire, TRUE, marks, NULL);
+            else
+                reply_lane_send(app, session, lane, turn, msg, wire, TRUE,
+                                marks, NULL);
+        }
+    }
+}
+
+/* The channel object, not just its id: the app can be gone while a
+ * send still holds the session, and typing has to stop on that object. */
+static void
+reply_turn_watch_channel(LcApp *app, ReplyTurn *turn)
+{
+    g_autoptr(LcChannel) held = NULL;
+    LcChannel *channel;
+
+    if (turn == NULL || turn->channel_id == NULL || app == NULL ||
+        app->channel_manager == NULL)
+        return;
+
+    held = g_weak_ref_get(&turn->channel);
+
+    if (held != NULL)
+        return;
+
+    channel = lc_channel_manager_get_channel(app->channel_manager,
+                                             turn->channel_id);
+
+    if (channel != NULL)
+        g_weak_ref_set(&turn->channel, channel);
 }
 
 static void
-on_session_reply_part(LcSession *session, const gchar *text, gpointer user_data)
+on_session_reply_part(LcSession *session, const gchar *text,
+                      const gchar *html, const gchar *channel_id,
+                      const gchar *room_id, const gchar *thread_id,
+                      const gchar *target_user, guint turn_id, guint run,
+                      guint index, gpointer user_data)
 {
     LcApp *app = user_data;
     ReplyLane *lane;
+    ReplyTurn *turn;
     ReplyItem *item;
 
     if (text == NULL || text[0] == '\0')
         return;
 
-    lane = g_object_get_data(G_OBJECT(session), REPLY_LANE_KEY);
-
-    if (lane == NULL || lane->seal)
+    if (channel_id == NULL || room_id == NULL)
         return;
 
-    if (lane->channel_id == NULL || lane->room_id == NULL)
+    lane = reply_lane_ensure(app, session);
+    turn = reply_turn_find(lane, turn_id, TRUE);
+
+    if (turn->channel_id == NULL) {
+        turn->channel_id = g_strdup(channel_id);
+        turn->room_id = g_strdup(room_id);
+        turn->thread_id = g_strdup(thread_id);
+        turn->target_user = g_strdup(target_user);
+    }
+
+    reply_turn_watch_channel(app, turn);
+
+    if (turn->seal)
         return;
+
+    if (turn->held || app_reply_filter_active(app)) {
+        turn->held = TRUE;
+        return;
+    }
 
     item = g_new0(ReplyItem, 1);
+    item->early = TRUE;
     item->text = g_strdup(text);
-    item->channel_id = g_strdup(lane->channel_id);
-    item->room_id = g_strdup(lane->room_id);
-    item->thread_id = g_strdup(lane->thread_id);
-    item->target_user = g_strdup(lane->target_user);
+    item->html = g_strdup(html);
+    item->channel_id = g_strdup(channel_id);
+    item->room_id = g_strdup(room_id);
+    item->thread_id = g_strdup(thread_id);
+    item->target_user = g_strdup(target_user);
+    item->turn_id = turn_id;
+    item->run = run;
+    item->index = index;
     item->session = g_object_ref(session);
-    g_queue_push_tail(lane->pending, item);
+    g_queue_push_tail(turn->pending, item);
     reply_lane_pump(app, session);
 }
 
@@ -13085,16 +13758,35 @@ reply_lane_enqueue_final(
     gboolean            notice
 ){
     ReplyLane *lane;
+    ReplyTurn *turn;
     ReplyItem *item;
+    guint turn_id;
 
+    turn_id = lc_session_get_reply_part_turn(session);
     lane = reply_lane_ensure(app, session);
+    turn = reply_turn_find(lane, turn_id, TRUE);
+
+    if (turn->channel_id == NULL && outbound != NULL) {
+        turn->channel_id = g_strdup(
+            lc_outbound_message_get_channel_id(outbound));
+        turn->room_id = g_strdup(
+            lc_outbound_message_get_target_room(outbound));
+        turn->thread_id = g_strdup(
+            lc_outbound_message_get_thread_id(outbound));
+        turn->target_user = g_strdup(
+            lc_outbound_message_get_target_user(outbound));
+    }
+
+    reply_turn_watch_channel(app, turn);
     item = g_new0(ReplyItem, 1);
     item->is_final = TRUE;
     item->notice = notice;
     item->outbound = outbound;
     item->data = data;
+    item->turn_id = turn_id;
+    item->run = lc_session_get_reply_part_run(session);
     item->session = g_object_ref(session);
-    g_queue_push_tail(lane->pending, item);
+    g_queue_push_tail(turn->pending, item);
     reply_lane_pump(app, session);
 
     return TRUE;
@@ -13141,7 +13833,15 @@ app_reply_keep_last(LcOutboundMessage *msg)
     suffix = body + joined->len;
     last = g_ptr_array_index(segments, segments->len - 1);
     neu = g_strconcat(last, suffix, NULL);
-    lc_outbound_message_set_body(msg, neu, NULL);
+    /*
+     * The last segment was already rendered on the worker.  A trailer
+     * hung on after it has no rendering of its own; the plain text
+     * still carries it.
+     */
+    lc_outbound_message_set_body(msg, neu,
+        suffix[0] == '\0'
+            ? lc_outbound_message_get_segment_html(msg, segments->len - 1)
+            : NULL);
     lc_outbound_message_clear_segments(msg);
     g_string_free(joined, TRUE);
 }
@@ -13200,8 +13900,9 @@ app_send_reply(
     }
 
     /* last keeps one message: the last part, and whatever was hung on
-     * the reply after the parts.  Mentions were taken from the whole. */
-    if (parts == LC_REPLY_PARTS_LAST)
+     * the reply after the parts.  Mentions were taken from the whole.
+     * A filter sees the whole reply instead. */
+    if (parts == LC_REPLY_PARTS_LAST && !app_reply_filter_active(app))
         app_reply_keep_last(outbound);
 
     g_info("Sending response to channel '%s' (%zu bytes)",
@@ -13249,7 +13950,17 @@ app_send_reply(
                              NULL, NULL, resp_detail);
     }
 
-    if (parts == LC_REPLY_PARTS_LIVE) {
+    /*
+     * A live turn whose filter appeared after a part was already given
+     * out still waits on the lane, so the filtered reply cannot pass
+     * that part.  A live turn that never gave one out, and now has a
+     * filter, is sent as end: no lane, no idle.
+     */
+    if (parts == LC_REPLY_PARTS_LIVE &&
+        (!app_reply_filter_active(app) || reply_lane_engaged(session))) {
+        if (app_reply_filter_active(app))
+            reply_lane_hold(session);
+
         reply_lane_enqueue_final(app, session, data, outbound, FALSE);
         return TRUE;
     }
@@ -13550,6 +14261,12 @@ on_process_message_finish(
                     return;
                 }
 
+                /*
+                 * Nothing is waiting on the lane.  The notice goes
+                 * straight out, and this turn's record does not stay
+                 * open to prefix the next one.
+                 */
+                reply_lane_finish_open(session);
                 lc_channel_send_message_async(err_channel, err_reply,
                                                NULL, NULL, NULL);
                 lc_outbound_message_free(err_reply);

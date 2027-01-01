@@ -607,6 +607,20 @@ $(OUTDIR)/tests/test-plugin: private CFLAGS += \
 	-DTEST_PLUGIN_DIR='"$(abspath $(TEST_PLUGIN_DIR))"' \
 	-DTEST_SHIPPED_DIR='"$(abspath $(TEST_SHIPPED_DIR))"'
 
+# rewrite.so is a filter the reply-parts test loads by path.  Not in
+# TEST_PLUGIN_DIR: test-plugin scans that directory, and a plugin that
+# activates would be one more loaded module than that test counts.
+REPLY_PLUGIN_DIR = $(OUTDIR)/tests/reply-plugins
+REPLY_PLUGIN = $(REPLY_PLUGIN_DIR)/liblc-plugin-rewrite.so
+
+$(REPLY_PLUGIN): $(TESTDIR)/plugin-fixtures/rewrite.c $(LIB_STATIC) | $(OUTDIR)/tests
+	mkdir -p $(REPLY_PLUGIN_DIR)
+	$(CC) $(CFLAGS) -fPIC -shared -I$(SRCDIR) $< -o $@ $(LDFLAGS_SAN)
+
+$(OUTDIR)/tests/test-reply-parts-live: $(REPLY_PLUGIN)
+$(OUTDIR)/tests/test-reply-parts-live: private CFLAGS += \
+	-DTEST_REPLY_PLUGIN='"$(abspath $(REPLY_PLUGIN))"'
+
 # test-client-async exercises liblc-client, which liblc does not contain
 # (VENTURE #704), so it links the client library instead.
 $(OUTDIR)/tests/test-client-async: $(TESTDIR)/test-client-async.c \

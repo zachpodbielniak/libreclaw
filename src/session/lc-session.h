@@ -1243,4 +1243,43 @@ lc_session_take_fork_seed(LcSession  *self,
 gboolean
 lc_session_has_fork_seed(LcSession *self);
 
+/**
+ * lc_session_get_reply_part_turn:
+ * @self: an #LcSession
+ *
+ * Which turn this is, counting from 1.  A live part carries the same
+ * number.  Readable from the turn's completion callback: the next turn
+ * has not started.
+ *
+ * Returns: the turn, or 0 before the first
+ *
+ * Since: 0.53.0
+ */
+guint lc_session_get_reply_part_turn(LcSession *self);
+
+/**
+ * lc_session_get_reply_part_run:
+ * @self: an #LcSession
+ *
+ * Which CLI run of the current turn gave out the parts the reply is
+ * cut against, counting from 1.
+ *
+ * Returns: the run, or 0 when this turn has not run
+ *
+ * Since: 0.53.0
+ */
+guint lc_session_get_reply_part_run(LcSession *self);
+
+/**
+ * lc_session_hold_reply_parts:
+ * @self: an #LcSession
+ *
+ * The turn that just started must not give a part out early.  A reply
+ * filter that would run on it was found at the start of the turn.
+ * Called before the worker runs.
+ *
+ * Since: 0.53.0
+ */
+void lc_session_hold_reply_parts(LcSession *self);
+
 G_END_DECLS

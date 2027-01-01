@@ -875,6 +875,14 @@ struct _LcOutboundMessage
     guint      segment_index;
     guint      segment_count;
 
+    /*
+     * The segments are the parts of the last live run, in order, and
+     * the body is those parts joined with one newline.  The lane drops
+     * a prefix by count only when this is set.  A filter that builds a
+     * new message leaves it unset and the reply goes out whole.
+     */
+    gboolean   run_parts;
+
     gint       ref_count;
 };
 
@@ -947,6 +955,7 @@ lc_outbound_message_copy(const LcOutboundMessage *msg)
     copy->failure = g_strdup(msg->failure);
     copy->segment_index = msg->segment_index;
     copy->segment_count = msg->segment_count;
+    copy->run_parts = msg->run_parts;
 
     return copy;
 }
@@ -975,6 +984,23 @@ lc_outbound_message_clear_segments(LcOutboundMessage *msg)
     g_clear_pointer(&msg->segments_html, g_ptr_array_unref);
     msg->segment_index = 0;
     msg->segment_count = 0;
+    msg->run_parts = FALSE;
+}
+
+void
+lc_outbound_message_set_run_parts(LcOutboundMessage *msg, gboolean run_parts)
+{
+    g_return_if_fail(msg != NULL);
+
+    msg->run_parts = run_parts;
+}
+
+gboolean
+lc_outbound_message_get_run_parts(const LcOutboundMessage *msg)
+{
+    g_return_val_if_fail(msg != NULL, FALSE);
+
+    return msg->run_parts;
 }
 
 void

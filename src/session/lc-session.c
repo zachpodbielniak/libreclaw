@@ -236,11 +236,17 @@ struct _LcSession
      * All under step_lock, and not the step buffer, so steps can be off.
      */
     gint                 parts_mode;      /* LcReplyParts for this turn */
+    guint                part_turn;       /* this turn, counted from 1 */
     guint                part_runs;       /* CLI runs of this turn */
     gboolean             parts_hold_rest; /* a part was too large to send */
-    GQueue              *part_queue;      /* gchar*, finished parts */
+    GQueue              *part_queue;      /* SessionPart*, finished parts */
+    GPtrArray           *run_parts;       /* gchar*, given out this run */
     GString             *part_text;
     gchar               *part_held;       /* an emoji-only part, unsent */
+    gchar               *part_channel;    /* where a live part is addressed */
+    gchar               *part_room;
+    gchar               *part_thread;
+    gchar               *part_target;
     GQueue              *delta_queue;     /* LcReplyDelta* */
     guint                delta_seq;       /* the last piece's */
     guint                delta_block;     /* the last block's; never reused */
@@ -1468,6 +1474,40 @@ lc_session_can_steer_now(LcSession *self)
 /* Dispose / finalize                                                        */
 /* ========================================================================= */
 
+/*
+ * One finished live part, queued until the main context emits it.
+ * The text is what the session gave out.  The html was rendered on
+ * the worker, with the same markdown pass as a segment of the reply.
+ */
+typedef struct {
+    gchar *text;
+    gchar *html;
+    gchar *channel_id;
+    gchar *room_id;
+    gchar *thread_id;
+    gchar *target_user;
+    guint  turn;
+    guint  run;
+    guint  index;
+} SessionPart;
+
+static void
+session_part_free(gpointer data)
+{
+    SessionPart *part = data;
+
+    if (part == NULL)
+        return;
+
+    g_free(part->text);
+    g_free(part->html);
+    g_free(part->channel_id);
+    g_free(part->room_id);
+    g_free(part->thread_id);
+    g_free(part->target_user);
+    g_free(part);
+}
+
 static void
 lc_session_dispose(GObject *object)
 {
@@ -1508,10 +1548,16 @@ lc_session_dispose(GObject *object)
     self->step_dropped = 0;
     self->deltas_on = FALSE;
     self->parts_mode = LC_REPLY_PARTS_END;
-    g_queue_clear_full(self->part_queue, g_free);
+    g_queue_clear_full(self->part_queue, session_part_free);
+    if (self->run_parts != NULL)
+        g_ptr_array_set_size(self->run_parts, 0);
     if (self->part_text != NULL)
         g_string_truncate(self->part_text, 0);
     g_clear_pointer(&self->part_held, g_free);
+    g_clear_pointer(&self->part_channel, g_free);
+    g_clear_pointer(&self->part_room, g_free);
+    g_clear_pointer(&self->part_thread, g_free);
+    g_clear_pointer(&self->part_target, g_free);
     g_queue_clear_full(self->delta_queue, (GDestroyNotify)lc_reply_delta_free);
     g_mutex_unlock(&self->step_lock);
 
@@ -1534,9 +1580,14 @@ lc_session_finalize(GObject *object)
         g_queue_free_full(self->step_queue, (GDestroyNotify)lc_turn_step_free);
     if (self->step_text != NULL)
         g_string_free(self->step_text, TRUE);
-    g_queue_free_full(self->part_queue, g_free);
+    g_queue_free_full(self->part_queue, session_part_free);
+    g_ptr_array_unref(self->run_parts);
     g_string_free(self->part_text, TRUE);
     g_free(self->part_held);
+    g_free(self->part_channel);
+    g_free(self->part_room);
+    g_free(self->part_thread);
+    g_free(self->part_target);
     g_queue_free_full(self->delta_queue, (GDestroyNotify)lc_reply_delta_free);
     g_string_free(self->delta_held, TRUE);
     g_hash_table_unref(self->delta_tools);
@@ -1757,6 +1808,14 @@ lc_session_class_init(LcSessionClass *klass)
      * LcSession::reply-part:
      * @self: the session
      * @text: one finished part of the reply
+     * @html: (nullable): @text rendered the same way as a segment
+     * @channel: the channel the turn's message came in on
+     * @room: the room it came from
+     * @thread: (nullable): its thread
+     * @target: (nullable): the sender, who the part is addressed to
+     * @turn: which turn of this session, counting from 1
+     * @run: which CLI run of that turn, counting from 1
+     * @index: which part of that run, counting from 0
      *
      * A turn whose message asked for %LC_REPLY_PARTS_LIVE.  Emitted when
      * the model starts a tool call, for the text it had finished before
@@ -1764,8 +1823,11 @@ lc_session_class_init(LcSessionClass *klass)
      * carries it.  An emoji-only part is held until the next part, or
      * left for the reply, which may send it as a reaction.
      *
-     * On the same context as #LcSession::turn-step.  @text is the
-     * emitter's and valid only for the emission.
+     * The part carries the room and the thread of the message that
+     * started the turn.  A later turn does not change them.
+     *
+     * On the same context as #LcSession::turn-step.  The strings are
+     * the emitter's and valid only for the emission.
      *
      * Since: 0.53.0
      */
@@ -1775,8 +1837,16 @@ lc_session_class_init(LcSessionClass *klass)
         G_SIGNAL_RUN_LAST,
         0, NULL, NULL, NULL,
         G_TYPE_NONE,
-        1,
-        G_TYPE_STRING | G_SIGNAL_TYPE_STATIC_SCOPE);
+        9,
+        G_TYPE_STRING | G_SIGNAL_TYPE_STATIC_SCOPE,
+        G_TYPE_STRING | G_SIGNAL_TYPE_STATIC_SCOPE,
+        G_TYPE_STRING | G_SIGNAL_TYPE_STATIC_SCOPE,
+        G_TYPE_STRING | G_SIGNAL_TYPE_STATIC_SCOPE,
+        G_TYPE_STRING | G_SIGNAL_TYPE_STATIC_SCOPE,
+        G_TYPE_STRING | G_SIGNAL_TYPE_STATIC_SCOPE,
+        G_TYPE_UINT,
+        G_TYPE_UINT,
+        G_TYPE_UINT);
 
     /**
      * LcSession::message-steered:
@@ -1920,6 +1990,7 @@ lc_session_init(LcSession *self)
     self->delta_tools           = g_hash_table_new_full(g_str_hash, g_str_equal,
                                                         g_free, NULL);
     self->part_queue            = g_queue_new();
+    self->run_parts             = g_ptr_array_new_with_free_func(g_free);
     self->part_text             = g_string_new(NULL);
     self->step_text             = g_string_new(NULL);
     self->step_text_kind        = LC_TURN_STEP_TEXT;
@@ -2969,7 +3040,8 @@ step_drain_now(LcSession *self)
         (GDestroyNotify)lc_turn_step_free);
     g_autoptr(GPtrArray) deltas = g_ptr_array_new_with_free_func(
         (GDestroyNotify)lc_reply_delta_free);
-    g_autoptr(GPtrArray) parts = g_ptr_array_new_with_free_func(g_free);
+    g_autoptr(GPtrArray) parts = g_ptr_array_new_with_free_func(
+        session_part_free);
     guint dropped;
     guint i;
 
@@ -3000,9 +3072,14 @@ step_drain_now(LcSession *self)
     for (i = 0; i < deltas->len; i++)
         g_signal_emit(self, signals[SIGNAL_REPLY_DELTA], 0,
                       g_ptr_array_index(deltas, i));
-    for (i = 0; i < parts->len; i++)
+    for (i = 0; i < parts->len; i++) {
+        SessionPart *part = g_ptr_array_index(parts, i);
+
         g_signal_emit(self, signals[SIGNAL_REPLY_PART], 0,
-                      g_ptr_array_index(parts, i));
+                      part->text, part->html, part->channel_id,
+                      part->room_id, part->thread_id, part->target_user,
+                      part->turn, part->run, part->index);
+    }
 
     if (dropped > 0) {
         g_autofree gchar *text = g_strdup_printf(
@@ -3206,6 +3283,7 @@ delta_on_event_locked(LcSession *self, AiEventKind kind, AiEvent *event)
 static void
 parts_flush_locked(LcSession *self)
 {
+    SessionPart *part;
     gchar *text;
 
     if (self->parts_mode != LC_REPLY_PARTS_LIVE || self->parts_hold_rest)
@@ -3235,7 +3313,23 @@ parts_flush_locked(LcSession *self)
         return;
     }
 
-    g_queue_push_tail(self->part_queue, text);
+    /*
+     * Render here, on the worker, under the same lock as the rest of
+     * the part.  The drain emits the result and does not render again.
+     * A part is capped at LC_SESSION_PART_TEXT_MAX before it is queued.
+     */
+    part = g_new0(SessionPart, 1);
+    part->text = text;
+    part->html = markdown_to_html(text);
+    part->channel_id = g_strdup(self->part_channel);
+    part->room_id = g_strdup(self->part_room);
+    part->thread_id = g_strdup(self->part_thread);
+    part->target_user = g_strdup(self->part_target);
+    part->turn = self->part_turn;
+    part->run = self->part_runs;
+    g_ptr_array_add(self->run_parts, g_strdup(text));
+    part->index = self->run_parts->len - 1;
+    g_queue_push_tail(self->part_queue, part);
     step_arm_drain_locked(self);
 }
 
@@ -3285,6 +3379,135 @@ parts_on_event_locked(LcSession *self, AiEventKind kind, AiEvent *event)
     default:
         break;
     }
+}
+
+static void (*test_outbound_hook)(LcOutboundMessage *msg, gpointer data);
+static gpointer test_outbound_data;
+
+/*
+ * The reply's segments, for a live turn, are the parts of the last run
+ * plus whatever was written after the last of them.
+ *
+ * refused_drafts keep is the one case where a part's text is still
+ * changed after it was given out.  The refused draft is joined back
+ * onto the last text, so one block holds the part that already went
+ * ("Yellow.") and the new tail ("ok"), with a blank line between them.
+ * The walk below takes that block back apart into the text that was
+ * given out and the tail, so a count of parts still matches.  The body
+ * is rewritten as those parts joined with a single newline: that is
+ * what a channel checks before it sends one message per part, and the
+ * blank line was only the boundary between them.
+ *
+ * A run whose body does not start with what this run gave out (a drop,
+ * or a later run) leaves the segments alone.  The caller then sends
+ * the reply whole, and an earlier run's count cannot eat it.
+ *
+ * Called on the worker, after the outbound exists.  Lock not held.
+ */
+static void
+parts_apply_run_segments(LcSession *self, LcOutboundMessage *outbound)
+{
+    g_autoptr(GPtrArray) early = NULL;
+    GString *joined;
+    const gchar *body;
+    const gchar *rest;
+    g_autofree gchar *prefix = NULL;
+    g_autofree gchar *tail = NULL;
+    g_autofree gchar *html_body = NULL;
+    guint n = 0;
+    guint i;
+
+    if (self->parts_mode != LC_REPLY_PARTS_LIVE || outbound == NULL)
+        return;
+
+    early = g_ptr_array_new_with_free_func(g_free);
+    g_mutex_lock(&self->step_lock);
+
+    for (i = 0; i < self->run_parts->len; i++)
+        g_ptr_array_add(early,
+                        g_strdup(g_ptr_array_index(self->run_parts, i)));
+
+    g_mutex_unlock(&self->step_lock);
+
+    body = lc_outbound_message_get_body(outbound);
+
+    if (body == NULL)
+        body = "";
+
+    for (i = 1; i <= early->len; i++) {
+        g_autofree gchar *try_prefix = NULL;
+        GString *piece = g_string_new(NULL);
+        guint j;
+        gsize len;
+
+        for (j = 0; j < i; j++) {
+            if (j > 0)
+                g_string_append_c(piece, '\n');
+
+            g_string_append(piece, g_ptr_array_index(early, j));
+        }
+
+        try_prefix = g_string_free(piece, FALSE);
+        len = strlen(try_prefix);
+
+        if (strncmp(body, try_prefix, len) != 0)
+            break;
+
+        if (body[len] != '\0' && body[len] != '\n')
+            break;
+
+        n = i;
+    }
+
+    if (n == 0)
+        return;
+
+    {
+        GString *piece = g_string_new(NULL);
+
+        for (i = 0; i < n; i++) {
+            if (i > 0)
+                g_string_append_c(piece, '\n');
+
+            g_string_append(piece, g_ptr_array_index(early, i));
+        }
+
+        prefix = g_string_free(piece, FALSE);
+    }
+    rest = body + strlen(prefix);
+
+    while (*rest == '\n')
+        rest++;
+
+    tail = g_strdup(rest);
+    lc_outbound_message_clear_segments(outbound);
+    joined = g_string_new(NULL);
+
+    for (i = 0; i < n; i++) {
+        const gchar *part = g_ptr_array_index(early, i);
+        g_autofree gchar *part_html = markdown_to_html(part);
+
+        if (joined->len > 0)
+            g_string_append_c(joined, '\n');
+
+        g_string_append(joined, part);
+        lc_outbound_message_add_segment(outbound, part, part_html);
+    }
+
+    if (tail[0] != '\0') {
+        g_autofree gchar *part_html = markdown_to_html(tail);
+
+        if (joined->len > 0)
+            g_string_append_c(joined, '\n');
+
+        g_string_append(joined, tail);
+        lc_outbound_message_add_segment(outbound, tail, part_html);
+    }
+
+    html_body = markdown_to_html(joined->str);
+    lc_outbound_message_set_body(outbound, joined->str, html_body);
+    lc_outbound_message_set_run_parts(outbound, TRUE);
+    g_string_free(joined, TRUE);
 }
 
 /*
@@ -3601,9 +3824,15 @@ session_run_client(
      * nothing of the old one is taken back.
      */
     if (self->parts_mode == LC_REPLY_PARTS_LIVE) {
+        /*
+         * A new CLI run of this turn.  Parts already given out stay
+         * given out, and they keep the run they belonged to.  The
+         * list the reply is cut against is only this run's.
+         */
         if (self->part_runs > 0) {
             g_string_truncate(self->part_text, 0);
             g_clear_pointer(&self->part_held, g_free);
+            g_ptr_array_set_size(self->run_parts, 0);
         }
         self->part_runs++;
         self->parts_hold_rest = FALSE;
@@ -5586,6 +5815,11 @@ process_message_thread_func(
                     ? response_text : "the turn ended in an error");
     }
 
+    parts_apply_run_segments(self, outbound);
+
+    if (test_outbound_hook != NULL && outbound != NULL)
+        test_outbound_hook(outbound, test_outbound_data);
+
     /* Update session bookkeeping */
     self->last_activity = g_get_real_time() / G_USEC_PER_SEC;
     self->state = LC_SESSION_STATE_IDLE;
@@ -5617,6 +5851,15 @@ void
 lc_session_test_set_worker_hook(void (*hook)(void))
 {
     test_worker_hook = hook;
+}
+
+void
+lc_session_test_set_outbound_hook(void (*hook)(LcOutboundMessage *msg,
+                                              gpointer data),
+                                  gpointer data)
+{
+    test_outbound_hook = hook;
+    test_outbound_data = data;
 }
 
 void
@@ -6702,11 +6945,31 @@ drain_next_message(LcSession *self)
     if (!qm->continuation) {
         self->deltas_on = lc_inbound_message_get_deltas(qm->msg);
         self->parts_mode = (gint)lc_inbound_message_get_reply_parts(qm->msg);
+        self->part_turn++;
         self->part_runs = 0;
         self->parts_hold_rest = FALSE;
         g_string_truncate(self->part_text, 0);
         g_clear_pointer(&self->part_held, g_free);
-        g_queue_clear_full(self->part_queue, g_free);
+        g_ptr_array_set_size(self->run_parts, 0);
+        g_queue_clear_full(self->part_queue, session_part_free);
+        g_clear_pointer(&self->part_channel, g_free);
+        g_clear_pointer(&self->part_room, g_free);
+        g_clear_pointer(&self->part_thread, g_free);
+        g_clear_pointer(&self->part_target, g_free);
+        /*
+         * Only a live turn needs an address on the part.  end and last
+         * never emit one, and a cron or webhook turn does not either.
+         */
+        if (self->parts_mode == LC_REPLY_PARTS_LIVE) {
+            self->part_channel = g_strdup(
+                lc_inbound_message_get_channel_id(qm->msg));
+            self->part_room = g_strdup(
+                lc_inbound_message_get_room_id(qm->msg));
+            self->part_thread = g_strdup(
+                lc_inbound_message_get_thread_id(qm->msg));
+            self->part_target = g_strdup(
+                lc_inbound_message_get_sender_id(qm->msg));
+        }
         self->delta_seq = 0;
         self->delta_block = 0;
         self->delta_said = 0;
@@ -8162,4 +8425,42 @@ lc_session_has_fork_seed(LcSession *self)
     g_return_val_if_fail(LC_IS_SESSION(self), FALSE);
 
     return self->fork_login != NULL || self->fork_in_flight;
+}
+
+guint
+lc_session_get_reply_part_turn(LcSession *self)
+{
+    guint turn;
+
+    g_return_val_if_fail(LC_IS_SESSION(self), 0);
+
+    g_mutex_lock(&self->step_lock);
+    turn = self->part_turn;
+    g_mutex_unlock(&self->step_lock);
+
+    return turn;
+}
+
+guint
+lc_session_get_reply_part_run(LcSession *self)
+{
+    guint run;
+
+    g_return_val_if_fail(LC_IS_SESSION(self), 0);
+
+    g_mutex_lock(&self->step_lock);
+    run = self->part_runs;
+    g_mutex_unlock(&self->step_lock);
+
+    return run;
+}
+
+void
+lc_session_hold_reply_parts(LcSession *self)
+{
+    g_return_if_fail(LC_IS_SESSION(self));
+
+    g_mutex_lock(&self->step_lock);
+    self->parts_mode = LC_REPLY_PARTS_END;
+    g_mutex_unlock(&self->step_lock);
 }

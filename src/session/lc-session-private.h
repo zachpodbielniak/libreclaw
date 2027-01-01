@@ -226,6 +226,19 @@ void lc_turn_hold_release(LcTurnHold *hold);
 void lc_session_test_set_worker_hook(void (*hook)(void));
 
 /*
+ * lc_session_test_set_outbound_hook:
+ * @hook: (nullable): called on the worker with the reply, just before
+ *   it is handed back
+ * @data: passed to @hook
+ *
+ * A test hangs an attachment or a failure mark on a reply the CLI
+ * cannot produce.  Process-global, like the worker hook.
+ */
+void lc_session_test_set_outbound_hook(void (*hook)(LcOutboundMessage *msg,
+                                                   gpointer data),
+                                       gpointer data);
+
+/*
  * LcSessionBeforeCli:
  * @session: the session whose turn is on a worker
  * @msg: the message about to be given to the CLI

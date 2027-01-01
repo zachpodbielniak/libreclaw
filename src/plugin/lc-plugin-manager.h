@@ -87,6 +87,27 @@ lc_plugin_manager_scan(
 );
 
 /**
+ * lc_plugin_manager_load_file:
+ * @self: an #LcPluginManager
+ * @so_path: full path to one plugin .so
+ * @config: (nullable): the application configuration
+ *
+ * Loads and activates one plugin, the same way a scan loads one
+ * file.  Does not scan a directory.  Filter plugins are sorted by
+ * priority again when this one activates.
+ *
+ * Returns: %TRUE if the plugin activated
+ *
+ * Since: 0.53.0
+ */
+gboolean
+lc_plugin_manager_load_file(
+    LcPluginManager *self,
+    const gchar     *so_path,
+    LcConfig        *config
+);
+
+/**
  * lc_plugin_manager_get_plugins:
  * @self: an #LcPluginManager
  *

@@ -316,6 +316,18 @@ LcChannelManager *
 lc_app_get_channel_manager(LcApp *self);
 
 /**
+ * lc_app_get_plugin_manager:
+ * @self: the instance to query
+ *
+ * Returns: (transfer none) (nullable): the plugin manager, or %NULL
+ *   when plugins are not enabled.  Valid while the instance is unchanged.
+ *
+ * Since: 0.53.0
+ */
+struct _LcPluginManager *
+lc_app_get_plugin_manager(LcApp *self);
+
+/**
  * lc_app_get_device_verifier:
  * @self: the instance to query
  *
