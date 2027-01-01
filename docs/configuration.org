@@ -345,7 +345,7 @@ channels:
 #+end_src
 
 *** Claude settings (=ai.claude.settings_path=) (Since 0.27.0)
-Extra Claude settings for claude-code and claude-code-tmux sessions, as a file path (=~/= is expanded) or a JSON string: hooks, usually. claude-code passes them as =--settings=; claude-code-tmux already writes =--settings= for its readiness hooks and merges these in, appending hook arrays per event. A host that gates tool calls with a =PreToolUse= hook names its settings file here.
+Extra Claude settings for claude-code and claude-code-tmux sessions, as a file path (=~/= is expanded) or a JSON string: hooks, usually. claude-code passes them as =--settings=; claude-code-tmux already writes =--settings= for its readiness hooks and merges these in, appending hook arrays per event. A host that gates tool calls with a =PreToolUse= hook names its settings file here. Every session is given this path, its account directory and its configured command when the session is created, and again at the start of a turn that has a prepare step. A configuration reload pushes the three onto sessions that are already open.
 
 #+begin_src yaml
 ai:

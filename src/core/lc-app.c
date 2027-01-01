@@ -1295,6 +1295,54 @@ resume_data_free(ResumeData *data)
 }
 
 /*
+ * Accounts, the command an agent is started from, and Claude settings.
+ *
+ * One account and one command per CLI type: the first provider of that
+ * type that names one wins.  Stored before a provider is applied, because
+ * the swap builds a fresh client and the session applies both to whatever
+ * it builds.  Every turn goes through session_put_baseline(), and a
+ * session is born through on_session_created_baseline(), so a path that
+ * never sees a live channel message still starts the CLI with them.  A
+ * reload calls this on the sessions already open: the next baseline would,
+ * and a session the API, the dashboard or a command keeps does not take
+ * that path again.
+ */
+static void
+session_apply_accounts(LcApp *self, LcSession *session)
+{
+    GPtrArray *providers;
+    guint      pi;
+
+    if (self == NULL || session == NULL || self->config == NULL)
+        return;
+
+    providers = lc_config_get_ai_providers(self->config);
+    for (pi = 0; providers != NULL && pi < providers->len; pi++) {
+        LcProviderConfig *pc = g_ptr_array_index(providers, pi);
+        const gchar *cli_type = lc_provider_type_normalize(
+            lc_provider_config_get_provider_type(pc),
+            lc_provider_config_get_name(pc));
+
+        /* An unknown type is refused where the provider is applied. */
+        if (cli_type == NULL)
+            continue;
+
+        /* An ACP agent's command, like an account: first one wins. */
+        if (lc_provider_config_get_command(pc) != NULL)
+            lc_session_set_cli_command(
+                session, cli_type,
+                lc_config_get_ai_command_for(self->config, cli_type));
+
+        if (lc_provider_config_get_config_dir(pc) == NULL)
+            continue;
+        lc_session_set_config_dir(session, cli_type,
+                                  lc_provider_config_get_config_dir(pc));
+    }
+    lc_session_set_claude_settings(
+        session, lc_config_get_ai_claude_settings(self->config));
+}
+
+/*
  * The baseline of a turn: the configured default, or with ai.model a list
  * and no provider named, the first of the list.  Not on a fallback: the
  * session goes from there to an entry of the failover list, the primary
@@ -1304,6 +1352,9 @@ resume_data_free(ResumeData *data)
 static void
 session_put_baseline(LcApp *self, LcSession *session)
 {
+    /* Before the provider: the swap below builds a fresh client. */
+    session_apply_accounts(self, session);
+
     lc_session_set_config_error(session, NULL);
     if (lc_session_get_failover_index(session) <= 0 &&
         !apply_provider_to_session(
@@ -1368,9 +1419,12 @@ resume_tell_room(
 
 /*
  * A session is made with a Claude Code client, whatever ai.providers says.
- * The turns of a channel, a job and a webhook put the default on it before
- * they run; the API's and the dashboard's messages go to the session
- * directly, so it is put on here for them.
+ * session_put_baseline() puts the account, the command, the Claude
+ * settings and the default provider on it.  A channel turn, a job and a
+ * webhook call it again before they run, so a reload reaches them.  The
+ * API's and the dashboard's messages go to the session directly, so it
+ * is put on here for them, and a reload pushes it onto sessions already
+ * open.
  */
 static void
 on_session_created_baseline(LcSessionManager *manager, const gchar *key,
@@ -4881,6 +4935,22 @@ apply_config_reload(LcApp *self)
     g_warning("  Skipped (require restart): dashboard, "
               "database, plugins, routing_mode, agent identity, "
               "skills directory");
+
+    /*
+     * Accounts, commands and Claude settings.  A turn that goes through
+     * session_put_baseline() would read them on its next run.  The API,
+     * the dashboard and a command session do not.
+     */
+    if (self->session_manager != NULL) {
+        GList *sessions;
+        GList *link;
+
+        sessions = lc_session_manager_list_sessions(self->session_manager);
+        for (link = sessions; link != NULL; link = link->next)
+            session_apply_accounts(self, LC_SESSION(link->data));
+        g_list_free(sessions);
+        g_warning("  Reloaded: accounts, commands and Claude settings");
+    }
 
     g_warning("Config hot-reload complete");
 }
@@ -9244,43 +9314,9 @@ process_msg_after_stt(SttCtx *ctx, gchar *transcript)
         }
     }
 
-    /*
-     * Accounts and Claude settings before the provider: the swap below
-     * builds a fresh client, and the session applies both to whatever it
-     * builds.  One account per CLI type -- ai.providers entries of the same
-     * type with different directories cannot both be honoured, and the
-     * first one listed wins.
-     */
-    {
-        GPtrArray *providers = lc_config_get_ai_providers(self->config);
-        guint      pi;
-
-        for (pi = 0; providers != NULL && pi < providers->len; pi++) {
-            LcProviderConfig *pc = g_ptr_array_index(providers, pi);
-            const gchar *cli_type = lc_provider_type_normalize(
-                lc_provider_config_get_provider_type(pc),
-                lc_provider_config_get_name(pc));
-
-            /* An unknown type is refused where the provider is applied. */
-            if (cli_type == NULL)
-                continue;
-
-            /* An ACP agent's command, like an account: first one wins. */
-            if (lc_provider_config_get_command(pc) != NULL)
-                lc_session_set_cli_command(
-                    session, cli_type,
-                    lc_config_get_ai_command_for(self->config, cli_type));
-
-            if (lc_provider_config_get_config_dir(pc) == NULL)
-                continue;
-            lc_session_set_config_dir(session, cli_type,
-                                      lc_provider_config_get_config_dir(pc));
-        }
-        lc_session_set_claude_settings(
-            session, lc_config_get_ai_claude_settings(self->config));
-    }
-
-    /* What this message's turn runs with; applied when the turn starts */
+    /* What this message's turn runs with; applied when the turn starts.
+     * The account, the command and the Claude settings are on the
+     * baseline, which this turn's prepare applies. */
     choice = turn_choice_new(self, filtered_msg, has_prompt_override,
                              prompt_override_model, effort_override);
 
