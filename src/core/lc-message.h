@@ -576,6 +576,32 @@ void lc_inbound_message_set_session_dir(LcInboundMessage *msg,
 const gchar * lc_inbound_message_get_session_dir(const LcInboundMessage *msg);
 
 /**
+ * lc_inbound_message_set_restored:
+ * @msg: an #LcInboundMessage
+ * @restored: whether this message was rebuilt from the tracker
+ *
+ * A message taken back off the tracker after a restart.  Its task
+ * cgroup and session directory were stored, and the turn's worker
+ * checks them before the CLI is started.  A message the daemon just
+ * handed in is not restored, and those paths are used as the daemon
+ * sent them.
+ *
+ * Since: 0.53.0
+ */
+void lc_inbound_message_set_restored(LcInboundMessage *msg,
+                                     gboolean          restored);
+
+/**
+ * lc_inbound_message_get_restored:
+ * @msg: an #LcInboundMessage
+ *
+ * Returns: whether lc_inbound_message_set_restored() marked @msg
+ *
+ * Since: 0.53.0
+ */
+gboolean lc_inbound_message_get_restored(const LcInboundMessage *msg);
+
+/**
  * lc_inbound_message_set_sender_trusted:
  * @msg: an #LcInboundMessage
  * @trusted: whether the channel vouches that the sender is who the

@@ -45,6 +45,7 @@ struct _LcInboundMessage
     gchar     *session_room; /* the room the session is keyed by (Since 0.43.0) */
     gchar     *thread_root;  /* the Matrix thread's root event (Since 0.44.0) */
     gchar     *tracked_id;   /* in-flight tracker id, when one (Since 0.52.0) */
+    gboolean   restored;     /* rebuilt from the tracker (Since 0.53.0) */
     gint64     timestamp;
     GPtrArray *attachments;
     LcMessageHold *hold;     /* see lc-message-private.h, or NULL */
@@ -123,6 +124,7 @@ lc_inbound_message_copy(const LcInboundMessage *msg)
     copy->session_room = g_strdup(msg->session_room);
     copy->thread_root = g_strdup(msg->thread_root);
     copy->tracked_id = g_strdup(msg->tracked_id);
+    copy->restored = msg->restored;
     lc_inbound_message_set_hold(copy, msg->hold);
 
     return copy;
@@ -792,6 +794,23 @@ lc_inbound_message_get_session_dir(const LcInboundMessage *msg)
 {
     g_return_val_if_fail(msg != NULL, NULL);
     return msg->session_dir;
+}
+
+void
+lc_inbound_message_set_restored(LcInboundMessage *msg,
+                               gboolean          restored)
+{
+    g_return_if_fail(msg != NULL);
+
+    msg->restored = restored;
+}
+
+gboolean
+lc_inbound_message_get_restored(const LcInboundMessage *msg)
+{
+    g_return_val_if_fail(msg != NULL, FALSE);
+
+    return msg->restored;
 }
 
 /* ========================================================================= */

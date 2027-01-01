@@ -8,6 +8,7 @@
  */
 
 #include "libreclaw.h"
+#include "core/lc-message-private.h"
 #include "db/lc-database-private.h"
 #include "ai-glib.h"
 #include "hooks/lc-hooks-private.h"
@@ -19,10 +20,19 @@
 #include <glib-unix.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
+#include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <sys/statfs.h>
+#include <sys/syscall.h>
 #include <sys/xattr.h>
+#include <linux/openat2.h>
 #include <glib/gstdio.h>
+
+#ifndef CGROUP2_SUPER_MAGIC
+#define CGROUP2_SUPER_MAGIC 0x63677270
+#endif
 
 /* ========================================================================= */
 /* LcSession private structure                                               */
@@ -4290,6 +4300,314 @@ session_call_before_cli(LcSession *self, LcInboundMessage *msg)
     return ok;
 }
 
+/* "." or ".." as its own component.  A trailing slash is not one. */
+static gboolean
+path_has_dot_component(const gchar *path)
+{
+    const gchar *p;
+
+    p = path;
+    while (*p == '/')
+        p++;
+    while (*p != '\0') {
+        const gchar *slash;
+        gsize n;
+
+        slash = strchr(p, '/');
+        n = slash != NULL ? (gsize)(slash - p) : strlen(p);
+        if ((n == 1 && p[0] == '.') ||
+            (n == 2 && p[0] == '.' && p[1] == '.'))
+            return TRUE;
+        if (slash == NULL)
+            break;
+        p = slash + 1;
+    }
+    return FALSE;
+}
+
+/*
+ * The leaf clawtilla gives a task cgroup: "clawtilla-task-<id>" or
+ * "clawtilla-task-<id>.<generation>".  The id is the text before the
+ * first dot, and it is only letters, digits, '-' and '_'.  A name
+ * that is not that shape carries no task id.  NULL when it carries
+ * none.
+ */
+static gchar *
+cgroup_leaf_task_id(const gchar *path)
+{
+    g_autofree gchar *base = NULL;
+    const gchar *rest;
+    const gchar *dot;
+    const gchar *p;
+    gchar *task_id;
+
+    base = g_path_get_basename(path);
+    if (!g_str_has_prefix(base, "clawtilla-task-"))
+        return NULL;
+
+    rest = base + strlen("clawtilla-task-");
+    dot = strchr(rest, '.');
+    task_id = dot != NULL ? g_strndup(rest, (gsize)(dot - rest))
+                          : g_strdup(rest);
+    if (task_id[0] == '\0') {
+        g_free(task_id);
+        return NULL;
+    }
+    for (p = task_id; *p != '\0'; p++) {
+        if (!g_ascii_isalnum(*p) && *p != '-' && *p != '_') {
+            g_free(task_id);
+            return NULL;
+        }
+    }
+    return task_id;
+}
+
+/* One component at a time, never following a link. */
+static gint
+cgroup_open_walk(const gchar *path)
+{
+    gint dirfd;
+    const gchar *p;
+
+    dirfd = open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dirfd < 0)
+        return -1;
+
+    p = path;
+    while (*p == '/')
+        p++;
+    while (*p != '\0') {
+        const gchar *slash;
+        gsize n;
+        gchar name[NAME_MAX + 1];
+        gint next;
+
+        slash = strchr(p, '/');
+        n = slash != NULL ? (gsize)(slash - p) : strlen(p);
+        if (n == 0) {
+            p = slash + 1;
+            continue;
+        }
+        if (n > NAME_MAX) {
+            close(dirfd);
+            errno = ENAMETOOLONG;
+            return -1;
+        }
+        memcpy(name, p, n);
+        name[n] = '\0';
+        next = openat(dirfd, name,
+                      O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        close(dirfd);
+        if (next < 0)
+            return -1;
+        dirfd = next;
+        if (slash == NULL)
+            break;
+        p = slash + 1;
+    }
+    return dirfd;
+}
+
+/* The directory itself, not a link anywhere along the path. */
+static gint
+cgroup_open_nofollow(const gchar *path)
+{
+#if defined(__linux__) && defined(SYS_openat2)
+    struct open_how how;
+    long opened;
+
+    memset(&how, 0, sizeof(how));
+    how.flags = (guint64)(O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    how.resolve = RESOLVE_NO_SYMLINKS;
+    opened = syscall(SYS_openat2, AT_FDCWD, path, &how, sizeof(how));
+    if (opened >= 0 || errno != ENOSYS)
+        return (gint)opened;
+#endif
+    return cgroup_open_walk(path);
+}
+
+static gboolean
+cgroup_fd_is_v2(gint fd)
+{
+    struct statfs fs;
+
+    if (fstatfs(fd, &fs) < 0)
+        return FALSE;
+    return fs.f_type == (long)CGROUP2_SUPER_MAGIC;
+}
+
+/* Below /sys/fs/cgroup/, not the mount root itself. */
+static gboolean
+cgroup_path_is_placed(const gchar *path)
+{
+    if (!g_path_is_absolute(path))
+        return FALSE;
+    if (!g_str_has_prefix(path, "/sys/fs/cgroup/"))
+        return FALSE;
+    return path[strlen("/sys/fs/cgroup/")] != '\0';
+}
+
+/*
+ * The stored session directory, once its links are resolved.  Advisory:
+ * a path that is not an existing directory inside the workspace is not
+ * used, and the turn still runs.
+ */
+static gboolean
+session_resume_dir_ok(LcSession *self, const gchar *dir)
+{
+    gchar *real;
+    gchar *root;
+    gboolean ok = FALSE;
+
+    if (self->workspace == NULL || self->workspace[0] == '\0')
+        return FALSE;
+    if (!g_path_is_absolute(dir) || strchr(dir, '\n') != NULL)
+        return FALSE;
+    if (path_has_dot_component(dir))
+        return FALSE;
+
+    /* realpath() fails for what is not there, which is a no as well. */
+    real = realpath(dir, NULL);
+    root = realpath(self->workspace, NULL);
+    if (real != NULL && root != NULL) {
+        gsize n = strlen(root);
+
+        ok = strncmp(real, root, n) == 0 &&
+             (real[n] == '\0' || real[n] == '/' || g_str_equal(root, "/")) &&
+             g_file_test(real, G_FILE_TEST_IS_DIR);
+    }
+    free(real);
+    free(root);
+
+    return ok;
+}
+
+static gboolean
+session_resume_refuse(GError **error)
+{
+    g_set_error_literal(error, LC_ERROR, LC_ERROR_RESUME_HELD,
+                        "stored task cgroup was not used");
+    return FALSE;
+}
+
+/*
+ * Worker thread.  A restored message's stored paths.  A live message
+ * is left to the open drain_next_message() already did.  A cgroup that
+ * is not there means the task ended.  Any other failure asks the room,
+ * through the same LC_ERROR_RESUME_HELD the started-flag write uses.
+ * A session directory that does not check out is dropped, and the turn
+ * runs without it.
+ */
+static gboolean
+session_resume_bind(LcSession        *self,
+                    LcInboundMessage *msg,
+                    AiCliClient      *client,
+                    GError          **error)
+{
+    const gchar *session_dir;
+    const gchar *cgroup;
+    const gchar *task_id;
+    const gchar *tracked;
+    g_autofree gchar *carried = NULL;
+    g_autofree gchar *joined = NULL;
+    g_autoptr(GError) local_error = NULL;
+    gint fd;
+    gint saved;
+
+    if (!lc_inbound_message_get_restored(msg))
+        return TRUE;
+
+    session_dir = lc_inbound_message_get_session_dir(msg);
+    if (session_dir != NULL && !session_resume_dir_ok(self, session_dir)) {
+        tracked = lc_inbound_message_get_tracked_id(msg);
+        g_warning("Resume '%s': stored session directory is not used",
+                  tracked != NULL ? tracked : "(none)");
+        lc_inbound_message_set_session_dir(msg, NULL);
+        session_dir = NULL;
+    }
+    if (client != NULL) {
+        if (session_dir != NULL)
+            ai_cli_client_set_env(client, "CLAWT_SESSION_DIR", session_dir);
+        else
+            ai_cli_client_unset_env(client, "CLAWT_SESSION_DIR");
+    }
+
+    cgroup = lc_inbound_message_get_task_cgroup(msg);
+    task_id = lc_inbound_message_get_task_id(msg);
+    if (cgroup == NULL || cgroup[0] == '\0') {
+        if (client != NULL)
+            ai_cli_client_set_cgroup(client, NULL, NULL);
+        return TRUE;
+    }
+
+    if (path_has_dot_component(cgroup) || !cgroup_path_is_placed(cgroup))
+        return session_resume_refuse(error);
+
+    carried = cgroup_leaf_task_id(cgroup);
+    if (carried != NULL && g_strcmp0(carried, task_id) != 0)
+        return session_resume_refuse(error);
+
+    fd = cgroup_open_nofollow(cgroup);
+    if (fd < 0) {
+        saved = errno;
+        if (saved == ENOENT) {
+            g_message("Session '%s': skipped a turn of task %s, which has "
+                      "ended", self->session_key,
+                      task_id != NULL ? task_id : "(none)");
+            g_set_error(error, LC_ERROR, LC_ERROR_TASK_ENDED,
+                        "task %s has ended",
+                        task_id != NULL ? task_id : "(none)");
+            return FALSE;
+        }
+        return session_resume_refuse(error);
+    }
+
+    {
+        gboolean v2;
+        gboolean ended;
+
+        v2 = cgroup_fd_is_v2(fd);
+        ended = task_cgroup_has_ended(fd);
+        if (!v2 || ended) {
+            close(fd);
+            if (ended) {
+                g_message("Session '%s': skipped a turn of task %s, which has "
+                          "ended", self->session_key,
+                          task_id != NULL ? task_id : "(none)");
+                g_set_error(error, LC_ERROR, LC_ERROR_TASK_ENDED,
+                            "task %s has ended",
+                            task_id != NULL ? task_id : "(none)");
+                return FALSE;
+            }
+            return session_resume_refuse(error);
+        }
+    }
+
+    /*
+     * Join through the directory just opened.  A path walked again
+     * could be a link that was not there a moment ago.  /proc/self/fd
+     * names that directory, and cgroup.procs is the final component.
+     */
+    g_clear_fd(&self->task_cgroup_fd, NULL);
+    self->task_cgroup_fd = fd;
+    joined = g_strdup_printf("/proc/self/fd/%d", fd);
+    if (client == NULL)
+        return TRUE;
+    if (ai_cli_client_set_cgroup(client, joined, &local_error))
+        return TRUE;
+
+    if (g_error_matches(local_error, AI_ERROR, AI_ERROR_NOT_SUPPORTED)) {
+        if (!self->said_no_cgroup)
+            g_message("Session '%s': tasks run outside their cgroups: %s",
+                      self->session_key, local_error->message);
+        self->said_no_cgroup = TRUE;
+        return TRUE;
+    }
+
+    g_clear_fd(&self->task_cgroup_fd, NULL);
+    return session_resume_refuse(error);
+}
+
 /*
  * Thread function for processing a message synchronously via the
  * AI CLI client. Runs in a GTask worker thread to avoid blocking
@@ -4334,6 +4652,16 @@ process_message_thread_func(
      * ref the client would be freed under us (heap-use-after-free).
      */
     g_autoptr(AiCliClient) cli_client = g_object_ref(self->ai_client);
+
+    /*
+     * A restored cgroup and session directory are checked here, before
+     * hooks and before the CLI.  A live message returns at once:
+     * drain_next_message() already opened its cgroup.
+     */
+    if (!session_resume_bind(self, msg, cli_client, &error)) {
+        g_task_return_error(task, error);
+        return;
+    }
 
     /*
      * Run session_start hooks if this is a brand-new session.
@@ -5949,7 +6277,15 @@ session_apply_task(LcSession *self, const LcInboundMessage *msg,
     else
         ai_cli_client_unset_env(self->ai_client, "CLAWTILLA_TASK_ID");
 
+    /*
+     * A restored path is opened on the turn's worker.  The open below
+     * follows links, and a path read back from the store is not trusted
+     * that far.  A live message from the daemon keeps this open.
+     */
     g_clear_fd(&self->task_cgroup_fd, NULL);
+    if (lc_inbound_message_get_restored(msg))
+        return;
+
     if (task_id != NULL && cgroup_dir != NULL) {
         self->task_cgroup_fd = open(cgroup_dir,
                                     O_RDONLY | O_DIRECTORY | O_CLOEXEC);
@@ -6116,7 +6452,15 @@ drain_next_message(LcSession *self)
         const gchar *session_dir =
             lc_inbound_message_get_session_dir(qm->msg);
 
-        if (session_dir != NULL)
+        /*
+         * A restored directory is advisory and is checked on the
+         * worker, which sets this only when the path is inside the
+         * workspace.  Leaving the stored value here would hand the
+         * CLI a path the check then rejects.
+         */
+        if (lc_inbound_message_get_restored(qm->msg))
+            ai_cli_client_unset_env(self->ai_client, "CLAWT_SESSION_DIR");
+        else if (session_dir != NULL)
             ai_cli_client_set_env(self->ai_client, "CLAWT_SESSION_DIR",
                                   session_dir);
         else

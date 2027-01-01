@@ -366,8 +366,11 @@ lc_message_tracker_resume_apply(
      * relayed is relayed: announcing it as a person's turn would lift
      * the hop and budget limits.  thread_id has no setter; the caller
      * passes lc_tracked_message_get_thread_id() to
-     * lc_inbound_message_new().
+     * lc_inbound_message_new().  The stored cgroup and session
+     * directory are copied as they were written.  The turn's worker
+     * checks them; this function does not open either path.
      */
+    lc_inbound_message_set_restored(resume, TRUE);
     lc_inbound_message_set_sender_trusted(resume, FALSE);
     lc_inbound_message_set_overrides_allowed(resume, FALSE);
     relayed = (msg->turn_facts == 1 && msg->relayed == 0) ? FALSE : TRUE;

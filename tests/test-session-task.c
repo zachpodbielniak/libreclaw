@@ -10,8 +10,18 @@
 #include <fcntl.h>
 #include <glib/gstdio.h>
 #include <string.h>
+#include <sys/mount.h>
 #include <sys/xattr.h>
 #include <unistd.h>
+
+#define SESSION_DIR_CLAUDE                                                     \
+    "#!/bin/sh\n"                                                              \
+    "echo ran >> \"$0.ran\"\n"                                                  \
+    "cat > /dev/null\n"                                                        \
+    "sd=\"${CLAWT_SESSION_DIR-unset}\"\n"                                      \
+    "echo \"{\\\"type\\\":\\\"system\\\",\\\"subtype\\\":\\\"init\\\",\\\"session_id\\\":\\\"s-$$\\\"}\"\n" \
+    "echo \"{\\\"type\\\":\\\"assistant\\\",\\\"message\\\":{\\\"content\\\":[{\\\"type\\\":\\\"text\\\",\\\"text\\\":\\\"$sd\\\"}]}}\"\n" \
+    "echo \"{\\\"type\\\":\\\"result\\\",\\\"subtype\\\":\\\"success\\\",\\\"result\\\":\\\"$sd\\\",\\\"session_id\\\":\\\"s-$$\\\",\\\"usage\\\":{\\\"input_tokens\\\":1,\\\"output_tokens\\\":1}}\"\n"
 
 #define FAKE_CLAUDE                                                            \
     "#!/bin/sh\n"                                                              \
@@ -154,6 +164,63 @@ run_turn(Fixture *fx, const gchar *task_id, const gchar *cgroup_dir,
 
     start_turn(fx, &turn, task_id, cgroup_dir);
     return finish_turn(&turn, error);
+}
+
+/*
+ * A message rebuilt from a tracker row.  resume_apply() is what a
+ * restart uses, so the restored flag is set there and not by the test.
+ */
+static gchar *
+run_restored_full(Fixture *fx, const gchar *task_id, const gchar *cgroup,
+                  const gchar *session_dir, gboolean expect_dir_drop,
+                  GError **error)
+{
+    g_autoptr(LcMessageTracker) tracker = NULL;
+    g_autoptr(LcInboundMessage) msg = NULL;
+    g_autofree gchar *tracked_id = NULL;
+    GList *rows = NULL;
+    Turn turn = { 0 };
+    gchar *said;
+
+    tracker = lc_message_tracker_new(NULL);
+    tracked_id = lc_message_tracker_add_turn(
+        tracker, "clawtilla:agent", NULL, "clawtilla", "dm:chief:operator",
+        "operator", "go on", TRUE, FALSE, NULL, NULL, task_id, cgroup,
+        session_dir);
+    g_assert_nonnull(tracked_id);
+    rows = lc_message_tracker_list(tracker);
+    g_assert_cmpuint(g_list_length(rows), ==, 1);
+    msg = lc_inbound_message_new("clawtilla", "operator", "operator",
+                                 "dm:chief:operator", NULL, "go on", 0);
+    lc_message_tracker_resume_apply(rows->data, msg);
+    /*
+     * After the tracker's own "Message tracked" line.  The warning is
+     * the next LibreClaw warning, from the worker, and it is the whole
+     * line: the id and the reason, not the path and not the text.
+     */
+    if (expect_dir_drop) {
+        g_test_expect_message("LibreClaw", G_LOG_LEVEL_INFO,
+                              "*message queued from*");
+        g_test_expect_message("LibreClaw", G_LOG_LEVEL_INFO,
+                              "*processing message*");
+        g_test_expect_message(
+            "LibreClaw", G_LOG_LEVEL_WARNING,
+            "Resume '(none)': stored session directory is not used");
+    }
+    lc_session_process_message_async(fx->session, msg, NULL, on_turn_finish,
+                                     &turn);
+    said = finish_turn(&turn, error);
+    if (expect_dir_drop)
+        g_test_assert_expected_messages();
+    g_list_free_full(rows, (GDestroyNotify)lc_tracked_message_free);
+    return said;
+}
+
+static gchar *
+run_restored(Fixture *fx, const gchar *task_id, const gchar *cgroup,
+             const gchar *session_dir, GError **error)
+{
+    return run_restored_full(fx, task_id, cgroup, session_dir, FALSE, error);
 }
 
 static gboolean
@@ -402,6 +469,242 @@ test_a_turn_ended_with_its_task_is_not_a_failure(Fixture *fx,
     g_assert_error(error, LC_ERROR, LC_ERROR_TASK_ENDED);
 }
 
+/* A stored path outside the hierarchy is not a cgroup, even if it exists. */
+static void
+test_restored_cgroup_outside_asks(Fixture *fx, gconstpointer data)
+{
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *said = NULL;
+
+    (void)data;
+
+    said = run_restored(fx, "task-01a", fx->dir, NULL, &error);
+    g_assert_null(said);
+    g_assert_error(error, LC_ERROR, LC_ERROR_RESUME_HELD);
+    g_assert_false(cli_ran(fx));
+}
+
+/* The leaf's task id is checked before the directory is opened. */
+static void
+test_restored_cgroup_wrong_id_asks(Fixture *fx, gconstpointer data)
+{
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *said = NULL;
+
+    (void)data;
+
+    said = run_restored(fx, "task-01a",
+                        "/sys/fs/cgroup/clawtilla-task-other-task", NULL,
+                        &error);
+    g_assert_null(said);
+    g_assert_error(error, LC_ERROR, LC_ERROR_RESUME_HELD);
+    g_assert_false(cli_ran(fx));
+}
+
+/* "." and ".." are refused as components, not followed. */
+static void
+test_restored_cgroup_dotdot_asks(Fixture *fx, gconstpointer data)
+{
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *said = NULL;
+
+    (void)data;
+
+    said = run_restored(fx, "task-01a", "/sys/fs/cgroup/../../../etc", NULL,
+                        &error);
+    g_assert_null(said);
+    g_assert_error(error, LC_ERROR, LC_ERROR_RESUME_HELD);
+    g_assert_false(cli_ran(fx));
+}
+
+/* Gone, after the name checks, still means the task has ended. */
+static void
+test_restored_cgroup_missing_skips(Fixture *fx, gconstpointer data)
+{
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *said = NULL;
+
+    (void)data;
+
+    said = run_restored(fx, "task-01a",
+                        "/sys/fs/cgroup/clawtilla-task-task-01a", NULL,
+                        &error);
+    g_assert_null(said);
+    g_assert_error(error, LC_ERROR, LC_ERROR_TASK_ENDED);
+    g_assert_false(cli_ran(fx));
+}
+
+/* A link anywhere on the path is not a cgroup directory. */
+static void
+test_restored_cgroup_link_asks(Fixture *fx, gconstpointer data)
+{
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *own = own_cgroup_relpath();
+    g_autofree gchar *own_dir = NULL;
+    g_autofree gchar *link = NULL;
+    g_autofree gchar *said = NULL;
+    gchar *why = NULL;
+
+    (void)data;
+
+    if (own == NULL) {
+        g_test_skip("no cgroup v2 hierarchy");
+        return;
+    }
+    own_dir = cgroup_fs_dir(own);
+    link = g_build_filename(own_dir, "clawtilla-task-task-01a", NULL);
+    if (symlink(fx->dir, link) != 0) {
+        why = g_strdup_printf("cannot plant a cgroup link: %s",
+                              g_strerror(errno));
+        g_test_skip(why);
+        g_free(why);
+        return;
+    }
+
+    said = run_restored(fx, "task-01a", link, NULL, &error);
+    g_unlink(link);
+    g_assert_null(said);
+    g_assert_error(error, LC_ERROR, LC_ERROR_RESUME_HELD);
+    g_assert_false(cli_ran(fx));
+}
+
+/* A directory on the path that is not a cgroup v2 filesystem. */
+static void
+test_restored_cgroup_not_v2_asks(Fixture *fx, gconstpointer data)
+{
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *own = own_cgroup_relpath();
+    g_autofree gchar *own_dir = NULL;
+    g_autofree gchar *dir = NULL;
+    g_autofree gchar *said = NULL;
+    gchar *why = NULL;
+
+    (void)data;
+
+    if (own == NULL) {
+        g_test_skip("no cgroup v2 hierarchy");
+        return;
+    }
+    own_dir = cgroup_fs_dir(own);
+    dir = g_build_filename(own_dir, "lc-not-v2", NULL);
+    if (g_mkdir(dir, 0755) != 0) {
+        why = g_strdup_printf("cannot make a cgroup to cover: %s",
+                              g_strerror(errno));
+        g_test_skip(why);
+        g_free(why);
+        return;
+    }
+    if (mount("tmpfs", dir, "tmpfs", 0, NULL) != 0) {
+        why = g_strdup_printf("cannot mount a non-cgroup filesystem: %s",
+                              g_strerror(errno));
+        g_rmdir(dir);
+        g_test_skip(why);
+        g_free(why);
+        return;
+    }
+
+    said = run_restored(fx, "task-01a", dir, NULL, &error);
+    umount(dir);
+    g_rmdir(dir);
+    g_assert_null(said);
+    g_assert_error(error, LC_ERROR, LC_ERROR_RESUME_HELD);
+    g_assert_false(cli_ran(fx));
+}
+
+/* The name does not carry a task id, so a real child cgroup is joined. */
+static void
+test_restored_cgroup_runs(Fixture *fx, gconstpointer data)
+{
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *own = own_cgroup_relpath();
+    g_autofree gchar *name = NULL;
+    g_autofree gchar *dir = make_child_cgroup(&name);
+    g_autofree gchar *said = NULL;
+    g_autofree gchar *want = NULL;
+
+    (void)data;
+
+    if (dir == NULL)
+        return;
+
+    said = run_restored(fx, "task-01a", dir, NULL, &error);
+    g_assert_no_error(error);
+    want = g_strdup_printf("task=task-01a cg=%s/%s", own, name);
+    g_assert_cmpstr(said, ==, want);
+    g_assert_cmpint(g_rmdir(dir), ==, 0);
+}
+
+static void
+use_session_dir_cli(Fixture *fx)
+{
+    g_assert_true(g_file_set_contents(fx->cli, SESSION_DIR_CLAUDE, -1, NULL));
+    g_assert_cmpint(g_chmod(fx->cli, 0700), ==, 0);
+}
+
+/* Lexically inside the workspace, and a link to somewhere else. */
+static void
+test_restored_session_dir_link_is_dropped(Fixture *fx, gconstpointer data)
+{
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *outside = NULL;
+    g_autofree gchar *link = NULL;
+    g_autofree gchar *said = NULL;
+
+    (void)data;
+
+    use_session_dir_cli(fx);
+    outside = g_dir_make_tmp("lc-session-outside-XXXXXX", &error);
+    g_assert_no_error(error);
+    link = g_build_filename(fx->dir, "room-link", NULL);
+    g_assert_cmpint(symlink(outside, link), ==, 0);
+
+    said = run_restored_full(fx, NULL, NULL, link, TRUE, &error);
+    g_unlink(link);
+    g_rmdir(outside);
+    g_assert_no_error(error);
+    g_assert_cmpstr(said, ==, "unset");
+}
+
+/* Not inside the workspace at all. */
+static void
+test_restored_session_dir_outside_is_dropped(Fixture *fx, gconstpointer data)
+{
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *outside = NULL;
+    g_autofree gchar *said = NULL;
+
+    (void)data;
+
+    use_session_dir_cli(fx);
+    outside = g_dir_make_tmp("lc-session-outside-XXXXXX", &error);
+    g_assert_no_error(error);
+
+    said = run_restored_full(fx, NULL, NULL, outside, TRUE, &error);
+    g_rmdir(outside);
+    g_assert_no_error(error);
+    g_assert_cmpstr(said, ==, "unset");
+}
+
+/* An existing directory inside the workspace is still handed to the CLI. */
+static void
+test_restored_session_dir_inside_is_kept(Fixture *fx, gconstpointer data)
+{
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *inside = NULL;
+    g_autofree gchar *said = NULL;
+
+    (void)data;
+
+    use_session_dir_cli(fx);
+    inside = g_build_filename(fx->dir, "room", NULL);
+    g_assert_cmpint(g_mkdir(inside, 0700), ==, 0);
+
+    said = run_restored(fx, NULL, NULL, inside, &error);
+    g_rmdir(inside);
+    g_assert_no_error(error);
+    g_assert_cmpstr(said, ==, inside);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -428,6 +731,35 @@ main(int argc, char *argv[])
                Fixture, NULL, fixture_setup,
                test_a_turn_ended_with_its_task_is_not_a_failure,
                fixture_teardown);
+    g_test_add("/session-task/restored-cgroup-outside-asks", Fixture, NULL,
+               fixture_setup, test_restored_cgroup_outside_asks,
+               fixture_teardown);
+    g_test_add("/session-task/restored-cgroup-wrong-id-asks", Fixture, NULL,
+               fixture_setup, test_restored_cgroup_wrong_id_asks,
+               fixture_teardown);
+    g_test_add("/session-task/restored-cgroup-dotdot-asks", Fixture, NULL,
+               fixture_setup, test_restored_cgroup_dotdot_asks,
+               fixture_teardown);
+    g_test_add("/session-task/restored-cgroup-missing-skips", Fixture, NULL,
+               fixture_setup, test_restored_cgroup_missing_skips,
+               fixture_teardown);
+    g_test_add("/session-task/restored-cgroup-link-asks", Fixture, NULL,
+               fixture_setup, test_restored_cgroup_link_asks,
+               fixture_teardown);
+    g_test_add("/session-task/restored-cgroup-not-v2-asks", Fixture, NULL,
+               fixture_setup, test_restored_cgroup_not_v2_asks,
+               fixture_teardown);
+    g_test_add("/session-task/restored-cgroup-runs", Fixture, NULL,
+               fixture_setup, test_restored_cgroup_runs, fixture_teardown);
+    g_test_add("/session-task/restored-session-dir-link-is-dropped",
+               Fixture, NULL, fixture_setup,
+               test_restored_session_dir_link_is_dropped, fixture_teardown);
+    g_test_add("/session-task/restored-session-dir-outside-is-dropped",
+               Fixture, NULL, fixture_setup,
+               test_restored_session_dir_outside_is_dropped, fixture_teardown);
+    g_test_add("/session-task/restored-session-dir-inside-is-kept",
+               Fixture, NULL, fixture_setup,
+               test_restored_session_dir_inside_is_kept, fixture_teardown);
 
     return g_test_run();
 }
