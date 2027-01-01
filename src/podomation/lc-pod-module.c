@@ -22,12 +22,20 @@
 /* Private structure                                                    */
 /* ------------------------------------------------------------------ */
 
+/* What the log last said about one kind of late verdict. */
+typedef struct {
+	gint64 logged_at;  /* monotonic; 0 before the first line */
+	guint  left_out;   /* misses since, not logged */
+} MissLog;
+
 struct _LcPodModule {
 	PodModule          parent_instance;
 
 	gpointer           app;            /* borrowed LcApp* — no ref */
 	LcPodInterceptCtx *intercept_ctx;  /* borrowed; direct callers only */
-	guint              warned;         /* unapplied verdicts already logged */
+	guint              warned;         /* calls with no message, logged */
+	LcPodModule       *root;           /* (owned): the template, or NULL */
+	MissLog            misses[2][2];   /* the template's: [event][call] */
 	gboolean           source_started; /* whether start() has been called */
 
 	/* Signal handler IDs for cleanup on deactivate */
@@ -83,52 +91,127 @@ verdict_for(LcPodModule *self,
 		? g_hash_table_lookup(verdicts, event_data) : NULL;
 }
 
-/*
- * Says once per pod, event and call that a verdict went nowhere, and
- * returns whether the event was one that carries a message.  Only
- * on_message and on_response carry a message, told apart by the fields
- * lc_podomation_filter_inbound() and _outbound() put in the event.
- * Called with verdict_lock held.
- */
-static gboolean
-warn_verdict_unapplied(LcPodModule *self,
-                       GVariant    *event_data,
-                       const gchar *call,
-                       gboolean     blocking)
+/* Guarded by verdict_lock. */
+static gint64 miss_interval_us = 60 * G_USEC_PER_SEC;
+
+void
+lc_pod_verdict_set_log_interval(gint64 interval_us)
 {
-	const gchar *event = "another event";
-	guint kind = 0;
-	guint bit;
+	g_mutex_lock(&verdict_lock);
+	miss_interval_us = interval_us;
+	g_mutex_unlock(&verdict_lock);
+}
 
-	if (event_data != NULL &&
-	    g_variant_is_of_type(event_data, G_VARIANT_TYPE_VARDICT)) {
-		g_autoptr(GVariant) sender = NULL;
-		g_autoptr(GVariant) html = NULL;
+/*
+ * Which message @event_data is: 0 for on_message, 1 for on_response,
+ * told apart by the fields lc_podomation_filter_inbound() and
+ * _outbound() put in the event, or -1 for an event that carries none.
+ */
+static gint
+message_event_kind(GVariant *event_data)
+{
+	static const gchar *const inbound[] = {
+		"sender", "channel", "room", "body", "thread_id", NULL };
+	static const gchar *const outbound[] = {
+		"channel", "room", "body", "html_body", "thread_id", NULL };
+	const gchar *const *fields[2];
+	gint kind;
 
-		sender = g_variant_lookup_value(event_data, "sender", NULL);
-		html = g_variant_lookup_value(event_data, "html_body", NULL);
-		if (sender != NULL && html == NULL) {
-			event = "on_message";
-			kind = 1;
-		} else if (html != NULL) {
-			event = "on_response";
-			kind = 2;
+	fields[0] = inbound;
+	fields[1] = outbound;
+
+	if (!g_variant_is_of_type(event_data, G_VARIANT_TYPE_VARDICT))
+		return -1;
+
+	for (kind = 0; kind < 2; kind++) {
+		guint i;
+
+		for (i = 0; fields[kind][i] != NULL; i++) {
+			g_autoptr(GVariant) value = NULL;
+
+			value = g_variant_lookup_value(event_data,
+			                               fields[kind][i], NULL);
+			if (value == NULL)
+				break;
 		}
+		if (fields[kind][i] == NULL)
+			return kind;
 	}
 
-	bit = 1u << (kind * 2 + (blocking ? 1 : 0));
-	if (self->warned & bit)
-		return kind != 0;
-	self->warned |= bit;
+	return -1;
+}
 
-	g_warning("LcPodModule: %s called outside interception context: a rule "
-	          "on %s asked for it, but no message was waiting for the "
-	          "answer, so it was NOT %s. Only rules on on_message and "
-	          "on_response can do this, and only while the engine is not "
-	          "busy with another handler. Logged once for this pod.",
-	          call, event, blocking ? "blocked" : "modified");
+/*
+ * A verdict found no message waiting for it: says so, and returns what
+ * the handler returns.  Called without verdict_lock, which is not held
+ * across a log call: a log handler may come back here.
+ *
+ * A late verdict on a message is logged every time, but at most one line
+ * a minute for each event and call.  A rule on an event with no message
+ * is logged once.  Neither is a failed handler: after five of those the
+ * engine stops running the pod, and its rules would be off for the
+ * messages they are in time for.  Only a direct call with no event data
+ * fails.
+ */
+static gboolean
+verdict_missed(LcPodModule *self,
+               GVariant    *event_data,
+               gboolean     blocking)
+{
+	LcPodModule *root = self->root != NULL ? self->root : self;
+	const gchar *call = blocking ? "block_message" : "modify_message";
+	const gchar *done = blocking ? "blocked" : "modified";
+	const gchar *channel = "";
+	const gchar *room = "";
+	gint kind;
+	gboolean say = FALSE;
+	guint left_out = 0;
 
-	return kind != 0;
+	kind = event_data != NULL ? message_event_kind(event_data) : -1;
+
+	g_mutex_lock(&verdict_lock);
+	if (kind < 0) {
+		guint bit = 1u << (blocking ? 1 : 0);
+
+		say = (self->warned & bit) == 0;
+		self->warned |= bit;
+	} else {
+		MissLog *log = &root->misses[kind][blocking ? 1 : 0];
+		gint64 now = g_get_monotonic_time();
+
+		if (log->logged_at == 0 ||
+		    now - log->logged_at >= miss_interval_us) {
+			say = TRUE;
+			left_out = log->left_out;
+			log->left_out = 0;
+			log->logged_at = now;
+		} else {
+			log->left_out++;
+		}
+	}
+	g_mutex_unlock(&verdict_lock);
+
+	if (!say)
+		return event_data != NULL;
+
+	if (kind < 0) {
+		g_warning("LcPodModule: %s called outside interception context: "
+		          "nothing was %s. Only a rule on on_message or "
+		          "on_response has a message to act on. Logged once.",
+		          call, done);
+	} else {
+		g_variant_lookup(event_data, "channel", "&s", &channel);
+		g_variant_lookup(event_data, "room", "&s", &room);
+		g_warning("LcPodModule: %s came too late for a message on %s "
+		          "(channel '%s', room '%s'): it was NOT %s and has gone "
+		          "through. The engine was busy with another handler, or "
+		          "the rule waited before asking. %u more like this not "
+		          "logged since the last line.",
+		          call, kind == 0 ? "on_message" : "on_response",
+		          channel, room, done, left_out);
+	}
+
+	return event_data != NULL;
 }
 
 /*
@@ -404,11 +487,11 @@ lc_pod_module_get_help(PodModule *base)
 		"  - Constructor takes no arguments: lc_event->new().\n"
 		"  - A pod declaration is required before binding events.\n"
 		"  - block_message and modify_message only work in rules on\n"
-		"    on_message and on_response (since 0.52.1; before, they had\n"
+		"    on_message and on_response (since 0.52.0; before, they had\n"
 		"    no effect). A rule that runs late, because the engine is\n"
 		"    waiting on another handler or the rule itself waits first,\n"
 		"    is too late: the message has gone through, and the log says\n"
-		"    so.\n"
+		"    so, at most once a minute for each event and call.\n"
 		"  - Event data is accessible via {event->field} interpolation.\n"
 		"  - This module is registered automatically by libreclaw and\n"
 		"    does not need to be loaded as an external .so.\n";
@@ -550,18 +633,8 @@ handler_block_message(LcPodModule *self,
 	g_mutex_lock(&verdict_lock);
 	ctx = verdict_for(self, event_data);
 	if (ctx == NULL) {
-		gboolean late;
-
-		/*
-		 * A late verdict on a real message is not reported as a
-		 * failed handler: after five of those the engine stops
-		 * running the pod, and the rule would be off for the
-		 * messages it is in time for.
-		 */
-		late = warn_verdict_unapplied(self, event_data,
-		                              "block_message", TRUE);
 		g_mutex_unlock(&verdict_lock);
-		return late;
+		return verdict_missed(self, event_data, TRUE);
 	}
 
 	ctx->verdict = LC_POD_VERDICT_BLOCK;
@@ -585,18 +658,8 @@ handler_modify_message(LcPodModule *self,
 	g_mutex_lock(&verdict_lock);
 	ctx = verdict_for(self, event_data);
 	if (ctx == NULL) {
-		gboolean late;
-
-		/*
-		 * A late verdict on a real message is not reported as a
-		 * failed handler: after five of those the engine stops
-		 * running the pod, and the rule would be off for the
-		 * messages it is in time for.
-		 */
-		late = warn_verdict_unapplied(self, event_data,
-		                              "modify_message", FALSE);
 		g_mutex_unlock(&verdict_lock);
-		return late;
+		return verdict_missed(self, event_data, FALSE);
 	}
 
 	if (new_body == NULL) {
@@ -991,6 +1054,7 @@ lc_pod_module_finalize(GObject *object)
 	LcPodModule *self = LC_POD_MODULE(object);
 
 	g_clear_pointer(&self->signal_ids, g_ptr_array_unref);
+	g_clear_object(&self->root);
 
 	G_OBJECT_CLASS(lc_pod_module_parent_class)->finalize(object);
 }
@@ -1045,6 +1109,8 @@ lc_pod_module_create_instance(PodModule   *base,
 
 	instance = lc_pod_module_new();
 	instance->app = self->app;
+	/* One log limit for all the pods made from this template */
+	instance->root = g_object_ref(self);
 
 	/*
 	 * Forward events from template to this instance.

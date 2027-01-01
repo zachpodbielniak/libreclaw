@@ -35,4 +35,12 @@ void lc_pod_verdict_open(GVariant          *event_data,
  */
 void lc_pod_verdict_close(GVariant *event_data);
 
+/*
+ * lc_pod_verdict_set_log_interval:
+ * @interval_us: microseconds between two log lines about late verdicts
+ *
+ * One minute unless a test says otherwise.
+ */
+void lc_pod_verdict_set_log_interval(gint64 interval_us);
+
 G_END_DECLS

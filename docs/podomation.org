@@ -191,20 +191,30 @@ These are only valid during =on_message= or =on_response= events:
 | =block_message=  | =reason=   | Drop the in-flight message         |
 | =modify_message= | =new_body= | Replace the in-flight message body |
 
-Since 0.52.1 (before this version the two calls had no effect: every rule using them let the message through unchanged and logged =called outside interception context=).
+Since 0.52.0 (before this version the two calls had no effect: every rule using them let the message through unchanged and logged =called outside interception context=).
 
 Both =lc_event->block_message()= and =<pod>->block_message()= work, from any number of pods. If both block and modify are called for the same message, block takes priority, whichever rule ran first.
 
-A modified inbound message keeps the sender's trust, attachments and session fields. A modified reply keeps its room, thread, mentions, attachments and failure mark; its HTML body and its split into parts are dropped, since both are the old text.
+A modified inbound message keeps the sender's trust, attachments and session fields. A modified reply keeps its room, thread, mentions and attachments; its HTML body and its split into parts are dropped, since both are the old text. The reply of a turn that ended in an error stays marked as failed, with the fixed reason "the turn ended in an error" in place of the first line of the old text.
 
 *The verdict has to be given before the filter returns.* It is not, and the message goes through unfiltered, when:
 
 - the engine is busy: a handler of any rule is waiting for an answer (=http=, =ai=, a container), so the event is queued and its rules run later
 - the rule itself waits for such an answer before it calls =block_message= or =modify_message=
 
-The log then says once, for each pod, event and call, that the message was NOT blocked or modified. Do not rely on these rules for access control in a configuration that also has rules that wait; use the channel's own sender allow list for that.
+The log then says that the message was NOT blocked or modified, with its channel and room and never its text: at most one line a minute for each event and call, and the next line gives the number left out. Do not rely on these rules for access control in a configuration that also has rules that wait; use the channel's own sender allow list for that.
 
 Only the reply as a whole is filtered. Text a channel has already streamed while the turn ran is not taken back, and command answers, cron output and error notices do not pass through =on_response=.
+
+Other limits:
+
+- A pipe stage after =block_message= or =modify_message= runs even when the verdict came too late, so a =| lc_event->send_notice(...)= that reports a block may be untrue. The log line is what counts.
+- A rule that fails stops the later rules of the same pod for that event. Other pods still run theirs. After five failures in a row a pod is off for 60 seconds, and one more failure then turns it off again (the engine's defaults). So put block rules first, and in a pod of their own.
+- =!= commands and plugin commands are handled before =on_message=. The API's inject endpoint and the dashboard's chat run neither =on_message= nor =on_response=.
+- Events the engine drops (a full queue, a stop, a reload) never run their rules. libreclaw logs nothing about them.
+- A blocked or changed reply stays in the model's own session as the model wrote it, so a later turn may repeat it, and the dashboard's history, read from that transcript, shows it.
+- =pre_receive= hooks, and the audit log when it records message text, see the original inbound text.
+- A changed reply has no HTML, so a Matrix room shows its markdown as written.
 
 *** Session Control
 | Handler                | Arguments              | Description                                |

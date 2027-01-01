@@ -827,9 +827,11 @@ lc_podomation_filter_inbound(LcPodomation           *self,
 }
 
 /*
- * A copy of @msg saying @body instead.  The address, the mentions, the
- * attachments and the failure mark stay.  The HTML and the parts do not:
- * both are the old text, and a channel sends them in place of the body.
+ * A copy of @msg saying @body instead.  The address, the mentions and
+ * the attachments stay.  The HTML and the parts do not: both are the old
+ * text, and a channel sends them in place of the body.  A failed turn
+ * stays marked as failed, in fixed words: its failure text is the first
+ * line of the reply being replaced.
  */
 static LcOutboundMessage *
 outbound_with_body(const LcOutboundMessage *msg,
@@ -860,7 +862,7 @@ outbound_with_body(const LcOutboundMessage *msg,
 
 	if (lc_outbound_message_get_failure(msg) != NULL)
 		lc_outbound_message_set_failure(derived,
-		                                lc_outbound_message_get_failure(msg));
+		                                "the turn ended in an error");
 
 	return derived;
 }

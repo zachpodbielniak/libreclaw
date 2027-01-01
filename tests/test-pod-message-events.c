@@ -13,6 +13,7 @@
  */
 
 #include <libreclaw.h>
+#include "podomation/lc-pod-module-private.h"
 #include "fake-cli.h"
 
 #include <glib/gstdio.h>
@@ -803,7 +804,7 @@ test_modify_keeps_outbound_fields(void)
 	lc_outbound_message_add_attachment(msg, file);
 	lc_outbound_message_add_segment(msg, "ORIG", NULL);
 	lc_outbound_message_add_segment(msg, "INAL", NULL);
-	lc_outbound_message_set_failure(msg, "it broke");
+	lc_outbound_message_set_failure(msg, "ORIGINAL");
 
 	out = lc_podomation_filter_outbound(fx.pod, msg);
 	g_assert_nonnull(out);
@@ -813,12 +814,42 @@ test_modify_keeps_outbound_fields(void)
 	g_assert_cmpstr(lc_outbound_message_get_thread_id(out), ==, "thread");
 	g_assert_cmpuint(lc_outbound_message_get_mentions(out)->len, ==, 1);
 	g_assert_cmpuint(lc_outbound_message_get_attachments(out)->len, ==, 1);
-	g_assert_cmpstr(lc_outbound_message_get_failure(out), ==, "it broke");
+	/* Still a failed turn, and none of the replaced words say so. */
+	g_assert_cmpstr(lc_outbound_message_get_failure(out), ==,
+	                "the turn ended in an error");
 	g_assert_null(lc_outbound_message_get_html_body(out));
 	g_assert_null(lc_outbound_message_get_segments(out));
 
 	lc_outbound_message_free(out);
 	lc_outbound_message_free(msg);
+	fx_clear(&fx);
+}
+
+/*
+ * A rule wider than the two events that carry a message: on the others
+ * there is nothing to block, which must not count against the pod.
+ */
+static void
+test_rule_on_other_events(void)
+{
+	Fx fx = { NULL, NULL, NULL, NULL };
+	GLogLevelFlags fatal;
+	LcInboundMessage *out;
+	guint i;
+
+	fx_init(&fx, POD
+		"lc->on_* where event->body == \"spam\"\n"
+		"    => lc_event->block_message(\"no\");");
+	fatal = g_log_set_always_fatal(G_LOG_FATAL_MASK);
+	/* Six on_message_delivered: one more than turns a pod off. */
+	for (i = 0; i < 6; i++)
+		send_to(&fx, "!r:x", "spam");
+	pump_for(200);
+	g_assert_cmpuint(attempts_to(fx.channel, "!r:x"), ==, 6);
+
+	out = filter_in(fx.pod, "spam");
+	g_assert_null(out);
+	g_log_set_always_fatal(fatal);
 	fx_clear(&fx);
 }
 
@@ -905,7 +936,8 @@ test_slow_init(TestSlow *self)
 	(void)self;
 }
 
-static guint unapplied; /* warnings that a verdict went nowhere */
+static guint unapplied;    /* warnings that a verdict went nowhere */
+static gchar *last_unapplied;
 
 static void
 count_unapplied(
@@ -914,9 +946,28 @@ count_unapplied(
 	const gchar    *message,
 	gpointer        user_data
 ){
-	if (strstr(message, "it was NOT blocked") != NULL)
+	if (strstr(message, "it was NOT blocked") != NULL) {
 		unapplied++;
+		g_free(last_unapplied);
+		last_unapplied = g_strdup(message);
+		/* A log handler may come back in: no lock is held here. */
+		lc_pod_verdict_close(NULL);
+	}
 	g_log_default_handler(domain, level, message, user_data);
+}
+
+/* Filters "spam" once and answers every handler it left waiting. */
+static void
+one_late_message(LcPodomation *pod)
+{
+	LcInboundMessage *out = filter_in(pod, "spam");
+
+	g_assert_nonnull(out);
+	lc_inbound_message_free(out);
+	while (slow_pending != NULL) {
+		pod_pending_complete(g_steal_pointer(&slow_pending), NULL, NULL);
+		pump_for(100);
+	}
 }
 
 /*
@@ -991,7 +1042,16 @@ test_late_verdict(gconstpointer data)
 		lc_inbound_message_free(first);
 		lc_inbound_message_free(second);
 	}
+	/* Every miss counts; one line a minute says so. */
 	g_assert_cmpuint(unapplied, ==, 1);
+	g_assert_nonnull(strstr(last_unapplied, "(channel 'c', room 'r')"));
+	g_assert_null(strstr(last_unapplied, "spam"));
+	lc_pod_verdict_set_log_interval(0);
+	one_late_message(pod);
+	lc_pod_verdict_set_log_interval(60 * G_USEC_PER_SEC);
+	g_assert_cmpuint(unapplied, ==, 2);
+	g_assert_nonnull(strstr(last_unapplied, " 5 more like this"));
+	g_clear_pointer(&last_unapplied, g_free);
 	/* Six late verdicts have not switched the pod off. */
 	g_assert_null(filter_in(pod, "bad"));
 
@@ -1048,6 +1108,7 @@ main(int argc, char *argv[])
 	                test_modify_keeps_inbound_fields);
 	g_test_add_func("/pod-verdict/modify-keeps-outbound-fields",
 	                test_modify_keeps_outbound_fields);
+	g_test_add_func("/pod-verdict/other-events", test_rule_on_other_events);
 	g_test_add_data_func("/pod-verdict/late/rule-waits-first",
 		"    lc->on_message where event->body == \"spam\"\n"
 		"        => slow->hang() | lc_event->block_message(\"no\");\n"

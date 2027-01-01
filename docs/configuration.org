@@ -2409,7 +2409,7 @@ libreclaw emits none of =on_session_created=, =on_session_destroyed=, =on_provid
 | =reset_provider=       | =provider=                | Reset provider health state                                  |
 
 *** In-Flight Message Filtering
-The =on_message= and =on_response= events support synchronous interception. DSL rules bound to these events can call =block_message("reason")= to drop a message, or =modify_message("new body")= to rewrite it before AI processing or delivery. If both block and modify are called, block takes priority. Since 0.52.1; before this version the two calls had no effect. A rule that runs after the filter has returned (the engine was busy with a handler that waits, or the rule itself waited) does not block or modify, and the log says so. See [[file:podomation.org][podomation.org]] for the limits.
+The =on_message= and =on_response= events support synchronous interception. DSL rules bound to these events can call =block_message("reason")= to drop a message, or =modify_message("new body")= to rewrite it before AI processing or delivery. If both block and modify are called, block takes priority. Since 0.52.0; before this version the two calls had no effect. A rule that runs after the filter has returned (the engine was busy with a handler that waits, or the rule itself waited) does not block or modify, and the log says so. See [[file:podomation.org][podomation.org]] for the limits: when a verdict comes too late, which rules a failing rule stops, and what never reaches these two events.
 
 *** DSL Syntax
 DSL rules are written in the =pods:= block scalar using podomation's DSL. The =lc_event= module must be declared as a pod before binding events:
