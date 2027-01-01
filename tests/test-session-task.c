@@ -317,7 +317,8 @@ make_child_cgroup(gchar **name)
         g_test_skip("this cgroup cannot hold a child with a process in it");
         return NULL;
     }
-    *name = g_strdup_printf("lc-test-task-%d", (gint)getpid());
+    *name = g_strdup_printf("clawtilla-task-task-01a.%d",
+                            (gint)getpid());
     dir = g_build_filename(own_dir, *name, NULL);
     if (g_mkdir(dir, 0755) != 0) {
         g_autofree gchar *why = g_strdup_printf(
@@ -501,6 +502,23 @@ test_restored_cgroup_wrong_id_asks(Fixture *fx, gconstpointer data)
     g_assert_false(cli_ran(fx));
 }
 
+/* A cgroup that is not named after a task is not a task's. */
+static void
+test_restored_cgroup_unnamed_asks(Fixture *fx, gconstpointer data)
+{
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *said = NULL;
+
+    (void)data;
+
+    /* Not there either: the name is judged first, or this had "ended". */
+    said = run_restored(fx, "task-01a", "/sys/fs/cgroup/lc-no-such.slice",
+                        NULL, &error);
+    g_assert_null(said);
+    g_assert_error(error, LC_ERROR, LC_ERROR_RESUME_HELD);
+    g_assert_false(cli_ran(fx));
+}
+
 /* "." and ".." are refused as components, not followed. */
 static void
 test_restored_cgroup_dotdot_asks(Fixture *fx, gconstpointer data)
@@ -586,7 +604,7 @@ test_restored_cgroup_not_v2_asks(Fixture *fx, gconstpointer data)
         return;
     }
     own_dir = cgroup_fs_dir(own);
-    dir = g_build_filename(own_dir, "lc-not-v2", NULL);
+    dir = g_build_filename(own_dir, "clawtilla-task-task-01a.2", NULL);
     if (g_mkdir(dir, 0755) != 0) {
         why = g_strdup_printf("cannot make a cgroup to cover: %s",
                               g_strerror(errno));
@@ -611,7 +629,7 @@ test_restored_cgroup_not_v2_asks(Fixture *fx, gconstpointer data)
     g_assert_false(cli_ran(fx));
 }
 
-/* The name does not carry a task id, so a real child cgroup is joined. */
+/* The name carries the row's task id, so a real child cgroup is joined. */
 static void
 test_restored_cgroup_runs(Fixture *fx, gconstpointer data)
 {
@@ -710,6 +728,7 @@ main(int argc, char *argv[])
 {
     g_test_init(&argc, &argv, NULL);
     g_unsetenv("CLAWTILLA_TASK_ID");
+    g_unsetenv("CLAWT_SESSION_DIR");
 
     g_test_add("/session-task/task-id-only-in-a-task-turn", Fixture, NULL,
                fixture_setup, test_task_id_only_in_a_task_turn,
@@ -736,6 +755,9 @@ main(int argc, char *argv[])
                fixture_teardown);
     g_test_add("/session-task/restored-cgroup-wrong-id-asks", Fixture, NULL,
                fixture_setup, test_restored_cgroup_wrong_id_asks,
+               fixture_teardown);
+    g_test_add("/session-task/restored-cgroup-unnamed-asks", Fixture, NULL,
+               fixture_setup, test_restored_cgroup_unnamed_asks,
                fixture_teardown);
     g_test_add("/session-task/restored-cgroup-dotdot-asks", Fixture, NULL,
                fixture_setup, test_restored_cgroup_dotdot_asks,

@@ -4816,7 +4816,9 @@ cgroup_open_nofollow(const gchar *path)
     how.flags = (guint64)(O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     how.resolve = RESOLVE_NO_SYMLINKS;
     opened = syscall(SYS_openat2, AT_FDCWD, path, &how, sizeof(how));
-    if (opened >= 0 || errno != ENOSYS)
+    /* EPERM as well: that is how some seccomp filters say they do not
+     * know the call.  The walk refuses the same paths. */
+    if (opened >= 0 || (errno != ENOSYS && errno != EPERM))
         return (gint)opened;
 #endif
     return cgroup_open_walk(path);
@@ -4940,7 +4942,8 @@ session_resume_bind(LcSession        *self,
         return session_resume_refuse(error);
 
     carried = cgroup_leaf_task_id(cgroup);
-    if (carried != NULL && g_strcmp0(carried, task_id) != 0)
+    /* clawtilla names every task's directory after it; nothing else is one. */
+    if (carried == NULL || g_strcmp0(carried, task_id) != 0)
         return session_resume_refuse(error);
 
     fd = cgroup_open_nofollow(cgroup);
