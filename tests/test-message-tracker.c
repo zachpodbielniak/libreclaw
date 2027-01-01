@@ -2782,6 +2782,77 @@ test_tracker_postgres(void)
 }
 
 /**
+ * test_tracker_postgres_empty_is_not_new:
+ *
+ * An existing schema with no rows is not a database this open created.
+ * A planted messages.yaml is not imported.  LIBRECLAW_TEST_DB, or skip.
+ */
+static void
+test_tracker_postgres_empty_is_not_new(void)
+{
+    const gchar *cs;
+    GError *error = NULL;
+    LcPostgresDatabase *pg;
+    LcDatabase *db;
+    gboolean ret;
+    g_autofree gchar *dir = NULL;
+    g_autofree gchar *yaml = NULL;
+    g_autofree gchar *stamp = NULL;
+    g_autoptr(LcMessageTracker) tracker = NULL;
+
+    cs = g_getenv("LIBRECLAW_TEST_DB");
+    if (cs == NULL || cs[0] == '\0') {
+        g_test_skip("LIBRECLAW_TEST_DB not set");
+        return;
+    }
+
+    pg = lc_postgres_database_new();
+    db = LC_DATABASE(pg);
+    ret = lc_database_open(db, cs, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+    g_clear_error(&error);
+    pg_exec_ok(db, "DELETE FROM messages");
+    pg_exec_ok(db, "DELETE FROM metadata");
+    pg_exec_ok(db, "DELETE FROM sessions");
+    pg_exec_ok(db, "DELETE FROM audit_log");
+    pg_exec_ok(db, "DELETE FROM token_usage");
+    lc_database_close(db);
+    g_object_unref(pg);
+
+    pg = lc_postgres_database_new();
+    db = LC_DATABASE(pg);
+    ret = lc_database_open(db, cs, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+    g_clear_error(&error);
+
+    dir = g_dir_make_tmp("lc-test-pg-empty-XXXXXX", NULL);
+    g_assert_nonnull(dir);
+    yaml = g_build_filename(dir, "messages.yaml", NULL);
+    write_plant(dir, "planted-into-old");
+    tracker = lc_message_tracker_new(dir);
+    ret = lc_message_tracker_adopt_yaml(
+        tracker, db, lc_database_was_created(db), &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+    g_clear_error(&error);
+    g_assert_cmpuint(lc_message_tracker_get_count(tracker), ==, 0);
+    g_assert_true(g_file_test(yaml, G_FILE_TEST_EXISTS));
+    stamp = lc_database_meta_get(db, "messages_yaml_migrated", &error);
+    g_assert_no_error(error);
+    g_assert_cmpstr(stamp, ==, "1");
+
+    pg_exec_ok(db, "DELETE FROM messages");
+    pg_exec_ok(db,
+        "DELETE FROM metadata WHERE key = 'messages_yaml_migrated'");
+    g_unlink(yaml);
+    g_rmdir(dir);
+    lc_database_close(db);
+    g_object_unref(pg);
+}
+
+/**
  * test_tracker_owned_copies:
  *
  * list() and add() hand back copies.  Two lists are not the same
@@ -2909,6 +2980,8 @@ main(int argc, char *argv[])
                     test_tracker_owned_copies);
     g_test_add_func("/message-tracker/postgres",
                     test_tracker_postgres);
+    g_test_add_func("/message-tracker/postgres-empty-is-not-new",
+                    test_tracker_postgres_empty_is_not_new);
     g_test_add_func("/message-tracker/mark-missing",
                     test_tracker_mark_missing);
     g_test_add_func("/message-tracker/mark-monotonic",

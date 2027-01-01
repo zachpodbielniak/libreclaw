@@ -612,6 +612,7 @@ postgres_open(LcDatabase *base, const gchar *connstr, GError **error)
     LcPostgresDatabase *self = LC_POSTGRES_DATABASE(base);
     PGresult           *res;
     gboolean            ok = TRUE;
+    gboolean            existed = FALSE;
 
     g_mutex_lock(&self->lock);
 
@@ -632,6 +633,59 @@ postgres_open(LcDatabase *base, const gchar *connstr, GError **error)
         g_mutex_unlock(&self->lock);
         return FALSE;
     }
+
+    /*
+     * Created means this open created the schema.  An empty database
+     * that already has the tables is not new: a planted messages.yaml
+     * must not be imported into it.  The lock serializes two opens
+     * creating the schema.  The existence check and the CREATE
+     * statements are one transaction.
+     */
+    res = PQexec(self->conn, "BEGIN");
+    if (PQresultStatus(res) != PGRES_COMMAND_OK) {
+        g_set_error(error, LC_ERROR, LC_ERROR_DATABASE,
+                    "Failed to begin schema transaction: %s",
+                    PQerrorMessage(self->conn));
+        PQclear(res);
+        PQfinish(self->conn);
+        self->conn = NULL;
+        g_mutex_unlock(&self->lock);
+        return FALSE;
+    }
+    PQclear(res);
+
+    res = PQexec(self->conn,
+        "SELECT pg_advisory_xact_lock(hashtext('libreclaw-schema'), 0)");
+    if (PQresultStatus(res) != PGRES_TUPLES_OK) {
+        g_set_error(error, LC_ERROR, LC_ERROR_DATABASE,
+                    "Failed to lock schema creation: %s",
+                    PQerrorMessage(self->conn));
+        PQclear(res);
+        PQfinish(self->conn);
+        self->conn = NULL;
+        g_mutex_unlock(&self->lock);
+        return FALSE;
+    }
+    PQclear(res);
+
+    res = PQexec(self->conn,
+        "SELECT EXISTS ("
+        "  SELECT 1 FROM information_schema.tables"
+        "  WHERE table_schema = current_schema()"
+        "    AND table_name IN ('metadata', 'messages')"
+        ")");
+    if (PQresultStatus(res) != PGRES_TUPLES_OK || PQntuples(res) != 1) {
+        g_set_error(error, LC_ERROR, LC_ERROR_DATABASE,
+                    "Failed to inspect schema: %s",
+                    PQerrorMessage(self->conn));
+        PQclear(res);
+        PQfinish(self->conn);
+        self->conn = NULL;
+        g_mutex_unlock(&self->lock);
+        return FALSE;
+    }
+    existed = g_strcmp0(PQgetvalue(res, 0, 0), "t") == 0;
+    PQclear(res);
 
     /* Create schema */
     res = PQexec(self->conn, SCHEMA_SQL);
@@ -785,22 +839,21 @@ postgres_open(LcDatabase *base, const gchar *connstr, GError **error)
     }
     PQclear(res);
 
-    /*
-     * A database that already holds libreclaw rows is not new, even
-     * when the messages table is empty.  A failure here is the careful
-     * choice: do not import a file into a database we could not read.
-     */
-    self->created = FALSE;
-    res = PQexec(self->conn,
-        "SELECT (SELECT COUNT(*) FROM metadata) +"
-        "       (SELECT COUNT(*) FROM sessions) +"
-        "       (SELECT COUNT(*) FROM messages) +"
-        "       (SELECT COUNT(*) FROM audit_log) +"
-        "       (SELECT COUNT(*) FROM token_usage)");
-    if (PQresultStatus(res) == PGRES_TUPLES_OK && PQntuples(res) == 1 &&
-        g_strcmp0(PQgetvalue(res, 0, 0), "0") == 0)
-        self->created = TRUE;
+    res = PQexec(self->conn, "COMMIT");
+    if (PQresultStatus(res) != PGRES_COMMAND_OK) {
+        g_set_error(error, LC_ERROR, LC_ERROR_DATABASE,
+                    "Failed to commit schema: %s",
+                    PQerrorMessage(self->conn));
+        PQclear(res);
+        PQfinish(self->conn);
+        self->conn = NULL;
+        g_mutex_unlock(&self->lock);
+        return FALSE;
+    }
     PQclear(res);
+
+    /* After commit: this open created the tables, or they were already there. */
+    self->created = !existed;
 
     g_info("PostgreSQL database opened: %s",
            PQhost(self->conn) ? PQhost(self->conn) : "(local)");

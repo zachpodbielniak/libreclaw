@@ -2226,6 +2226,18 @@ lc_message_tracker_adopt_yaml(
     if (stamp != NULL)
         return tracker_use_database(self, db, error);
 
+    /*
+     * A database this open did not create is stamped before the file
+     * is looked at.  An empty messages table is not "just created",
+     * and a plant must not be imported into it.
+     */
+    if (!database_is_new) {
+        if (!lc_database_meta_set(db, MESSAGES_YAML_MIGRATED_KEY, "1",
+                                  error))
+            return FALSE;
+        return tracker_use_database(self, db, error);
+    }
+
     existing = lc_database_load_messages(db, error);
     if (existing == NULL)
         return FALSE;
