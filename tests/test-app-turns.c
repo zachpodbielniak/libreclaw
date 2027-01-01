@@ -538,10 +538,11 @@ test_turns_are_saved_as_they_end(void)
 }
 
 /*
- * A message in flight when the app went down, in a session that had no
- * conversation yet: there is nothing to continue and its text is not
- * kept, so its sender is asked for it again, once.  One with a
- * conversation goes on in it.
+ * A waiting message whose text was kept is given to the CLI as itself,
+ * once.  No conversation id does not throw that text away, and one that
+ * already has a conversation is not resumed as "continue": the turn had
+ * not started.  A row an older version wrote (the preview, no started
+ * flag) is not invented.  The room is asked to send that one again.
  */
 static void
 test_restart_asks_for_a_lost_message(void)
@@ -549,13 +550,25 @@ test_restart_asks_for_a_lost_message(void)
 	Fx fx = { 0 };
 	g_autoptr(LcDatabase) db = NULL;
 	g_autoptr(LcMessageTracker) tracker = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *prompts = NULL;
+	g_autofree gchar *args = NULL;
+	g_autofree gchar *prompts_path = NULL;
+	g_autofree gchar *args_path = NULL;
+	const gchar *p;
 	guint i;
 	guint asked = 0;
+	guint answered = 0;
+	guint resumes = 0;
 
 	fx_init(&fx, FLAT_AI);
 	fx_drop_app(&fx);
 
 	db = open_store(&fx);
+	g_assert_true(lc_database_save_message(db, "msg-9-1",
+		"old", "sid", "sink", "old-room", "someone",
+		"old-fence-preview", 1, &error));
+	g_assert_no_error(error);
 	tracker = lc_message_tracker_new(fx.dir);
 	lc_message_tracker_set_database(tracker, db);
 	lc_message_tracker_add(tracker, "lost", NULL, "sink", "lost-room",
@@ -564,21 +577,37 @@ test_restart_asks_for_a_lost_message(void)
 	                       "someone", "and the garden");
 
 	fx_start(&fx);
-	PUMP_UNTIL(fx.sink->sent->len == 2);
-	for (i = 0; i < 2; i++) {
+	PUMP_UNTIL(fx.sink->sent->len == 3);
+	for (i = 0; i < fx.sink->sent->len; i++) {
 		const gchar *body = g_ptr_array_index(fx.sink->sent, i);
 
-		if (strstr(body, "please water the plants") != NULL) {
-			g_assert_nonnull(strstr(body, "send it again"));
+		if (strstr(body, "send it again") != NULL) {
+			g_assert_nonnull(strstr(body, "old-fence-preview"));
+			g_assert_null(strstr(body, "please water the plants"));
+			g_assert_null(strstr(body, "and the garden"));
 			asked++;
 		} else {
 			g_assert_true(g_str_has_prefix(body, "answer from "));
+			answered++;
 		}
 	}
 	g_assert_cmpuint(asked, ==, 1);
-	g_assert_cmpuint(count_lines(fx.dir, "turns"), ==, 1);
+	g_assert_cmpuint(answered, ==, 2);
+	g_assert_cmpuint(count_lines(fx.dir, "turns"), ==, 2);
 
-	/* Neither is in flight any more */
+	prompts_path = g_build_filename(fx.dir, "prompts", NULL);
+	args_path = g_build_filename(fx.dir, "args", NULL);
+	g_assert_true(g_file_get_contents(prompts_path, &prompts, NULL, NULL));
+	g_assert_true(g_file_get_contents(args_path, &args, NULL, NULL));
+	g_assert_nonnull(strstr(prompts, "please water the plants"));
+	g_assert_nonnull(strstr(prompts, "and the garden"));
+	g_assert_null(strstr(prompts, "old-fence-preview"));
+	for (p = args; (p = strstr(p, "--resume=sid")) != NULL; p++)
+		resumes++;
+	g_assert_cmpuint(resumes, ==, 1);
+	g_assert_cmpuint(count_lines(fx.dir, "args"), ==, 2);
+
+	/* None of the three is in flight any more */
 	fx_drop_app(&fx);
 	g_clear_object(&tracker);
 	tracker = lc_message_tracker_new(fx.dir);
