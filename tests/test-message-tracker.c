@@ -877,6 +877,360 @@ test_tracker_db_remove(void)
     g_rmdir(dir);
 }
 
+/* The resume vfuncs are one class vtable.  A test that clears them
+ * puts them back before it asserts, so a later test in this process
+ * still has a database that can store the flag. */
+static LcDatabaseInterface saved_resume_slots;
+
+static void
+resume_slots(gboolean clear)
+{
+    LcSqliteDatabase *db;
+    LcDatabaseInterface *iface;
+
+    db = lc_sqlite_database_new();
+    iface = LC_DATABASE_GET_IFACE(LC_DATABASE(db));
+    if (clear) {
+        saved_resume_slots.save_message_resume =
+            iface->save_message_resume;
+        saved_resume_slots.mark_message_started =
+            iface->mark_message_started;
+        iface->save_message_resume = NULL;
+        iface->mark_message_started = NULL;
+    } else {
+        iface->save_message_resume =
+            saved_resume_slots.save_message_resume;
+        iface->mark_message_started =
+            saved_resume_slots.mark_message_started;
+    }
+    g_object_unref(db);
+}
+
+/* The flag a fresh tracker reads back.  -2 when the table is empty. */
+static gint
+reloaded_flag(LcDatabase *db, const gchar *dir, guint *count,
+              gint *body_kept)
+{
+    g_autoptr(LcMessageTracker) tracker = NULL;
+    g_autoptr(GError) error = NULL;
+    GList *list;
+    const LcTrackedMessage *msg;
+    gint started;
+    gboolean ret;
+
+    tracker = lc_message_tracker_new(dir);
+    lc_message_tracker_set_database(tracker, db);
+    ret = lc_message_tracker_load(tracker, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+    if (count != NULL)
+        *count = lc_message_tracker_get_count(tracker);
+    list = lc_message_tracker_list(tracker);
+    if (list == NULL)
+        return -2;
+    msg = list->data;
+    started = lc_tracked_message_get_turn_started(msg);
+    if (body_kept != NULL)
+        *body_kept = lc_tracked_message_get_body_kept(msg);
+    g_list_free(list);
+    return started;
+}
+
+/**
+ * test_tracker_yaml_mode:
+ *
+ * messages.yaml holds the message text, so it is mode 0600, including
+ * when the file was already there with a wider mode.
+ */
+static void
+test_tracker_yaml_mode(void)
+{
+    g_autoptr(LcMessageTracker) tracker = NULL;
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *dir = NULL;
+    g_autofree gchar *path = NULL;
+    GStatBuf st;
+    gboolean ret;
+
+    dir = create_temp_dir();
+    path = g_build_filename(dir, "messages.yaml", NULL);
+    g_assert_true(g_file_set_contents(path, "messages: []\n", -1, NULL));
+    g_assert_cmpint(g_chmod(path, 0644), ==, 0);
+
+    tracker = lc_message_tracker_new(dir);
+    g_assert_nonnull(lc_message_tracker_add(
+        tracker, "key-1", NULL, "local", NULL, "user", "secret text"));
+
+    g_assert_cmpint(g_stat(path, &st), ==, 0);
+    g_assert_cmpint((gint)(st.st_mode & 0777), ==, 0600);
+
+    g_assert_cmpint(g_chmod(path, 0644), ==, 0);
+    ret = lc_message_tracker_save(tracker, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+    g_assert_cmpint(g_stat(path, &st), ==, 0);
+    g_assert_cmpint((gint)(st.st_mode & 0777), ==, 0600);
+
+    remove_temp_dir(dir);
+}
+
+/**
+ * test_tracker_mark_missing:
+ *
+ * An id the tracker does not have is not an error, and it is not
+ * inserted by the mark.
+ */
+static void
+test_tracker_mark_missing(void)
+{
+    g_autoptr(LcMessageTracker) tracker = NULL;
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *dir = NULL;
+    g_autofree gchar *db_path = NULL;
+    LcSqliteDatabase *sqlite_db;
+    guint count;
+    gboolean ret;
+
+    dir = create_temp_dir();
+    db_path = g_build_filename(dir, "test.db", NULL);
+    sqlite_db = lc_sqlite_database_new();
+    ret = lc_database_open(LC_DATABASE(sqlite_db), db_path, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+
+    tracker = lc_message_tracker_new(dir);
+    lc_message_tracker_set_database(tracker, LC_DATABASE(sqlite_db));
+
+    ret = lc_message_tracker_mark_started(tracker, "msg-no-such", &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+    g_assert_cmpuint(lc_message_tracker_get_count(tracker), ==, 0);
+
+    g_assert_cmpint(reloaded_flag(LC_DATABASE(sqlite_db), dir,
+                                  &count, NULL), ==, -2);
+    g_assert_cmpuint(count, ==, 0);
+
+    g_object_unref(sqlite_db);
+    g_unlink(db_path);
+    g_rmdir(dir);
+}
+
+/**
+ * test_tracker_mark_monotonic:
+ *
+ * A later save that still says "not started" cannot put a started row
+ * back to 0.  The flag only moves to 1, and only a delete clears it.
+ */
+static void
+test_tracker_mark_monotonic(void)
+{
+    g_autoptr(LcMessageTracker) tracker = NULL;
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *dir = NULL;
+    g_autofree gchar *db_path = NULL;
+    g_autofree gchar *id_copy = NULL;
+    LcSqliteDatabase *sqlite_db;
+    const gchar *id;
+    guint count;
+    gboolean ret;
+
+    dir = create_temp_dir();
+    db_path = g_build_filename(dir, "test.db", NULL);
+    sqlite_db = lc_sqlite_database_new();
+    ret = lc_database_open(LC_DATABASE(sqlite_db), db_path, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+
+    tracker = lc_message_tracker_new(dir);
+    lc_message_tracker_set_database(tracker, LC_DATABASE(sqlite_db));
+    id = lc_message_tracker_add(tracker, "key-1", "uuid-1",
+        "matrix", "!room", "@alice", "Test");
+    g_assert_nonnull(id);
+    id_copy = g_strdup(id);
+
+    ret = lc_message_tracker_mark_started(tracker, id_copy, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+
+    ret = lc_database_save_message_resume(LC_DATABASE(sqlite_db), id_copy,
+        "key-1", "uuid-1", "matrix", "!room", "@alice",
+        "Test", 1, "Test", 1, 0, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+
+    g_assert_cmpint(reloaded_flag(LC_DATABASE(sqlite_db), dir,
+                                  &count, NULL), ==, 1);
+    g_assert_cmpuint(count, ==, 1);
+
+    g_object_unref(sqlite_db);
+    g_unlink(db_path);
+    g_rmdir(dir);
+}
+
+/**
+ * test_tracker_mark_after_remove:
+ *
+ * A mark that arrives after the row was removed does not bring it back.
+ */
+static void
+test_tracker_mark_after_remove(void)
+{
+    g_autoptr(LcMessageTracker) tracker = NULL;
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *dir = NULL;
+    g_autofree gchar *db_path = NULL;
+    g_autofree gchar *id_copy = NULL;
+    LcSqliteDatabase *sqlite_db;
+    const gchar *id;
+    guint count;
+    gboolean ret;
+
+    dir = create_temp_dir();
+    db_path = g_build_filename(dir, "test.db", NULL);
+    sqlite_db = lc_sqlite_database_new();
+    ret = lc_database_open(LC_DATABASE(sqlite_db), db_path, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+
+    tracker = lc_message_tracker_new(dir);
+    lc_message_tracker_set_database(tracker, LC_DATABASE(sqlite_db));
+    id = lc_message_tracker_add(tracker, "key-1", NULL,
+        "local", NULL, "user", "gone");
+    g_assert_nonnull(id);
+    id_copy = g_strdup(id);
+
+    ret = lc_message_tracker_remove(tracker, id_copy);
+    g_assert_true(ret);
+    ret = lc_message_tracker_mark_started(tracker, id_copy, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+
+    g_assert_cmpint(reloaded_flag(LC_DATABASE(sqlite_db), dir,
+                                  &count, NULL), ==, -2);
+    g_assert_cmpuint(count, ==, 0);
+
+    g_object_unref(sqlite_db);
+    g_unlink(db_path);
+    g_rmdir(dir);
+}
+
+/**
+ * test_tracker_mark_does_not_insert:
+ *
+ * The mark is an UPDATE.  A row deleted in the database while the
+ * tracker still has it in memory is not inserted again.
+ */
+static void
+test_tracker_mark_does_not_insert(void)
+{
+    g_autoptr(LcMessageTracker) tracker = NULL;
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *dir = NULL;
+    g_autofree gchar *db_path = NULL;
+    g_autofree gchar *id_copy = NULL;
+    LcSqliteDatabase *sqlite_db;
+    GList *list;
+    const LcTrackedMessage *msg;
+    const gchar *id;
+    guint count;
+    gboolean ret;
+
+    dir = create_temp_dir();
+    db_path = g_build_filename(dir, "test.db", NULL);
+    sqlite_db = lc_sqlite_database_new();
+    ret = lc_database_open(LC_DATABASE(sqlite_db), db_path, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+
+    tracker = lc_message_tracker_new(dir);
+    lc_message_tracker_set_database(tracker, LC_DATABASE(sqlite_db));
+    id = lc_message_tracker_add(tracker, "key-1", NULL,
+        "local", NULL, "user", "still-in-memory");
+    g_assert_nonnull(id);
+    id_copy = g_strdup(id);
+
+    ret = lc_database_remove_message(LC_DATABASE(sqlite_db), id_copy,
+                                     &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+
+    ret = lc_message_tracker_mark_started(tracker, id_copy, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+
+    list = lc_message_tracker_list(tracker);
+    g_assert_nonnull(list);
+    msg = list->data;
+    g_assert_cmpint(lc_tracked_message_get_turn_started(msg), ==, 0);
+    g_list_free(list);
+
+    g_assert_cmpint(reloaded_flag(LC_DATABASE(sqlite_db), dir,
+                                  &count, NULL), ==, -2);
+    g_assert_cmpuint(count, ==, 0);
+
+    g_object_unref(sqlite_db);
+    g_unlink(db_path);
+    g_rmdir(dir);
+}
+
+/**
+ * test_tracker_mark_unsupported:
+ *
+ * A database with neither new vfunc cannot record the flag.  The mark
+ * still succeeds, the columns stay unknown, and a reload asks rather
+ * than delivering a body that was never stored.
+ */
+static void
+test_tracker_mark_unsupported(void)
+{
+    g_autoptr(LcMessageTracker) tracker = NULL;
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *dir = NULL;
+    g_autofree gchar *db_path = NULL;
+    g_autofree gchar *id_copy = NULL;
+    LcSqliteDatabase *sqlite_db;
+    const gchar *id;
+    guint count;
+    gint kept;
+    gint started;
+    gboolean marked;
+    gboolean opened;
+
+    dir = create_temp_dir();
+    db_path = g_build_filename(dir, "test.db", NULL);
+    sqlite_db = lc_sqlite_database_new();
+    opened = lc_database_open(LC_DATABASE(sqlite_db), db_path, &error);
+    g_assert_no_error(error);
+    g_assert_true(opened);
+
+    tracker = lc_message_tracker_new(dir);
+    lc_message_tracker_set_database(tracker, LC_DATABASE(sqlite_db));
+
+    resume_slots(TRUE);
+    id = lc_message_tracker_add(tracker, "key-1", "uuid-1",
+        "local", NULL, "user", "unrecorded");
+    id_copy = g_strdup(id);
+    marked = FALSE;
+    if (id_copy != NULL)
+        marked = lc_message_tracker_mark_started(tracker, id_copy, &error);
+    resume_slots(FALSE);
+
+    g_assert_nonnull(id);
+    g_assert_no_error(error);
+    g_assert_true(marked);
+
+    kept = 99;
+    count = 99;
+    started = reloaded_flag(LC_DATABASE(sqlite_db), dir, &count, &kept);
+    g_assert_cmpuint(count, ==, 1);
+    g_assert_cmpint(started, ==, -1);
+    g_assert_cmpint(kept, ==, -1);
+
+    g_object_unref(sqlite_db);
+    g_unlink(db_path);
+    g_rmdir(dir);
+}
+
 /* ========================================================================= */
 /* main                                                                      */
 /* ========================================================================= */
@@ -936,6 +1290,18 @@ main(int argc, char *argv[])
                     test_tracker_db_empty_load);
     g_test_add_func("/message-tracker/db-remove",
                     test_tracker_db_remove);
+    g_test_add_func("/message-tracker/yaml-mode-0600",
+                    test_tracker_yaml_mode);
+    g_test_add_func("/message-tracker/mark-missing",
+                    test_tracker_mark_missing);
+    g_test_add_func("/message-tracker/mark-monotonic",
+                    test_tracker_mark_monotonic);
+    g_test_add_func("/message-tracker/mark-after-remove",
+                    test_tracker_mark_after_remove);
+    g_test_add_func("/message-tracker/mark-does-not-insert",
+                    test_tracker_mark_does_not_insert);
+    g_test_add_func("/message-tracker/mark-unsupported",
+                    test_tracker_mark_unsupported);
 
     return g_test_run();
 }

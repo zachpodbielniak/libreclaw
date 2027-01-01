@@ -1580,9 +1580,10 @@ start_made(AppFx *fx)
 		lc_app_get_channel_manager(fx->app), LC_CHANNEL(fx->sink)));
 }
 
-/* A row the way the tracker writes one, before the app starts. */
+/* A tracked row.  @sender is what a resume of the text is delivered as. */
 static void
-seed_tracked(AppFx *fx, const gchar *ai_session_id, const gchar *body)
+seed_tracked_as(AppFx *fx, const gchar *ai_session_id,
+                const gchar *sender, const gchar *body)
 {
 	gchar *state;
 	gchar *path;
@@ -1603,12 +1604,19 @@ seed_tracked(AppFx *fx, const gchar *ai_session_id, const gchar *body)
 	g_assert_true(lc_message_tracker_load(tracker, &error));
 	g_assert_no_error(error);
 	g_assert_nonnull(lc_message_tracker_add(tracker,
-		"sink:room:someone", ai_session_id, "sink", "room", "someone",
+		"sink:room:someone", ai_session_id, "sink", "room", sender,
 		body));
 	g_clear_object(&tracker);
 	lc_database_close(db);
 	g_free(path);
 	g_free(state);
+}
+
+/* A row the way the tracker writes one, before the app starts. */
+static void
+seed_tracked(AppFx *fx, const gchar *ai_session_id, const gchar *body)
+{
+	seed_tracked_as(fx, ai_session_id, "someone", body);
 }
 
 /*
@@ -1835,19 +1843,90 @@ test_resume_over_bound(void)
 	app_fx_remove(&fx);
 }
 
+/* While the writer is inside the stalled mark: add, count, format and
+ * remove on the main thread, and the CLI still has not been given the
+ * text.  The idle owns the main context, which is the thread that must
+ * not wait.  A call from the test function after iteration returns
+ * would wait, and that would not be this check. */
+typedef struct {
+	AppFx   *fx;
+	gchar   *prompt;
+	gint64   add_us;
+	gint64   count_us;
+	gint64   format_us;
+	gint64   remove_us;
+	guint    count_after_add;
+	guint    count_after_remove;
+	gboolean ran;
+	gboolean prompt_absent;
+	gboolean id_ok;
+} StallProbe;
+
+static gboolean
+stall_probe_idle(gpointer data)
+{
+	StallProbe *p = data;
+	LcMessageTracker *tracker;
+	const gchar *id;
+	gchar *id_copy;
+	gchar *formatted;
+	gint64 t0;
+
+	if (g_atomic_int_get(&write_begun) == 0 ||
+	    g_atomic_int_get(&hook_hits) != 0)
+		return G_SOURCE_CONTINUE;
+
+	tracker = lc_app_peek_message_tracker(p->fx->app);
+	if (tracker == NULL)
+		return G_SOURCE_CONTINUE;
+
+	p->prompt_absent = !g_file_test(p->prompt, G_FILE_TEST_EXISTS);
+
+	t0 = g_get_monotonic_time();
+	id = lc_message_tracker_add(tracker, "sink:room:probe",
+		NULL, "sink", "room", "probe", "PROBE-body");
+	p->add_us = g_get_monotonic_time() - t0;
+	p->id_ok = id != NULL;
+	id_copy = g_strdup(id);
+
+	t0 = g_get_monotonic_time();
+	p->count_after_add = lc_message_tracker_get_count(tracker);
+	p->count_us = g_get_monotonic_time() - t0;
+
+	t0 = g_get_monotonic_time();
+	formatted = lc_message_tracker_format(tracker);
+	p->format_us = g_get_monotonic_time() - t0;
+	g_free(formatted);
+
+	t0 = g_get_monotonic_time();
+	if (id_copy != NULL)
+		lc_message_tracker_remove(tracker, id_copy);
+	p->remove_us = g_get_monotonic_time() - t0;
+	g_free(id_copy);
+
+	p->count_after_remove = lc_message_tracker_get_count(tracker);
+	p->prompt_absent = p->prompt_absent &&
+		!g_file_test(p->prompt, G_FILE_TEST_EXISTS);
+	p->ran = TRUE;
+	return G_SOURCE_REMOVE;
+}
+
 /*
- * The "started" write is on the worker, and it finishes before the CLI
- * is given the text.  While the write is stalled the prompt file is
- * absent, the stall is not on the main thread, and the loop still ticks.
+ * The "started" write is on the writer thread, and it finishes before
+ * the CLI is given the text.  While that write is stalled the prompt
+ * file is absent, the stall is not on the main thread, and add, remove,
+ * get_count and format on the main thread return without waiting for it.
  */
 static void
 test_resume_mark_off_loop(void)
 {
 	AppFx fx = { NULL, NULL, NULL };
+	StallProbe probe;
 	Heartbeat hb = { 0, 0 };
 	gchar *prompt;
 	GSource *w;
 	guint beat_id;
+	guint probe_id;
 
 	resume_config(RECORDING_CLI);
 	app_fx_make(&fx, TRUE);
@@ -1860,6 +1939,11 @@ test_resume_mark_off_loop(void)
 	hook_what = g_strdup("message_started");
 	lc_sqlite_database_test_set_write_hook(slow_write);
 
+	memset(&probe, 0, sizeof(probe));
+	probe.fx = &fx;
+	probe.prompt = prompt;
+	probe_id = g_idle_add(stall_probe_idle, &probe);
+
 	start_made(&fx);
 
 	w = g_timeout_source_new_seconds(30);
@@ -1868,12 +1952,24 @@ test_resume_mark_off_loop(void)
 	hb.last = g_get_monotonic_time();
 	beat_id = g_timeout_add(20, heartbeat_tick, &hb);
 
-	while (g_atomic_int_get(&write_begun) == 0)
+	while (g_atomic_int_get(&hook_hits) == 0 &&
+	       (g_atomic_int_get(&write_begun) == 0 || !probe.ran))
 		g_main_context_iteration(NULL, TRUE);
 
 	/* Not committed yet, and the CLI has not been started. */
 	g_assert_false(g_file_test(prompt, G_FILE_TEST_EXISTS));
 	g_assert_cmpint(g_atomic_int_get(&hook_hits), ==, 0);
+	if (!probe.ran)
+		g_source_remove(probe_id);
+	g_assert_true(probe.ran);
+	g_assert_true(probe.id_ok);
+	g_assert_true(probe.prompt_absent);
+	g_assert_cmpint(probe.add_us, <, 100 * 1000);
+	g_assert_cmpint(probe.count_us, <, 100 * 1000);
+	g_assert_cmpint(probe.format_us, <, 100 * 1000);
+	g_assert_cmpint(probe.remove_us, <, 100 * 1000);
+	g_assert_cmpuint(probe.count_after_add, ==,
+	                 probe.count_after_remove + 1);
 
 	while (g_atomic_int_get(&hook_hits) == 0)
 		g_main_context_iteration(NULL, TRUE);
@@ -1894,6 +1990,470 @@ test_resume_mark_off_loop(void)
 	g_clear_pointer(&hook_what, g_free);
 	g_free(prompt);
 	app_fx_remove(&fx);
+}
+
+/* Like run_until(), but a timeout is a FALSE return so the caller can
+ * put a process-wide seam back before the assertion aborts the binary. */
+static gboolean
+wait_for(gboolean (*done)(gpointer), gpointer data)
+{
+	gint64 end = g_get_monotonic_time() + 30 * G_USEC_PER_SEC;
+
+	while (!done(data)) {
+		if (g_get_monotonic_time() >= end)
+			return FALSE;
+		g_main_context_iteration(NULL, FALSE);
+		g_usleep(2000);
+	}
+	return TRUE;
+}
+
+static LcDatabaseInterface saved_resume_slots;
+
+static void
+resume_slots(gboolean clear)
+{
+	LcSqliteDatabase *db;
+	LcDatabaseInterface *iface;
+
+	db = lc_sqlite_database_new();
+	iface = LC_DATABASE_GET_IFACE(LC_DATABASE(db));
+	if (clear) {
+		saved_resume_slots.save_message_resume =
+			iface->save_message_resume;
+		saved_resume_slots.mark_message_started =
+			iface->mark_message_started;
+		iface->save_message_resume = NULL;
+		iface->mark_message_started = NULL;
+	} else {
+		iface->save_message_resume =
+			saved_resume_slots.save_message_resume;
+		iface->mark_message_started =
+			saved_resume_slots.mark_message_started;
+	}
+	g_object_unref(db);
+}
+
+static gboolean
+fail_message_started(const gchar *what)
+{
+	return g_strcmp0(what, "message_started") == 0;
+}
+
+typedef struct {
+	TestSinkChannel *sink;
+	const gchar     *needle;
+} SinkNeedle;
+
+static gboolean
+sink_has_needle(gpointer data)
+{
+	SinkNeedle *wait = data;
+	guint i;
+
+	for (i = 0; i < wait->sink->sent->len; i++) {
+		const gchar *body = g_ptr_array_index(wait->sink->sent, i);
+
+		if (body != NULL && strstr(body, wait->needle) != NULL)
+			return TRUE;
+	}
+	return FALSE;
+}
+
+static gboolean
+sink_text_has(TestSinkChannel *sink, const gchar *needle)
+{
+	SinkNeedle wait;
+
+	wait.sink = sink;
+	wait.needle = needle;
+	return sink_has_needle(&wait);
+}
+
+static gchar *
+tracked_id_with_preview(LcMessageTracker *tracker, const gchar *preview)
+{
+	GList *list;
+	GList *link;
+	gchar *id = NULL;
+
+	list = lc_message_tracker_list(tracker);
+	for (link = list; link != NULL; link = link->next) {
+		const LcTrackedMessage *msg = link->data;
+
+		if (g_strcmp0(lc_tracked_message_get_body_preview(msg),
+		              preview) == 0) {
+			id = g_strdup(lc_tracked_message_get_id(msg));
+			break;
+		}
+	}
+	g_list_free(list);
+	return id;
+}
+
+static void
+kill_pid_file(const gchar *path)
+{
+	gchar *text = NULL;
+	int pid;
+
+	g_assert_true(g_file_get_contents(path, &text, NULL, NULL));
+	pid = atoi(text);
+	g_free(text);
+	g_assert_cmpint(pid, >, 1);
+	g_assert_cmpint(kill(pid, SIGTERM), ==, 0);
+}
+
+static void
+assert_mark_watch(gboolean want_trusted, gboolean want_overrides,
+                  const gchar *want_sender)
+{
+	gboolean trusted;
+	gboolean overrides;
+	const gchar *sender = NULL;
+
+	trusted = !want_trusted;
+	overrides = !want_overrides;
+	g_assert_true(lc_app_test_mark_watch(&trusted, &overrides, &sender));
+	g_assert_cmpint(trusted, ==, want_trusted);
+	g_assert_cmpint(overrides, ==, want_overrides);
+	g_assert_cmpstr(sender, ==, want_sender);
+}
+
+/* The id was taken off the tracker while its turn waited.  The turn
+ * still runs, and the CLI is given the text. */
+static void
+test_removed_id_still_runs(void)
+{
+	AppFx fx = { NULL, NULL, NULL };
+	LcMessageTracker *tracker;
+	gchar *stay;
+	gchar *cli;
+	gchar *prompt;
+	gchar *id;
+	gboolean showed;
+
+	resume_config(STAYING_RECORD_CLI);
+	app_fx_make(&fx, TRUE);
+	start_made(&fx);
+	run_until(sink_is_open, fx.sink);
+
+	stay = g_build_filename(fx.dir, "prompt-stay", NULL);
+	cli = g_build_filename(fx.dir, "cli", NULL);
+	say(&fx, "FIRST-held-body");
+	run_until(file_is_there, stay);
+	run_until(file_is_there, cli);
+	say(&fx, "SECOND-dropped-body");
+	run_for(200);
+
+	tracker = lc_app_peek_message_tracker(fx.app);
+	g_assert_nonnull(tracker);
+	id = tracked_id_with_preview(tracker, "SECOND-dropped-body");
+	g_assert_nonnull(id);
+	g_assert_true(lc_message_tracker_remove(tracker, id));
+	g_free(id);
+
+	write_claude(&fx, RECORDING_CLI);
+	kill_pid_file(cli);
+	prompt = g_build_filename(fx.dir, "prompt-0", NULL);
+	showed = wait_for(file_is_there, prompt);
+	g_assert_true(showed);
+	g_assert_true(file_contains(prompt, "SECOND-dropped-body"));
+
+	g_free(stay);
+	g_free(cli);
+	g_free(prompt);
+	app_fx_remove(&fx);
+}
+
+/* Neither new vfunc: the turn still runs.  A stop before that turn
+ * finishes leaves the row with unknown flags, and the restart asks. */
+static void
+test_unsupported_db_still_runs(void)
+{
+	AppFx fx = { NULL, NULL, NULL };
+	gchar *stay;
+	gchar *prompt;
+	PromptOrNotice wait;
+	gboolean showed;
+	gboolean asked;
+
+	resume_config(STAYING_RECORD_CLI);
+	app_fx_make(&fx, TRUE);
+	start_made(&fx);
+	run_until(sink_is_open, fx.sink);
+
+	stay = g_build_filename(fx.dir, "prompt-stay", NULL);
+	resume_slots(TRUE);
+	say(&fx, "VFUNC-puma-body");
+	showed = wait_for(file_is_there, stay);
+	resume_slots(FALSE);
+	g_assert_true(showed);
+	g_assert_true(file_contains(stay, "VFUNC-puma-body"));
+
+	lc_app_stop_embedded(fx.app);
+	run_for(200);
+	write_claude(&fx, RECORDING_CLI);
+	app_fx_restart(&fx);
+	prompt = g_build_filename(fx.dir, "prompt-0", NULL);
+	wait.sink = fx.sink;
+	wait.path = prompt;
+	asked = wait_for(prompt_or_notice, &wait);
+	g_assert_true(asked);
+	g_assert_true(sink_asked_again(fx.sink));
+	g_assert_true(sink_text_has(fx.sink, "VFUNC-puma-body"));
+	g_assert_false(g_file_test(prompt, G_FILE_TEST_EXISTS));
+
+	g_free(stay);
+	g_free(prompt);
+	app_fx_remove(&fx);
+}
+
+static void
+stop_and_count(AppFx *fx, guint *left)
+{
+	lc_app_stop_embedded(fx->app);
+	run_for(200);
+	g_clear_object(&fx->app);
+	*left = messages_left(fx);
+}
+
+/* A real failure of the started-flag write tells the room and drops
+ * the row.  The CLI is not given the text. */
+static void
+test_mark_failure_tells_the_room(void)
+{
+	AppFx fx = { NULL, NULL, NULL };
+	SinkNeedle needle;
+	gchar *prompt;
+	gboolean told;
+	guint left;
+
+	resume_config(RECORDING_CLI);
+	app_fx_make(&fx, TRUE);
+	start_made(&fx);
+	run_until(sink_is_open, fx.sink);
+
+	prompt = g_build_filename(fx.dir, "prompt-0", NULL);
+	lc_sqlite_database_test_set_write_fail(fail_message_started);
+	say(&fx, "LIVE-fail-body");
+	needle.sink = fx.sink;
+	needle.needle = "could not take your message";
+	told = wait_for(sink_has_needle, &needle);
+	lc_sqlite_database_test_set_write_fail(NULL);
+
+	g_assert_true(told);
+	g_assert_true(sink_text_has(fx.sink, "Please send it again"));
+	g_assert_true(sink_text_has(fx.sink, "LIVE-fail-body"));
+	g_assert_false(g_file_test(prompt, G_FILE_TEST_EXISTS));
+	stop_and_count(&fx, &left);
+	g_assert_cmpuint(left, ==, 0);
+
+	g_free(prompt);
+	app_fx_remove(&fx);
+}
+
+/* The same notice on the restart path, for a kept body whose mark fails. */
+static void
+test_resume_mark_failure_tells_the_room(void)
+{
+	AppFx fx = { NULL, NULL, NULL };
+	SinkNeedle needle;
+	gchar *prompt;
+	gboolean told;
+	guint left;
+
+	resume_config(RECORDING_CLI);
+	app_fx_make(&fx, TRUE);
+	seed_tracked(&fx, "s-1", "RESUME-fail-body");
+	prompt = g_build_filename(fx.dir, "prompt-0", NULL);
+
+	lc_sqlite_database_test_set_write_fail(fail_message_started);
+	start_made(&fx);
+	needle.sink = fx.sink;
+	needle.needle = "could not take your message";
+	told = wait_for(sink_has_needle, &needle);
+	lc_sqlite_database_test_set_write_fail(NULL);
+
+	g_assert_true(told);
+	g_assert_true(sink_text_has(fx.sink, "Please send it again"));
+	g_assert_true(sink_text_has(fx.sink, "RESUME-fail-body"));
+	g_assert_false(g_file_test(prompt, G_FILE_TEST_EXISTS));
+	stop_and_count(&fx, &left);
+	g_assert_cmpuint(left, ==, 0);
+
+	g_free(prompt);
+	app_fx_remove(&fx);
+}
+
+/* A kept body comes back as the person who sent it, and not vouched
+ * for.  The turn that had already started is still "resume". */
+static void
+test_resume_sender_and_trust(void)
+{
+	AppFx fx = { NULL, NULL, NULL };
+	gchar *stay;
+	gchar *prompt;
+
+	resume_config(STAYING_RECORD_CLI);
+	app_fx_make(&fx, TRUE);
+	seed_tracked(&fx, "s-1", "SENDER-ibex-body");
+	stay = g_build_filename(fx.dir, "prompt-stay", NULL);
+	lc_app_test_reset_mark_watch();
+	start_made(&fx);
+	run_until(file_is_there, stay);
+	g_assert_true(file_contains(stay, "SENDER-ibex-body"));
+	g_assert_true(file_contains(stay, "matrix_id: someone"));
+	g_assert_false(file_contains(stay, "matrix_id: resume"));
+	assert_mark_watch(FALSE, FALSE, "someone");
+
+	lc_app_stop_embedded(fx.app);
+	run_for(200);
+	lc_app_test_reset_mark_watch();
+	write_claude(&fx, RECORDING_CLI);
+	app_fx_restart(&fx);
+	prompt = g_build_filename(fx.dir, "prompt-0", NULL);
+	run_until(file_is_there, prompt);
+	g_assert_true(file_contains(prompt, "continue"));
+	g_assert_true(file_contains(prompt, "matrix_id: resume"));
+	g_assert_false(file_contains(prompt, "matrix_id: someone"));
+	g_assert_false(file_contains(prompt, "SENDER-ibex-body"));
+	assert_mark_watch(TRUE, TRUE, "resume");
+
+	g_free(stay);
+	g_free(prompt);
+	app_fx_remove(&fx);
+}
+
+/* No stored sender: the text still comes back, as an untrusted resume. */
+static void
+test_resume_empty_sender_untrusted(void)
+{
+	AppFx fx = { NULL, NULL, NULL };
+	gchar *prompt;
+
+	resume_config(RECORDING_CLI);
+	app_fx_make(&fx, TRUE);
+	seed_tracked_as(&fx, "s-1", "", "EMPTY-sender-body");
+	prompt = g_build_filename(fx.dir, "prompt-0", NULL);
+	lc_app_test_reset_mark_watch();
+	start_made(&fx);
+	run_until(file_is_there, prompt);
+	g_assert_true(file_contains(prompt, "EMPTY-sender-body"));
+	g_assert_true(file_contains(prompt, "matrix_id: resume"));
+	g_assert_false(file_contains(prompt, "\ncontinue"));
+	assert_mark_watch(FALSE, FALSE, "resume");
+
+	g_free(prompt);
+	app_fx_remove(&fx);
+}
+
+static gint before_a_hits;
+static gint before_b_hits;
+
+static gboolean
+before_hook_a(LcSession *session, LcInboundMessage *msg, gpointer data)
+{
+	(void)session;
+	(void)msg;
+	before_a_hits++;
+	g_assert_cmpint(GPOINTER_TO_INT(data), ==, 1);
+	return TRUE;
+}
+
+static gboolean
+before_hook_b(LcSession *session, LcInboundMessage *msg, gpointer data)
+{
+	(void)session;
+	(void)msg;
+	before_b_hits++;
+	g_assert_cmpint(GPOINTER_TO_INT(data), ==, 2);
+	return FALSE;
+}
+
+/* Two sessions in one process.  Disposing one does not clear the other. */
+static void
+test_before_cli_is_per_session(void)
+{
+	LcSession *a;
+	LcSession *b;
+	LcInboundMessage *msg;
+
+	before_a_hits = 0;
+	before_b_hits = 0;
+	a = lc_session_new("hook-a", "sonnet", NULL, g_get_tmp_dir());
+	b = lc_session_new("hook-b", "sonnet", NULL, g_get_tmp_dir());
+	g_assert_nonnull(a);
+	g_assert_nonnull(b);
+	msg = lc_inbound_message_new("sink", "someone", "Someone",
+	                             "room", NULL, "hi", 0);
+	lc_session_set_before_cli(a, before_hook_a, GINT_TO_POINTER(1), NULL);
+	lc_session_set_before_cli(b, before_hook_b, GINT_TO_POINTER(2), NULL);
+
+	g_assert_true(lc_session_test_call_before_cli(a, msg));
+	g_assert_false(lc_session_test_call_before_cli(b, msg));
+	g_assert_true(lc_session_test_call_before_cli(a, msg));
+	g_assert_cmpint(before_a_hits, ==, 2);
+	g_assert_cmpint(before_b_hits, ==, 1);
+
+	g_object_unref(a);
+	a = NULL;
+	g_assert_false(lc_session_test_call_before_cli(b, msg));
+	g_assert_cmpint(before_a_hits, ==, 2);
+	g_assert_cmpint(before_b_hits, ==, 2);
+
+	lc_inbound_message_free(msg);
+	g_object_unref(b);
+}
+
+/* Two apps.  CLAUDE_CODE_PATH, the sqlite write hook and the default
+ * main context are process-global; the before-CLI hook is not.  B's
+ * session exists before A is disposed, and A's dispose must not stop
+ * B's hook from running. */
+static void
+test_two_apps_keep_their_hooks(void)
+{
+	AppFx a = { NULL, NULL, NULL };
+	AppFx b = { NULL, NULL, NULL };
+	gchar *prompt0;
+	gchar *prompt1;
+	gchar *cmd;
+
+	extra_config = "";
+	claude_script = RECORDING_CLI;
+	app_fx_make(&a, TRUE);
+	app_fx_make(&b, TRUE);
+	start_made(&a);
+	start_made(&b);
+	run_until(sink_is_open, b.sink);
+
+	prompt0 = g_build_filename(b.dir, "prompt-0", NULL);
+	lc_app_test_reset_mark_watch();
+	say(&b, "HOOK-warmup");
+	run_until(file_is_there, prompt0);
+	run_for(200);
+	g_assert_true(lc_app_test_mark_watch(NULL, NULL, NULL));
+
+	lc_app_test_reset_mark_watch();
+	lc_channel_manager_unregister(lc_app_get_channel_manager(a.app),
+	                              "sink");
+	lc_app_stop_embedded(a.app);
+	g_clear_object(&a.app);
+	g_clear_object(&a.sink);
+
+	prompt1 = g_build_filename(b.dir, "prompt-1", NULL);
+	say(&b, "HOOK-bison-body");
+	run_until(file_is_there, prompt1);
+	g_assert_true(file_contains(prompt1, "HOOK-bison-body"));
+	assert_mark_watch(TRUE, TRUE, "someone");
+
+	cmd = g_strdup_printf("rm -rf '%s'", a.dir);
+	g_assert_cmpint(system(cmd), ==, 0);
+	g_free(cmd);
+	g_free(a.dir);
+	g_free(prompt0);
+	g_free(prompt1);
+	app_fx_remove(&b);
 }
 
 int
@@ -1978,6 +2538,22 @@ main(int argc, char *argv[])
 	                test_resume_over_bound);
 	g_test_add_func("/app/embedded/resume-mark-off-loop",
 	                test_resume_mark_off_loop);
+	g_test_add_func("/app/embedded/removed-id-still-runs",
+	                test_removed_id_still_runs);
+	g_test_add_func("/app/embedded/unsupported-db-still-runs",
+	                test_unsupported_db_still_runs);
+	g_test_add_func("/app/embedded/mark-failure-tells-the-room",
+	                test_mark_failure_tells_the_room);
+	g_test_add_func("/app/embedded/resume-mark-failure-tells-the-room",
+	                test_resume_mark_failure_tells_the_room);
+	g_test_add_func("/app/embedded/resume-sender-and-trust",
+	                test_resume_sender_and_trust);
+	g_test_add_func("/app/embedded/resume-empty-sender-untrusted",
+	                test_resume_empty_sender_untrusted);
+	g_test_add_func("/session/before-cli-is-per-session",
+	                test_before_cli_is_per_session);
+	g_test_add_func("/app/embedded/two-apps-keep-their-hooks",
+	                test_two_apps_keep_their_hooks);
 
 	return g_test_run();
 }
