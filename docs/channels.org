@@ -108,7 +108,8 @@ channels:
 | =access_token_file=       | string          | yes      | ---     | Path to the access token file (tilde-expanded)                                                                                                                                                                                                                                                                   |
 | =progress_enabled=        | boolean         | no       | =true=  | Send periodic "still working" messages while the AI processes long requests. Defaults to =true= for matrix, =false= for email.                                                                                                                                                                                   |
 | =progress_interval=       | integer         | no       | =300=   | Seconds between progress messages.                                                                                                                                                                                                                                                                               |
-| =rooms=                   | list of objects | no       | ---     | Rooms to monitor. Each entry has =room_id= (required), =model= (optional), =routing_profile= (optional), =progress_enabled= (optional), and =progress_interval= (optional). Per-room settings override the channel-level defaults. See [[file:configuration.org#per-room-configuration][Per-Room Configuration]]. |
+| =reply_parts=             | string          | no       | =end=   | (Since 0.53.0) When a turn's parts are sent. =end= (the default) sends every part after the turn, as before. =live= sends a part when the next tool call starts, and the last part when the turn ends. =last= sends only the last part. A room's value wins. Unknown means =end=, with one warning. A reply filter forces =end=. The clawtilla channel ignores the key. See [[#reply-parts][Reply parts]]. |
+| =rooms=                   | list of objects | no       | ---     | Rooms to monitor. Each entry has =room_id= (required), =model= (optional), =routing_profile= (optional), =progress_enabled= (optional), =progress_interval= (optional), and =reply_parts= (optional, since 0.53.0). Per-room settings override the channel-level defaults. See [[file:configuration.org#per-room-configuration][Per-Room Configuration]]. |
 | =require_mention=         | boolean         | no       | =false= | Only respond to messages that mention the bot                                                                                                                                                                                                                                                                    |
 | =reply_context_limit=     | integer         | no       | =500=   | Max characters of the original message to include when a user replies. Set to =0= for unlimited. See [[#reply-context][Reply Context]].                                                                                                                                                                          |
 | =allowed_without_mention= | list            | no       | ---     | Rooms where the bot responds to all messages regardless of mention                                                                                                                                                                                                                                               |
@@ -170,6 +171,19 @@ A room that is listed without =progress_enabled= or =progress_interval= takes th
 If the original message was sent in a thread, the progress message replies in the same thread to keep noise contained.
 
 The timer is cancelled the moment the AI response completes, errors out, or is stopped via =!stop= / =!kill=.
+
+*** Reply parts
+(Since 0.53.0.) =channels.<id>.reply_parts=, and for Matrix =rooms[].reply_parts=, next to =progress_enabled=. A room that omits the key takes the channel's. =end= is today's behaviour: every part goes out after the turn. =live= sends a finished part when the model's next tool call starts, and the last part when the turn ends. =last= sends only that last part. Anything else is a warning and means =end=.
+
+=live= streams the turn even when steps, steering and reply deltas are off. =end= and =last= do not. A part already sent is left out of the final reply. What a =Stop= hook refused and =ai.claude.refused_drafts: drop= took out of the reply stays in the room if it had already been sent, the same as a step. A CLI run again for the same turn (a non-answer, a lost session, the next model) does not take those parts back.
+
+A reply filter (a filter plugin, or podomation with =on_response=) forces =end=. One log line says so, at start and at reload, not per turn. Nothing is sent around the filter.
+
+A =post_prompt= addition, the routing footer, mentions, attachments, spoken audio and the failure mark go with the last part. =last= keeps them too. A part that is only an emoji is not sent early: it joins the next part, or is the reaction if nothing follows.
+
+An early part does not say =segment= or =segments= (both stay 0). The total is not known yet. =!stop=, a cancelled turn and shutdown leave what was sent and send nothing more; the turn's end is told as before. The typing indicator stays up between parts and drops when the last one starts. A failed early send is logged and put in front of the next part. Parts go out one at a time, so a slow send cannot arrive after a later one.
+
+The clawtilla channel does not take the setting. Each part would wake the agent that asked (clawtilla #135). The key is a warning and the channel stays as it is.
 
 *** Reply Context
 When a user replies to a message in Matrix, the bot automatically fetches the original message and prepends it as context. This allows the AI to see what is being replied to, even if the original message was sent long ago or by a different user.
@@ -560,9 +574,11 @@ answer, not ours.
 Each part knows its position, =segment= of =segments=
 (=lc_outbound_message_get_segment_index()= and
 =lc_outbound_message_get_segment_count()=, since 0.33.0); both are 0 on a
-reply sent whole. The clawtilla channel puts them on =chat.message_out= (see
+reply sent whole, and on a part sent early (since 0.53.0): the total is not
+known until the turn ends. The clawtilla channel puts them on
+=chat.message_out= only when the count is greater than 0 (see
 [[file:bridge.org][bridge.org]]). =lc_channel_send_reply()= is the call that does the
-splitting.
+splitting. An early part does not go through it.
 
 The typing indicator stays up while the earlier parts go out and stops
 immediately before the last one (since 0.33.0), through the
