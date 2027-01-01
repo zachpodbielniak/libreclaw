@@ -8,6 +8,7 @@
  */
 
 #include "libreclaw.h"
+#include "session/lc-message-tracker-private.h"
 #include "util/lc-guarded-file.h"
 #include "db/lc-database-private.h"
 #include <yaml-glib.h>
@@ -228,13 +229,16 @@ struct _LcMessageTracker
     GAsyncQueue *writes;       /* TrackJob*, one thread, queue order */
     GThread     *writer;       /* does not hold a ref: dispose joins it */
     gboolean     writer_closed;
+    gboolean     drop_ref_on_exit; /* abandoned thread unrefs on the way out */
+    guint        flush_queued;     /* full writes sitting in the queue */
     guint64      queued;
     guint64      written;
 };
 
 G_DEFINE_FINAL_TYPE(LcMessageTracker, lc_message_tracker, G_TYPE_OBJECT)
 
-static void tracker_writer_shutdown(LcMessageTracker *self);
+static gboolean tracker_writer_shutdown(LcMessageTracker *self,
+                                        guint timeout_ms);
 
 static void
 lc_message_tracker_dispose(GObject *object)
@@ -246,7 +250,8 @@ lc_message_tracker_dispose(GObject *object)
      * holds no reference, so joining it from here cannot re-enter dispose.
      * The app drops the tracker while the database is still open.
      */
-    tracker_writer_shutdown(self);
+    /* A tracker nobody shut down explicitly is joined, however long. */
+    tracker_writer_shutdown(self, G_MAXUINT);
 
     if (self->messages != NULL) {
         g_ptr_array_unref(self->messages);
@@ -839,9 +844,14 @@ tracker_job_run(LcMessageTracker *self, TrackJob *job)
         break;
 
     case TRACK_JOB_REMOVE:
-        if (!lc_database_remove_message(job->database, job->id, &error)) {
+        if (job->database == NULL ||
+            !lc_database_is_open(job->database)) {
             g_warning("Failed to remove message from DB: %s",
-                      error->message);
+                      "database is closed");
+        } else if (!lc_database_remove_message(job->database, job->id,
+                                               &error)) {
+            g_warning("Failed to remove message from DB: %s",
+                      error != NULL ? error->message : "unknown");
             g_clear_error(&error);
         }
         ok = TRUE;
@@ -855,9 +865,16 @@ tracker_job_run(LcMessageTracker *self, TrackJob *job)
                 const gchar *id;
 
                 id = g_ptr_array_index(job->ids, i);
+                if (job->database == NULL ||
+                    !lc_database_is_open(job->database)) {
+                    g_warning("Failed to remove message '%s' from DB: %s",
+                              id, "database is closed");
+                    continue;
+                }
                 if (!lc_database_remove_message(job->database, id, &error)) {
                     g_warning("Failed to remove message '%s' from DB: %s",
-                              id, error->message);
+                              id,
+                              error != NULL ? error->message : "unknown");
                     g_clear_error(&error);
                 }
             }
@@ -896,6 +913,7 @@ static gpointer
 tracker_writer(gpointer data)
 {
     LcMessageTracker *self = data;
+    gboolean drop;
 
     for (;;) {
         TrackJob *job;
@@ -907,6 +925,12 @@ tracker_writer(gpointer data)
         }
         tracker_job_run(self, job);
     }
+
+    g_mutex_lock(&self->write_mu);
+    drop = self->drop_ref_on_exit;
+    g_mutex_unlock(&self->write_mu);
+    if (drop)
+        g_object_unref(self);
 
     return NULL;
 }
@@ -927,8 +951,15 @@ tracker_submit(
 
     g_mutex_lock(&self->write_mu);
     if (self->writer_closed) {
+        gboolean mark = (job->kind == TRACK_JOB_MARK);
+
+        if (job->kind == TRACK_JOB_FLUSH && self->flush_queued > 0)
+            self->flush_queued--;
         g_mutex_unlock(&self->write_mu);
         track_job_free(job);
+        /* A mark has nothing left to write.  Refusing it drops the turn. */
+        if (mark)
+            return TRUE;
         if (wait) {
             g_set_error_literal(error, LC_ERROR, LC_ERROR_DATABASE,
                                 "message tracker is shut down");
@@ -958,29 +989,79 @@ tracker_submit(
     return result.ok;
 }
 
-static void
-tracker_writer_shutdown(LcMessageTracker *self)
+static gboolean
+tracker_writer_shutdown(LcMessageTracker *self, guint timeout_ms)
 {
     TrackJob *job;
     GThread  *thread;
+    gint64    deadline;
+    gboolean  forever;
+    gboolean  drained;
+
+    forever = (timeout_ms == G_MAXUINT);
 
     g_mutex_lock(&self->write_mu);
     if (self->writer == NULL) {
         self->writer_closed = TRUE;
         g_mutex_unlock(&self->write_mu);
-        return;
+        return TRUE;
     }
 
     self->writer_closed = TRUE;
     job = track_job_new(TRACK_JOB_QUIT);
     self->queued++;
     g_async_queue_push(self->writes, job);
-    while (self->written < self->queued)
-        g_cond_wait(&self->write_cond, &self->write_mu);
+
+    if (forever) {
+        while (self->written < self->queued)
+            g_cond_wait(&self->write_cond, &self->write_mu);
+        drained = TRUE;
+    } else {
+        deadline = g_get_monotonic_time() +
+            (gint64)timeout_ms * G_TIME_SPAN_MILLISECOND;
+        drained = TRUE;
+        while (self->written < self->queued) {
+            if (!g_cond_wait_until(&self->write_cond, &self->write_mu,
+                                   deadline)) {
+                drained = (self->written >= self->queued);
+                break;
+            }
+        }
+    }
+
+    /*
+     * It finished while the timeout was being noticed.  Join it.
+     * Setting the flag after the thread has already left would unref
+     * a tracker the thread is no longer holding.
+     */
+    if (!drained && self->written >= self->queued)
+        drained = TRUE;
+
+    if (!drained) {
+        self->drop_ref_on_exit = TRUE;
+        g_object_ref(self);
+        thread = self->writer;
+        self->writer = NULL;
+        g_mutex_unlock(&self->write_mu);
+        g_warning("Message tracker: writes still running after %u ms; "
+                  "leaving them to the writer", timeout_ms);
+        g_thread_unref(thread);
+        return FALSE;
+    }
+
     thread = self->writer;
     self->writer = NULL;
     g_mutex_unlock(&self->write_mu);
     g_thread_join(thread);
+    return TRUE;
+}
+
+gboolean
+lc_message_tracker_shutdown(LcMessageTracker *self, guint timeout_ms)
+{
+    g_return_val_if_fail(LC_IS_MESSAGE_TRACKER(self), FALSE);
+
+    return tracker_writer_shutdown(self, timeout_ms);
 }
 
 /* A caller that owns a main context must not wait.  mark_started is the

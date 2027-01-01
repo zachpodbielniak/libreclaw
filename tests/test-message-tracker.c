@@ -9,6 +9,8 @@
  */
 
 #include "libreclaw.h"
+#include "db/lc-sqlite-database-private.h"
+#include "session/lc-message-tracker-private.h"
 #include <glib/gstdio.h>
 
 /* ========================================================================= */
@@ -1231,6 +1233,180 @@ test_tracker_mark_unsupported(void)
     g_rmdir(dir);
 }
 
+/*
+ * The writer is inside mark's stall hook, holding no SQLite call, so
+ * another thread can close the database under a REMOVE and a CLEAR
+ * that were queued while it was still open.
+ */
+typedef struct {
+    GMutex    mu;
+    GCond     cond;
+    gboolean  entered;
+    gboolean  release;
+} CloseStall;
+
+static CloseStall close_stall;
+static LcMessageTracker *close_stall_tracker;
+static const gchar *close_stall_id;
+
+static void
+stall_message_started(const gchar *what)
+{
+    if (g_strcmp0(what, "message_started") != 0)
+        return;
+
+    g_mutex_lock(&close_stall.mu);
+    close_stall.entered = TRUE;
+    g_cond_signal(&close_stall.cond);
+    while (!close_stall.release)
+        g_cond_wait(&close_stall.cond, &close_stall.mu);
+    g_mutex_unlock(&close_stall.mu);
+}
+
+static gboolean
+fail_message_started(const gchar *what)
+{
+    return g_strcmp0(what, "message_started") == 0;
+}
+
+static gpointer
+mark_while_closed(gpointer data)
+{
+    GError *error = NULL;
+
+    (void)data;
+    lc_message_tracker_mark_started(close_stall_tracker, close_stall_id,
+                                    &error);
+    g_clear_error(&error);
+    return NULL;
+}
+
+/*
+ * test_tracker_closed_db_remove:
+ *
+ * A REMOVE and a CLEAR queued while the database was open, then run
+ * after it was closed.  The remove used to read an error that was
+ * never set.
+ */
+static void
+test_tracker_closed_db_remove(void)
+{
+    g_autoptr(LcMessageTracker) tracker = NULL;
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *dir = NULL;
+    g_autofree gchar *db_path = NULL;
+    g_autofree gchar *id_mark = NULL;
+    g_autofree gchar *id_drop = NULL;
+    LcSqliteDatabase *sqlite_db;
+    GThread *marker;
+    GMainContext *ctx;
+    gint64 deadline;
+    gboolean opened;
+    gboolean waited;
+
+    dir = create_temp_dir();
+    db_path = g_build_filename(dir, "test.db", NULL);
+    sqlite_db = lc_sqlite_database_new();
+    opened = lc_database_open(LC_DATABASE(sqlite_db), db_path, &error);
+    g_assert_no_error(error);
+    g_assert_true(opened);
+
+    tracker = lc_message_tracker_new(dir);
+    lc_message_tracker_set_database(tracker, LC_DATABASE(sqlite_db));
+    id_mark = g_strdup(lc_message_tracker_add(
+        tracker, "key-1", NULL, "local", NULL, "user", "keep-me"));
+    id_drop = g_strdup(lc_message_tracker_add(
+        tracker, "key-2", NULL, "local", NULL, "user", "drop-me"));
+    g_assert_nonnull(id_mark);
+    g_assert_nonnull(id_drop);
+
+    close_stall.entered = FALSE;
+    close_stall.release = FALSE;
+    close_stall_tracker = tracker;
+    close_stall_id = id_mark;
+    lc_sqlite_database_test_set_connection_lock(FALSE);
+    lc_sqlite_database_test_set_write_hook(stall_message_started);
+    lc_sqlite_database_test_set_write_fail(fail_message_started);
+
+    marker = g_thread_new("mark-stall", mark_while_closed, NULL);
+    deadline = g_get_monotonic_time() + 5 * G_TIME_SPAN_SECOND;
+    g_mutex_lock(&close_stall.mu);
+    while (!close_stall.entered)
+        g_cond_wait_until(&close_stall.cond, &close_stall.mu, deadline);
+    waited = close_stall.entered;
+    g_mutex_unlock(&close_stall.mu);
+    g_assert_true(waited);
+
+    ctx = g_main_context_default();
+    g_assert_true(g_main_context_acquire(ctx));
+    g_assert_true(lc_message_tracker_remove(tracker, id_drop));
+    lc_message_tracker_clear(tracker);
+    lc_database_close(LC_DATABASE(sqlite_db));
+    g_main_context_release(ctx);
+
+    /* The closed-database path warns and still returns.  A critical
+     * from the remove stays fatal, which is the failure before the fix. */
+    g_log_set_always_fatal(G_LOG_FATAL_MASK | G_LOG_LEVEL_CRITICAL);
+    g_mutex_lock(&close_stall.mu);
+    close_stall.release = TRUE;
+    g_cond_signal(&close_stall.cond);
+    g_mutex_unlock(&close_stall.mu);
+
+    g_thread_join(marker);
+    g_assert_true(lc_message_tracker_save(tracker, &error));
+    g_assert_no_error(error);
+
+    lc_sqlite_database_test_set_write_hook(NULL);
+    lc_sqlite_database_test_set_write_fail(NULL);
+    lc_sqlite_database_test_set_connection_lock(TRUE);
+    g_object_unref(sqlite_db);
+    g_unlink(db_path);
+    g_rmdir(dir);
+}
+
+/*
+ * test_tracker_mark_after_shutdown:
+ *
+ * After the writer has stopped, a mark does not touch the database
+ * and does not fail.  The database is closed first, so a mark that
+ * still wrote would hit a closed connection.
+ */
+static void
+test_tracker_mark_after_shutdown(void)
+{
+    g_autoptr(LcMessageTracker) tracker = NULL;
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *dir = NULL;
+    g_autofree gchar *db_path = NULL;
+    g_autofree gchar *id = NULL;
+    LcSqliteDatabase *sqlite_db;
+    gboolean opened;
+    gboolean marked;
+
+    dir = create_temp_dir();
+    db_path = g_build_filename(dir, "test.db", NULL);
+    sqlite_db = lc_sqlite_database_new();
+    opened = lc_database_open(LC_DATABASE(sqlite_db), db_path, &error);
+    g_assert_no_error(error);
+    g_assert_true(opened);
+
+    tracker = lc_message_tracker_new(dir);
+    lc_message_tracker_set_database(tracker, LC_DATABASE(sqlite_db));
+    id = g_strdup(lc_message_tracker_add(
+        tracker, "key-1", NULL, "local", NULL, "user", "late-mark"));
+    g_assert_nonnull(id);
+    g_assert_true(lc_message_tracker_shutdown(tracker, G_MAXUINT));
+
+    lc_database_close(LC_DATABASE(sqlite_db));
+    marked = lc_message_tracker_mark_started(tracker, id, &error);
+    g_assert_no_error(error);
+    g_assert_true(marked);
+
+    g_object_unref(sqlite_db);
+    g_unlink(db_path);
+    g_rmdir(dir);
+}
+
 /* ========================================================================= */
 /* main                                                                      */
 /* ========================================================================= */
@@ -1302,6 +1478,10 @@ main(int argc, char *argv[])
                     test_tracker_mark_does_not_insert);
     g_test_add_func("/message-tracker/mark-unsupported",
                     test_tracker_mark_unsupported);
+    g_test_add_func("/message-tracker/closed-db-remove",
+                    test_tracker_closed_db_remove);
+    g_test_add_func("/message-tracker/mark-after-shutdown",
+                    test_tracker_mark_after_shutdown);
 
     return g_test_run();
 }

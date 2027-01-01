@@ -14,6 +14,7 @@
 #include "channel/lc-webhook-channel-private.h"
 #include "session/lc-session-manager-private.h"
 #include "session/lc-session-private.h"
+#include "session/lc-message-tracker-private.h"
 #include "core/lc-message-private.h"
 #include "core/lc-app-private.h"
 #include "channel/lc-channel-private.h"
@@ -3611,6 +3612,7 @@ static void
 lc_app_dispose(GObject *object)
 {
     LcApp *self = LC_APP(object);
+    gboolean tracker_drained = TRUE;
 
     /*
      * Before the tracker these sessions point at is freed.  Stop joins
@@ -3648,6 +3650,15 @@ lc_app_dispose(GObject *object)
         g_signal_handlers_disconnect_by_data(self->session_manager, self);
     g_clear_object(&self->session_manager);
     g_clear_object(&self->channel_manager);
+    /*
+     * Before the database closes, and not by dropping the last
+     * reference: another holder would otherwise keep the writer alive
+     * across the close.  Past the bound the writer keeps its own
+     * reference and the database stays open for it.
+     */
+    if (self->message_tracker != NULL)
+        tracker_drained = lc_message_tracker_shutdown(
+            self->message_tracker, DB_WRITER_DISPOSE_BOUND_MS);
     g_clear_object(&self->message_tracker);
     g_clear_pointer(&self->left_over, g_hash_table_unref);
     g_clear_pointer(&self->speaking, g_ptr_array_unref);
@@ -3708,7 +3719,9 @@ lc_app_dispose(GObject *object)
      * closes when the last row lets go of it.
      */
     if (self->database != NULL) {
-        if (db_writer_shutdown(self))
+        gboolean db_drained = db_writer_shutdown(self);
+
+        if (tracker_drained && db_drained)
             lc_database_close(self->database);
         g_clear_object(&self->database);
     }
