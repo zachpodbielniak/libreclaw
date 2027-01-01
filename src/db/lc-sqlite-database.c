@@ -502,7 +502,6 @@ static void
 sqlite_narrow_at(gint dirfd, const gchar *name, const gchar *display)
 {
     struct stat st;
-    int flags;
 
     if (name == NULL || name[0] == '\0')
         return;
@@ -519,21 +518,14 @@ sqlite_narrow_at(gint dirfd, const gchar *name, const gchar *display)
         return;
 
     /*
-     * fchmodat() with AT_SYMLINK_NOFOLLOW needs fchmodat2 (Linux 6.6,
-     * glibc 2.39).  Where that returns ENOTSUP the call is repeated
-     * without the flag.  The directory is mode 0755, so only this uid
-     * can replace the regular file just statted, and a link put there
-     * in that gap would be this uid's own.
+     * fchmodat() with AT_SYMLINK_NOFOLLOW needs fchmodat2.  Where the
+     * kernel cannot change the mode without following a link, this
+     * warning is the record and the open continues.  There is no
+     * second call that would follow one.
      */
-    flags = AT_SYMLINK_NOFOLLOW;
-    if (fchmodat(dirfd, name, 0600, flags) == 0)
-        return;
-    if (errno == ENOTSUP || errno == EOPNOTSUPP) {
-        if (fchmodat(dirfd, name, 0600, 0) == 0)
-            return;
-    }
-    g_warning("Failed to narrow '%s' to mode 0600: %s",
-              display, g_strerror(errno));
+    if (fchmodat(dirfd, name, 0600, AT_SYMLINK_NOFOLLOW) != 0)
+        g_warning("Failed to narrow '%s' to mode 0600: %s",
+                  display, g_strerror(errno));
 }
 
 /* @open_path is the name SQLite will open.  @display is the path the
@@ -600,6 +592,7 @@ sqlite_open(LcDatabase *base, const gchar *path, GError **error)
     gchar            *errmsg = NULL;
     g_autofree gchar *name = NULL;
     gboolean          guarded = FALSE;
+    int               open_flags;
 
     if (self->db != NULL) {
         g_set_error_literal(error, LC_ERROR, LC_ERROR_CONFIG_INVALID,
@@ -614,6 +607,8 @@ sqlite_open(LcDatabase *base, const gchar *path, GError **error)
      */
     if (g_strcmp0(path, ":memory:") != 0) {
         name = lc_guarded_name_for(path, &guarded);
+        /* NOFOLLOW is set for every file path, not only a guarded one. */
+        (void)guarded;
         if (name == NULL) {
             g_set_error(error, LC_ERROR, LC_ERROR_CONFIG_IO,
                         "Failed to open database '%s': it is not a regular "
@@ -631,11 +626,18 @@ sqlite_open(LcDatabase *base, const gchar *path, GError **error)
     } else {
         self->created = TRUE;
     }
+    /*
+     * Not only a guarded path.  :memory: is not a file.  A build of
+     * SQLite without the flag cannot refuse the link.
+     */
+    open_flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE |
+                 SQLITE_OPEN_FULLMUTEX;
+#ifdef SQLITE_OPEN_NOFOLLOW
+    if (g_strcmp0(path, ":memory:") != 0)
+        open_flags |= SQLITE_OPEN_NOFOLLOW;
+#endif
     rc = sqlite3_open_v2(name != NULL ? name : path, &self->db,
-                         SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE |
-                         SQLITE_OPEN_FULLMUTEX |
-                         (guarded ? SQLITE_OPEN_NOFOLLOW : 0),
-                         NULL);
+                         open_flags, NULL);
     if (rc != SQLITE_OK) {
         g_set_error(error, LC_ERROR, LC_ERROR_CONFIG_IO,
                     "Failed to open database '%s': %s",

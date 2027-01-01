@@ -11,6 +11,7 @@
 #include "libreclaw.h"
 #include "db/lc-sqlite-database-private.h"
 #include "session/lc-message-tracker-private.h"
+#include "util/lc-guarded-file.h"
 #include <glib/gstdio.h>
 #include <stdio.h>
 #include <sys/stat.h>
@@ -1278,6 +1279,54 @@ test_tracker_db_shm_symlink(void)
     g_unlink(db_path);
     g_rmdir(dir);
     umask(old);
+}
+
+/*
+ * test_tracker_db_symlink_not_followed:
+ *
+ * An unguarded database path that is a symbolic link is not opened.
+ * Following it would open the file it names.
+ */
+static void
+test_tracker_db_symlink_not_followed(void)
+{
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *dir = NULL;
+    g_autofree gchar *real_path = NULL;
+    g_autofree gchar *link_path = NULL;
+    g_autofree gchar *wal = NULL;
+    g_autofree gchar *shm = NULL;
+    LcSqliteDatabase *real_db;
+    LcSqliteDatabase *link_db;
+    gboolean ret;
+
+    dir = g_dir_make_tmp("lc-test-dbnofollow-XXXXXX", NULL);
+    g_assert_nonnull(dir);
+    real_path = g_build_filename(dir, "real.db", NULL);
+    link_path = g_build_filename(dir, "link.db", NULL);
+    wal = g_strconcat(real_path, "-wal", NULL);
+    shm = g_strconcat(real_path, "-shm", NULL);
+    g_assert_false(lc_guarded_covers(link_path));
+
+    real_db = lc_sqlite_database_new();
+    ret = lc_database_open(LC_DATABASE(real_db), real_path, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+    g_object_unref(real_db);
+    g_clear_error(&error);
+
+    g_assert_cmpint(symlink(real_path, link_path), ==, 0);
+    link_db = lc_sqlite_database_new();
+    ret = lc_database_open(LC_DATABASE(link_db), link_path, &error);
+    g_assert_false(ret);
+    g_assert_nonnull(error);
+    g_object_unref(link_db);
+
+    g_unlink(link_path);
+    g_unlink(wal);
+    g_unlink(shm);
+    g_unlink(real_path);
+    g_rmdir(dir);
 }
 
 static void
@@ -3063,6 +3112,8 @@ main(int argc, char *argv[])
                     test_tracker_db_second_open_keeps_locks);
     g_test_add_func("/message-tracker/db-shm-symlink",
                     test_tracker_db_shm_symlink);
+    g_test_add_func("/message-tracker/db-symlink-not-followed",
+                    test_tracker_db_symlink_not_followed);
     g_test_add_func("/message-tracker/yaml-plant-new",
                     test_tracker_yaml_plant_new);
     g_test_add_func("/message-tracker/yaml-plant-old",
