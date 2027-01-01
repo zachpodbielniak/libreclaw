@@ -1894,12 +1894,13 @@ test_tracker_flush_coalesce(void)
         const LcTrackedMessage *msg;
 
         msg = list->data;
-        if (g_strcmp0(lc_tracked_message_get_id(msg), marked_id) != 0)
-            continue;
-        found = TRUE;
-        g_assert_cmpint(lc_tracked_message_get_turn_started(msg), ==, 1);
-        g_assert_cmpstr(lc_tracked_message_get_body(msg), ==,
-                        "queued-body-0");
+        if (g_strcmp0(lc_tracked_message_get_id(msg), marked_id) == 0) {
+            found = TRUE;
+            g_assert_cmpint(lc_tracked_message_get_turn_started(msg), ==, 1);
+            g_assert_cmpstr(lc_tracked_message_get_body(msg), ==,
+                            "queued-body-0");
+        }
+        lc_tracked_message_free((LcTrackedMessage *)msg);
     }
     g_assert_true(found);
     remove_temp_dir(dir);
