@@ -1959,6 +1959,29 @@ lc_message_tracker_save(
     return tracker_submit(self, job, TRUE, error);
 }
 
+/* A flag is the plain scalar 0 or 1.  A quoted scalar, a boolean, or
+ * any other text is unknown. */
+static gint
+yaml_flag_01(YamlMapping *entry, const gchar *key)
+{
+    YamlNode    *node;
+    const gchar *text;
+
+    node = yaml_mapping_get_member(entry, key);
+    if (node == NULL)
+        return -1;
+    if (yaml_node_get_node_type(node) != YAML_NODE_SCALAR)
+        return -1;
+    if (yaml_node_get_scalar_style(node) != YAML_SCALAR_STYLE_PLAIN)
+        return -1;
+    text = yaml_node_get_scalar(node);
+    if (g_strcmp0(text, "0") == 0)
+        return 0;
+    if (g_strcmp0(text, "1") == 0)
+        return 1;
+    return -1;
+}
+
 static gboolean
 tracker_load_yaml(
     const gchar *persist_dir,
@@ -2049,24 +2072,18 @@ tracker_load_yaml(
             task_id = NULL;
             task_cgroup = NULL;
             session_dir = NULL;
-            if (yaml_mapping_has_member(entry, "body_kept"))
-                body_kept = (gint)yaml_mapping_get_int_member(entry,
-                                                               "body_kept");
-            if (yaml_mapping_has_member(entry, "turn_started"))
-                turn_started = (gint)yaml_mapping_get_int_member(entry,
-                                                              "turn_started");
+            body_kept = yaml_flag_01(entry, "body_kept");
+            turn_started = yaml_flag_01(entry, "turn_started");
             if (yaml_mapping_has_member(entry, "body"))
                 body = yaml_mapping_get_string_member(entry, "body");
             /*
              * A missing key is unknown, including on a row that says
              * its facts were stored.  An empty string is known absent.
+             * A flag counts only as the plain integer 0 or 1.
              */
-            if (yaml_mapping_has_member(entry, "turn_facts") &&
-                yaml_mapping_get_int_member(entry, "turn_facts") == 1) {
+            if (yaml_flag_01(entry, "turn_facts") == 1) {
                 turn_facts = 1;
-                if (yaml_mapping_has_member(entry, "relayed"))
-                    relayed = (gint)yaml_mapping_get_int_member(entry,
-                                                                 "relayed");
+                relayed = yaml_flag_01(entry, "relayed");
                 if (yaml_mapping_has_member(entry, "message_id"))
                     message_id = yaml_mapping_get_string_member(entry,
                                                                  "message_id");

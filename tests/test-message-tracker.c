@@ -2606,6 +2606,107 @@ test_tracker_resume_yaml(void)
     remove_temp_dir(dir);
 }
 
+/*
+ * test_tracker_flag_not_integer:
+ *
+ * A stored flag counts only as the integer 0 or 1.  Text in SQLite
+ * and a quoted YAML scalar are unknown, and unknown relayed resumes
+ * as relayed.
+ */
+static void
+test_tracker_flag_not_integer(void)
+{
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *dir = NULL;
+    g_autofree gchar *db_path = NULL;
+    g_autofree gchar *yaml_dir = NULL;
+    g_autofree gchar *yaml_path = NULL;
+    LcSqliteDatabase *sqlite_db;
+    LcMessageTracker *loaded;
+    g_autoptr(LcMessageTracker) yaml_loaded = NULL;
+    const LcTrackedMessage *msg;
+    LcInboundMessage *resume;
+    gboolean ret;
+
+    dir = g_dir_make_tmp("lc-test-flag-XXXXXX", NULL);
+    g_assert_nonnull(dir);
+    db_path = g_build_filename(dir, "libreclaw.db", NULL);
+    sqlite_db = lc_sqlite_database_new();
+    ret = lc_database_open(LC_DATABASE(sqlite_db), db_path, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+
+    ret = lc_database_save_message_turn(
+        LC_DATABASE(sqlite_db), "msg-flag", "key", "ai", "matrix", "!room",
+        "alice", "preview", 10, "hello", 1, 0,
+        0, "mid", "", "", "", "", 1, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+
+    ret = lc_database_exec(
+        LC_DATABASE(sqlite_db),
+        "UPDATE messages SET relayed = 'yes', body_kept = 'yes', "
+        "turn_started = 2 WHERE id = 'msg-flag'",
+        &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+
+    loaded = reload_tracked(LC_DATABASE(sqlite_db));
+    msg = only_tracked(loaded);
+    g_assert_cmpint(lc_tracked_message_get_turn_facts(msg), ==, 1);
+    g_assert_cmpint(lc_tracked_message_get_relayed(msg), ==, 1);
+    g_assert_cmpint(lc_tracked_message_get_body_kept(msg), ==, -1);
+    g_assert_cmpint(lc_tracked_message_get_turn_started(msg), ==, -1);
+    g_assert_null(lc_tracked_message_get_body(msg));
+    resume = lc_inbound_message_new(
+        "matrix", "alice", "Alice", "!room", "", "hello", 10);
+    lc_message_tracker_resume_apply(msg, resume);
+    g_assert_true(lc_inbound_message_get_relayed(resume));
+    lc_inbound_message_free(resume);
+    lc_tracked_message_free((LcTrackedMessage *)msg);
+    g_object_unref(loaded);
+    g_object_unref(sqlite_db);
+    g_unlink(db_path);
+    g_rmdir(dir);
+
+    yaml_dir = g_dir_make_tmp("lc-test-flag-yaml-XXXXXX", NULL);
+    g_assert_nonnull(yaml_dir);
+    yaml_path = g_build_filename(yaml_dir, "messages.yaml", NULL);
+    g_assert_true(g_file_set_contents(
+        yaml_path,
+        "messages:\n"
+        "  - id: \"msg-quote\"\n"
+        "    session_key: \"local:room\"\n"
+        "    channel: \"local\"\n"
+        "    room: \"!room\"\n"
+        "    sender: \"alice\"\n"
+        "    body_preview: \"hi\"\n"
+        "    received_at: 1\n"
+        "    body: \"hi\"\n"
+        "    body_kept: \"1\"\n"
+        "    turn_started: \"0\"\n"
+        "    turn_facts: \"1\"\n"
+        "    relayed: \"0\"\n"
+        "    message_id: \"mid\"\n"
+        "    thread_id: \"\"\n"
+        "    task_id: \"\"\n"
+        "    task_cgroup: \"\"\n"
+        "    session_dir: \"\"\n",
+        -1, NULL));
+    yaml_loaded = lc_message_tracker_new(yaml_dir);
+    ret = lc_message_tracker_load(yaml_loaded, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+    msg = only_tracked(yaml_loaded);
+    g_assert_cmpint(lc_tracked_message_get_turn_facts(msg), ==, -1);
+    g_assert_cmpint(lc_tracked_message_get_relayed(msg), ==, -1);
+    g_assert_null(lc_tracked_message_get_message_id(msg));
+    g_assert_cmpint(lc_tracked_message_get_body_kept(msg), ==, -1);
+    g_assert_cmpint(lc_tracked_message_get_turn_started(msg), ==, -1);
+    lc_tracked_message_free((LcTrackedMessage *)msg);
+    remove_temp_dir(yaml_dir);
+}
+
 static void
 pg_exec_ok(LcDatabase *db, const gchar *sql)
 {
@@ -2976,6 +3077,8 @@ main(int argc, char *argv[])
                     test_tracker_resume_undated);
     g_test_add_func("/message-tracker/resume-yaml",
                     test_tracker_resume_yaml);
+    g_test_add_func("/message-tracker/flag-not-integer",
+                    test_tracker_flag_not_integer);
     g_test_add_func("/message-tracker/owned-copies",
                     test_tracker_owned_copies);
     g_test_add_func("/message-tracker/postgres",

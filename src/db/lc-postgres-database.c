@@ -1540,6 +1540,23 @@ postgres_mark_message_started(
     return TRUE;
 }
 
+/* Only the text "0" or "1" is a stored flag.  NULL and anything else
+ * are unknown. */
+static gint
+pg_flag_01(PGresult *res, gint row, gint col)
+{
+    const gchar *text;
+
+    if (PQgetisnull(res, row, col))
+        return -1;
+    text = PQgetvalue(res, row, col);
+    if (g_strcmp0(text, "0") == 0)
+        return 0;
+    if (g_strcmp0(text, "1") == 0)
+        return 1;
+    return -1;
+}
+
 static GPtrArray *
 postgres_load_messages(LcDatabase *base, GError **error)
 {
@@ -1584,17 +1601,12 @@ postgres_load_messages(LcDatabase *base, GError **error)
             pg_getval(res, ri, 5),
             pg_getval(res, ri, 6),
             g_ascii_strtoll(PQgetvalue(res, ri, 7), NULL, 10));
-        kept = PQgetisnull(res, ri, 9)
-            ? -1 : (gint)g_ascii_strtoll(PQgetvalue(res, ri, 9), NULL, 10);
-        row->turn_started = PQgetisnull(res, ri, 10)
-            ? -1 : (gint)g_ascii_strtoll(PQgetvalue(res, ri, 10), NULL, 10);
+        kept = pg_flag_01(res, ri, 9);
+        row->turn_started = pg_flag_01(res, ri, 10);
         row->body_kept = kept;
-        row->turn_facts = PQgetisnull(res, ri, 17)
-            ? -1 : (gint)g_ascii_strtoll(PQgetvalue(res, ri, 17), NULL, 10);
+        row->turn_facts = pg_flag_01(res, ri, 17);
         if (row->turn_facts == 1) {
-            row->relayed = PQgetisnull(res, ri, 11)
-                ? -1 : (gint)g_ascii_strtoll(PQgetvalue(res, ri, 11),
-                                             NULL, 10);
+            row->relayed = pg_flag_01(res, ri, 11);
             row->message_id = g_strdup(pg_getval(res, ri, 12));
             row->thread_id = g_strdup(pg_getval(res, ri, 13));
             row->task_id = g_strdup(pg_getval(res, ri, 14));

@@ -1378,6 +1378,21 @@ sqlite_bind_flag(sqlite3_stmt *stmt, gint idx, gint flag)
         sqlite3_bind_int(stmt, idx, flag);
 }
 
+/* Only an integer 0 or 1 is a stored flag.  Text, NULL and any other
+ * number are unknown. */
+static gint
+sqlite_flag_01(sqlite3_stmt *stmt, gint idx)
+{
+    int value;
+
+    if (sqlite3_column_type(stmt, idx) != SQLITE_INTEGER)
+        return -1;
+    value = sqlite3_column_int(stmt, idx);
+    if (value != 0 && value != 1)
+        return -1;
+    return value;
+}
+
 /* NULL stays unknown.  An empty string is a fact that is absent. */
 static gchar *
 sqlite_dup_text(sqlite3_stmt *stmt, gint idx)
@@ -1699,16 +1714,12 @@ sqlite_load_messages(LcDatabase *base, GError **error)
             (const gchar *)sqlite3_column_text(stmt, 5),
             (const gchar *)sqlite3_column_text(stmt, 6),
             sqlite3_column_int64(stmt, 7));
-        kept = sqlite3_column_type(stmt, 9) == SQLITE_NULL
-            ? -1 : sqlite3_column_int(stmt, 9);
-        row->turn_started = sqlite3_column_type(stmt, 10) == SQLITE_NULL
-            ? -1 : sqlite3_column_int(stmt, 10);
+        kept = sqlite_flag_01(stmt, 9);
+        row->turn_started = sqlite_flag_01(stmt, 10);
         row->body_kept = kept;
-        row->turn_facts = sqlite3_column_type(stmt, 17) == SQLITE_NULL
-            ? -1 : sqlite3_column_int(stmt, 17);
+        row->turn_facts = sqlite_flag_01(stmt, 17);
         if (row->turn_facts == 1) {
-            row->relayed = sqlite3_column_type(stmt, 11) == SQLITE_NULL
-                ? -1 : sqlite3_column_int(stmt, 11);
+            row->relayed = sqlite_flag_01(stmt, 11);
             row->message_id = sqlite_dup_text(stmt, 12);
             row->thread_id = sqlite_dup_text(stmt, 13);
             row->task_id = sqlite_dup_text(stmt, 14);
