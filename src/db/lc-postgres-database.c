@@ -1271,7 +1271,8 @@ postgres_save_message_resume(
         "  received_at    = EXCLUDED.received_at, "
         "  body           = EXCLUDED.body, "
         "  body_kept      = EXCLUDED.body_kept, "
-        "  turn_started   = EXCLUDED.turn_started",
+        "  turn_started   = CASE WHEN messages.turn_started = 1 "
+        "    THEN 1 ELSE EXCLUDED.turn_started END",
         11, NULL, params, NULL, NULL, 0);
 
     if (PQresultStatus(res) != PGRES_COMMAND_OK) {

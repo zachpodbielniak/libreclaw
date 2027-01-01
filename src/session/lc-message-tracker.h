@@ -113,11 +113,17 @@ lc_message_tracker_add_tracked(
  * @message_id: the tracked message
  * @error: (nullable): return location for a #GError
  *
- * Records that this message's turn has reached the CLI. The record is
- * durable before this function returns. A message already marked
- * started is left as it is.
+ * Records that this message's turn has reached the CLI. The write is
+ * queued behind this message's own add and is durable before this
+ * function returns. A message already marked started is left as it is.
+ * An id that is not in the tracker, and a database that cannot record
+ * the flag, return %TRUE and do not insert a row: the turn still runs,
+ * and the flag stays unknown. A real write error returns %FALSE and
+ * the flag is not set. The tracker's lock protects memory only and is
+ * not held across the write.
  *
- * Returns: %TRUE if the record is stored, or was already stored
+ * Returns: %TRUE if the turn may run. %FALSE only when a real write
+ *   failed.
  *
  * Since: 0.52.0
  */

@@ -35,6 +35,10 @@ void lc_sqlite_database_test_reset_overlap(void);
  * stalls it to show the write is not on the main loop.  NULL clears. */
 void lc_sqlite_database_test_set_write_hook(void (*hook)(const gchar *what));
 
+/* After the stall hook and before the statement.  TRUE fails the write
+ * with a database error that is not a missing row.  NULL clears. */
+void lc_sqlite_database_test_set_write_fail(gboolean (*fail)(const gchar *what));
+
 /* Proof only. Committed tests leave the lock enabled. */
 void lc_sqlite_database_test_set_connection_lock(gboolean enabled);
 

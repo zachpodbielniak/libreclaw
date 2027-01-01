@@ -11,6 +11,8 @@
 #include "util/lc-guarded-file.h"
 #include "db/lc-database-private.h"
 #include <yaml-glib.h>
+#include <glib/gstdio.h>
+#include <errno.h>
 #include <string.h>
 
 #define MESSAGE_PERSIST_FILENAME "messages.yaml"
@@ -214,24 +216,37 @@ tracked_message_cmp(gconstpointer a, gconstpointer b)
 
 struct _LcMessageTracker
 {
-    GObject     parent_instance;
+    GObject      parent_instance;
 
-    GPtrArray  *messages;     /* array of LcTrackedMessage* */
-    gchar      *persist_dir;
-    LcDatabase *database;     /* optional SQLite backend */
-    guint       next_seq;     /* monotonic sequence for ID generation */
-    GMutex      lock;         /* held across the in-memory row and its write */
+    GPtrArray   *messages;     /* array of LcTrackedMessage* */
+    gchar       *persist_dir;
+    LcDatabase  *database;     /* optional database backend */
+    guint        next_seq;     /* monotonic sequence for ID generation */
+    GMutex       lock;         /* memory only: never held across I/O or a wait */
+    GMutex       write_mu;     /* the writer queue's ticket, not the rows */
+    GCond        write_cond;
+    GAsyncQueue *writes;       /* TrackJob*, one thread, queue order */
+    GThread     *writer;       /* does not hold a ref: dispose joins it */
+    gboolean     writer_closed;
+    guint64      queued;
+    guint64      written;
 };
 
 G_DEFINE_FINAL_TYPE(LcMessageTracker, lc_message_tracker, G_TYPE_OBJECT)
 
-static gboolean tracker_save_unlocked(LcMessageTracker *self, GError **error);
-static gboolean tracker_load_unlocked(LcMessageTracker *self, GError **error);
+static void tracker_writer_shutdown(LcMessageTracker *self);
 
 static void
 lc_message_tracker_dispose(GObject *object)
 {
     LcMessageTracker *self = LC_MESSAGE_TRACKER(object);
+
+    /*
+     * Drain the writer before the rows or the database go.  The thread
+     * holds no reference, so joining it from here cannot re-enter dispose.
+     * The app drops the tracker while the database is still open.
+     */
+    tracker_writer_shutdown(self);
 
     if (self->messages != NULL) {
         g_ptr_array_unref(self->messages);
@@ -248,7 +263,11 @@ lc_message_tracker_finalize(GObject *object)
     LcMessageTracker *self = LC_MESSAGE_TRACKER(object);
 
     g_free(self->persist_dir);
+    if (self->writes != NULL)
+        g_async_queue_unref(self->writes);
     g_mutex_clear(&self->lock);
+    g_mutex_clear(&self->write_mu);
+    g_cond_clear(&self->write_cond);
 
     G_OBJECT_CLASS(lc_message_tracker_parent_class)->finalize(object);
 }
@@ -268,6 +287,8 @@ lc_message_tracker_init(LcMessageTracker *self)
     self->messages   = NULL;
     self->next_seq   = 1;
     g_mutex_init(&self->lock);
+    g_mutex_init(&self->write_mu);
+    g_cond_init(&self->write_cond);
 }
 
 /**
@@ -328,6 +349,650 @@ lc_message_tracker_new(const gchar *persist_dir)
     return self;
 }
 
+/* One queued write.  The thread that runs it does not touch the lock
+ * across the disk or the database.  A waiter owns @result; the job does
+ * not free it. */
+typedef enum {
+    TRACK_JOB_ROW = 1,
+    TRACK_JOB_MARK,
+    TRACK_JOB_REMOVE,
+    TRACK_JOB_CLEAR,
+    TRACK_JOB_FLUSH,
+    TRACK_JOB_QUIT
+} TrackJobKind;
+
+typedef struct {
+    gboolean  ok;
+    gboolean  unsupported;
+    gboolean  missing;
+    gboolean  filled;
+    GError   *error;
+} TrackResult;
+
+typedef struct {
+    gchar  *id;
+    gchar  *session_key;
+    gchar  *ai_session_id;
+    gchar  *channel;
+    gchar  *room;
+    gchar  *sender;
+    gchar  *body_preview;
+    gchar  *body;
+    gint64  received_at;
+    gint    body_kept;
+    gint    turn_started;
+} TrackSnap;
+
+typedef struct {
+    TrackJobKind  kind;
+    TrackSnap    *row;          /* ROW: this row only */
+    gchar        *id;           /* MARK, REMOVE */
+    GPtrArray    *ids;          /* CLEAR: ids snapshotted at queue time */
+    guint         next_seq;
+    LcDatabase   *database;     /* ref, or NULL for the YAML file */
+    gchar        *persist_dir;
+    gboolean      strict;       /* a failure is the waiter's, not a warning */
+    TrackResult  *result;
+} TrackJob;
+
+static void
+snap_free(TrackSnap *snap)
+{
+    if (snap == NULL)
+        return;
+
+    g_free(snap->id);
+    g_free(snap->session_key);
+    g_free(snap->ai_session_id);
+    g_free(snap->channel);
+    g_free(snap->room);
+    g_free(snap->sender);
+    g_free(snap->body_preview);
+    g_free(snap->body);
+    g_free(snap);
+}
+
+static TrackSnap *
+snap_from_msg(const LcTrackedMessage *msg)
+{
+    TrackSnap *snap;
+
+    snap = g_new0(TrackSnap, 1);
+    snap->id            = g_strdup(msg->id);
+    snap->session_key   = g_strdup(msg->session_key);
+    snap->ai_session_id = g_strdup(msg->ai_session_id);
+    snap->channel       = g_strdup(msg->channel);
+    snap->room          = g_strdup(msg->room);
+    snap->sender        = g_strdup(msg->sender);
+    snap->body_preview  = g_strdup(msg->body_preview);
+    snap->body          = g_strdup(msg->body);
+    snap->received_at   = msg->received_at;
+    snap->body_kept     = msg->body_kept;
+    snap->turn_started  = msg->turn_started;
+    return snap;
+}
+
+static void
+track_job_free(TrackJob *job)
+{
+    if (job == NULL)
+        return;
+
+    snap_free(job->row);
+    g_free(job->id);
+    if (job->ids != NULL)
+        g_ptr_array_unref(job->ids);
+    g_clear_object(&job->database);
+    g_free(job->persist_dir);
+    g_free(job);
+}
+
+static TrackJob *
+track_job_new(TrackJobKind kind)
+{
+    TrackJob *job;
+
+    job = g_new0(TrackJob, 1);
+    job->kind = kind;
+    return job;
+}
+
+/* Under the memory lock.  A database row is one statement; the YAML
+ * file is the whole document, so it has no per-row write. */
+static void
+track_job_take_backend(LcMessageTracker *self, TrackJob *job)
+{
+    if (self->database != NULL && lc_database_is_open(self->database))
+        job->database = g_object_ref(self->database);
+    else if (self->persist_dir != NULL)
+        job->persist_dir = g_strdup(self->persist_dir);
+}
+
+static GPtrArray *
+tracker_snapshot_unlocked(LcMessageTracker *self)
+{
+    GPtrArray *snaps;
+    guint      i;
+
+    snaps = g_ptr_array_new_with_free_func((GDestroyNotify)snap_free);
+    if (self->messages == NULL)
+        return snaps;
+
+    for (i = 0; i < self->messages->len; i++)
+        g_ptr_array_add(snaps,
+            snap_from_msg(g_ptr_array_index(self->messages, i)));
+    return snaps;
+}
+
+static LcTrackedMessage *
+tracker_find_unlocked(LcMessageTracker *self, const gchar *id)
+{
+    guint i;
+
+    if (self->messages == NULL || id == NULL)
+        return NULL;
+
+    for (i = 0; i < self->messages->len; i++) {
+        LcTrackedMessage *msg;
+
+        msg = g_ptr_array_index(self->messages, i);
+        if (g_strcmp0(msg->id, id) == 0)
+            return msg;
+    }
+    return NULL;
+}
+
+static gboolean
+tracker_on_event_thread(void)
+{
+    GMainContext *def;
+    GMainContext *thr;
+
+    def = g_main_context_default();
+    if (def != NULL && g_main_context_is_owner(def))
+        return TRUE;
+
+    thr = g_main_context_get_thread_default();
+    if (thr != NULL && g_main_context_is_owner(thr))
+        return TRUE;
+
+    return FALSE;
+}
+
+static gboolean
+error_is_missing_row(const GError *error)
+{
+    if (error == NULL)
+        return FALSE;
+    if (!g_error_matches(error, LC_ERROR, LC_ERROR_DATABASE))
+        return FALSE;
+    if (error->message == NULL)
+        return FALSE;
+    return strstr(error->message, "no message") != NULL;
+}
+
+static void
+messages_yaml_chmod(const gchar *filepath)
+{
+    if (g_chmod(filepath, 0600) == 0)
+        return;
+    if (g_file_test(filepath, G_FILE_TEST_EXISTS))
+        g_warning("messages.yaml could not be mode 0600 (%s): %s",
+                  filepath, g_strerror(errno));
+}
+
+static gboolean
+tracker_db_write_snap(
+    LcDatabase *db,
+    TrackSnap  *snap,
+    GError    **error
+){
+    return lc_database_save_message_resume(db,
+        snap->id, snap->session_key, snap->ai_session_id,
+        snap->channel, snap->room, snap->sender,
+        snap->body_preview, snap->received_at,
+        snap->body_kept == 1 ? snap->body : NULL,
+        snap->body_kept, snap->turn_started, error);
+}
+
+static gboolean
+tracker_db_write_all(
+    LcDatabase *db,
+    GPtrArray  *snaps,
+    guint       next_seq,
+    GError    **error
+){
+    guint i;
+
+    for (i = 0; i < snaps->len; i++) {
+        if (!tracker_db_write_snap(db, g_ptr_array_index(snaps, i), error))
+            return FALSE;
+    }
+    return lc_database_save_next_seq(db, next_seq, error);
+}
+
+static gboolean
+tracker_yaml_write(
+    const gchar *persist_dir,
+    GPtrArray   *snaps,
+    guint        next_seq,
+    GError     **error
+){
+    YamlMapping      *root;
+    YamlSequence     *messages_seq;
+    YamlDocument     *doc;
+    YamlGenerator    *gen;
+    YamlNode         *root_node;
+    g_autofree gchar *filepath = NULL;
+    gboolean          ret;
+    guint             i;
+
+    if (persist_dir == NULL) {
+        g_set_error_literal(error, LC_ERROR, LC_ERROR_CONFIG_INVALID,
+                            "No persist_dir configured");
+        return FALSE;
+    }
+
+    if (lc_guarded_mkdir(persist_dir, 0755) != 0) {
+        g_set_error(error, LC_ERROR, LC_ERROR_CONFIG_IO,
+                    "Failed to create persist directory: %s",
+                    persist_dir);
+        return FALSE;
+    }
+
+    root = yaml_mapping_new();
+    messages_seq = yaml_sequence_new();
+
+    for (i = 0; i < snaps->len; i++) {
+        TrackSnap   *msg;
+        YamlMapping *entry;
+        YamlNode    *entry_node;
+
+        msg = g_ptr_array_index(snaps, i);
+        entry = yaml_mapping_new();
+
+        yaml_mapping_set_string_member(entry, "id", msg->id);
+        yaml_mapping_set_string_member(entry, "session_key",
+                                        msg->session_key);
+        if (msg->ai_session_id != NULL)
+            yaml_mapping_set_string_member(entry, "ai_session_id",
+                                            msg->ai_session_id);
+        if (msg->channel != NULL)
+            yaml_mapping_set_string_member(entry, "channel", msg->channel);
+        if (msg->room != NULL)
+            yaml_mapping_set_string_member(entry, "room", msg->room);
+        if (msg->sender != NULL)
+            yaml_mapping_set_string_member(entry, "sender", msg->sender);
+        if (msg->body_preview != NULL)
+            yaml_mapping_set_string_member(entry, "body_preview",
+                                            msg->body_preview);
+        if (msg->received_at > 0)
+            yaml_mapping_set_int_member(entry, "received_at",
+                                         msg->received_at);
+        /*
+         * Unknown (-1) is omitted, so a file an older version reads
+         * still loads, and a key that is absent loads back as unknown.
+         * The body is written only when it was kept.
+         */
+        if (msg->body_kept >= 0)
+            yaml_mapping_set_int_member(entry, "body_kept",
+                                         (gint64)msg->body_kept);
+        if (msg->turn_started >= 0)
+            yaml_mapping_set_int_member(entry, "turn_started",
+                                         (gint64)msg->turn_started);
+        if (msg->body_kept == 1 && msg->body != NULL)
+            yaml_mapping_set_string_member(entry, "body", msg->body);
+
+        entry_node = yaml_node_new_mapping(entry);
+        yaml_sequence_add_element(messages_seq, entry_node);
+        yaml_node_unref(entry_node);
+        yaml_mapping_unref(entry);
+    }
+
+    yaml_mapping_set_sequence_member(root, "messages", messages_seq);
+    yaml_sequence_unref(messages_seq);
+    yaml_mapping_set_int_member(root, "next_seq", (gint64)next_seq);
+
+    root_node = yaml_node_new_mapping(root);
+    doc = yaml_document_new_with_root(root_node);
+    yaml_node_unref(root_node);
+    yaml_mapping_unref(root);
+
+    gen = yaml_generator_new();
+    yaml_generator_set_document(gen, doc);
+
+    filepath = g_build_filename(persist_dir, MESSAGE_PERSIST_FILENAME, NULL);
+    ret = lc_guarded_yaml_save(gen, filepath, error);
+    /*
+     * The guarded write uses the directory's mode.  The file holds the
+     * message text, so it is 0600 even when it already existed wider.
+     */
+    if (g_file_test(filepath, G_FILE_TEST_EXISTS))
+        messages_yaml_chmod(filepath);
+
+    g_object_unref(gen);
+    g_object_unref(doc);
+    return ret;
+}
+
+static gboolean
+tracker_flush_job(LcMessageTracker *self, TrackJob *job, GError **error)
+{
+    GPtrArray *snaps;
+    guint      seq;
+    gboolean   ok;
+
+    /* Read the rows at execution time, so a flag that moved to 1 after
+     * this job was queued is what gets written.  The SQL is monotonic
+     * as well: a stale 0 cannot put turn_started back to 0. */
+    g_mutex_lock(&self->lock);
+    snaps = tracker_snapshot_unlocked(self);
+    seq = self->next_seq;
+    g_mutex_unlock(&self->lock);
+
+    if (job->database != NULL)
+        ok = tracker_db_write_all(job->database, snaps, seq, error);
+    else
+        ok = tracker_yaml_write(job->persist_dir, snaps, seq, error);
+
+    g_ptr_array_unref(snaps);
+    return ok;
+}
+
+static void
+tracker_mark_db(
+    LcMessageTracker *self,
+    TrackJob         *job,
+    gboolean         *ok,
+    gboolean         *unsupported,
+    gboolean         *missing,
+    GError          **error
+){
+    GError *local = NULL;
+
+    if (!lc_database_mark_message_started(job->database, job->id, &local)) {
+        if (g_error_matches(local, LC_ERROR, LC_ERROR_UNSUPPORTED)) {
+            /* The flag stays unknown.  The turn runs, and a restart asks. */
+            g_clear_error(&local);
+            *unsupported = TRUE;
+            *ok = TRUE;
+            return;
+        }
+        if (error_is_missing_row(local)) {
+            /* UPDATE only.  A late mark must not insert the row again. */
+            g_clear_error(&local);
+            *missing = TRUE;
+            *ok = TRUE;
+            return;
+        }
+        *ok = FALSE;
+        *error = local;
+        return;
+    }
+
+    g_mutex_lock(&self->lock);
+    {
+        LcTrackedMessage *found;
+
+        found = tracker_find_unlocked(self, job->id);
+        if (found != NULL)
+            found->turn_started = 1;
+    }
+    g_mutex_unlock(&self->lock);
+    *ok = TRUE;
+}
+
+static void
+tracker_mark_yaml(
+    LcMessageTracker *self,
+    TrackJob         *job,
+    gboolean         *ok,
+    gboolean         *missing,
+    GError          **error
+){
+    GPtrArray *snaps;
+    guint      seq;
+    gint       prev;
+
+    g_mutex_lock(&self->lock);
+    {
+        LcTrackedMessage *found;
+
+        found = tracker_find_unlocked(self, job->id);
+        if (found == NULL) {
+            g_mutex_unlock(&self->lock);
+            *missing = TRUE;
+            *ok = TRUE;
+            return;
+        }
+        prev = found->turn_started;
+        found->turn_started = 1;
+        snaps = tracker_snapshot_unlocked(self);
+        seq = self->next_seq;
+    }
+    g_mutex_unlock(&self->lock);
+
+    if (!tracker_yaml_write(job->persist_dir, snaps, seq, error)) {
+        g_ptr_array_unref(snaps);
+        g_mutex_lock(&self->lock);
+        {
+            LcTrackedMessage *found;
+
+            found = tracker_find_unlocked(self, job->id);
+            if (found != NULL && found->turn_started == 1)
+                found->turn_started = prev;
+        }
+        g_mutex_unlock(&self->lock);
+        *ok = FALSE;
+        return;
+    }
+
+    g_ptr_array_unref(snaps);
+    *ok = TRUE;
+}
+
+static void
+tracker_job_finish(
+    LcMessageTracker *self,
+    TrackJob         *job,
+    gboolean          ok,
+    gboolean          unsupported,
+    gboolean          missing,
+    GError           *error
+){
+    g_mutex_lock(&self->write_mu);
+    if (job->result != NULL) {
+        job->result->ok = ok;
+        job->result->unsupported = unsupported;
+        job->result->missing = missing;
+        job->result->error = error;
+        job->result->filled = TRUE;
+        error = NULL;
+    }
+    if (error != NULL)
+        g_error_free(error);
+    self->written++;
+    g_cond_broadcast(&self->write_cond);
+    g_mutex_unlock(&self->write_mu);
+    track_job_free(job);
+}
+
+static void
+tracker_job_run(LcMessageTracker *self, TrackJob *job)
+{
+    GError  *error = NULL;
+    gboolean ok = TRUE;
+    gboolean unsupported = FALSE;
+    gboolean missing = FALSE;
+
+    switch (job->kind) {
+    case TRACK_JOB_ROW:
+        if (!tracker_db_write_snap(job->database, job->row, &error) ||
+            !lc_database_save_next_seq(job->database, job->next_seq, &error))
+        {
+            g_warning("Failed to save tracked message '%s': %s",
+                      job->row->id,
+                      error != NULL ? error->message : "unknown");
+            g_clear_error(&error);
+        }
+        ok = TRUE;
+        break;
+
+    case TRACK_JOB_REMOVE:
+        if (!lc_database_remove_message(job->database, job->id, &error)) {
+            g_warning("Failed to remove message from DB: %s",
+                      error->message);
+            g_clear_error(&error);
+        }
+        ok = TRUE;
+        break;
+
+    case TRACK_JOB_CLEAR:
+        {
+            guint i;
+
+            for (i = 0; i < job->ids->len; i++) {
+                const gchar *id;
+
+                id = g_ptr_array_index(job->ids, i);
+                if (!lc_database_remove_message(job->database, id, &error)) {
+                    g_warning("Failed to remove message '%s' from DB: %s",
+                              id, error->message);
+                    g_clear_error(&error);
+                }
+            }
+        }
+        ok = TRUE;
+        break;
+
+    case TRACK_JOB_MARK:
+        if (job->database != NULL)
+            tracker_mark_db(self, job, &ok, &unsupported, &missing, &error);
+        else
+            tracker_mark_yaml(self, job, &ok, &missing, &error);
+        break;
+
+    case TRACK_JOB_FLUSH:
+        ok = tracker_flush_job(self, job, &error);
+        if (!ok && !job->strict) {
+            g_warning("Failed to save message tracker: %s",
+                      error != NULL ? error->message : "unknown");
+            g_clear_error(&error);
+            ok = TRUE;
+        }
+        break;
+
+    case TRACK_JOB_QUIT:
+        break;
+
+    default:
+        break;
+    }
+
+    tracker_job_finish(self, job, ok, unsupported, missing, error);
+}
+
+static gpointer
+tracker_writer(gpointer data)
+{
+    LcMessageTracker *self = data;
+
+    for (;;) {
+        TrackJob *job;
+
+        job = g_async_queue_pop(self->writes);
+        if (job->kind == TRACK_JOB_QUIT) {
+            tracker_job_finish(self, job, TRUE, FALSE, FALSE, NULL);
+            break;
+        }
+        tracker_job_run(self, job);
+    }
+
+    return NULL;
+}
+
+static gboolean
+tracker_submit(
+    LcMessageTracker *self,
+    TrackJob         *job,
+    gboolean          wait,
+    GError          **error
+){
+    TrackResult result;
+
+    memset(&result, 0, sizeof(result));
+    result.ok = TRUE;
+    if (wait)
+        job->result = &result;
+
+    g_mutex_lock(&self->write_mu);
+    if (self->writer_closed) {
+        g_mutex_unlock(&self->write_mu);
+        track_job_free(job);
+        if (wait) {
+            g_set_error_literal(error, LC_ERROR, LC_ERROR_DATABASE,
+                                "message tracker is shut down");
+            return FALSE;
+        }
+        return TRUE;
+    }
+
+    if (self->writes == NULL)
+        self->writes = g_async_queue_new();
+    if (self->writer == NULL)
+        self->writer = g_thread_new("lc-msg-tracker", tracker_writer, self);
+
+    self->queued++;
+    g_async_queue_push(self->writes, job);
+    if (!wait) {
+        g_mutex_unlock(&self->write_mu);
+        return TRUE;
+    }
+
+    while (!result.filled)
+        g_cond_wait(&self->write_cond, &self->write_mu);
+    g_mutex_unlock(&self->write_mu);
+
+    if (result.error != NULL)
+        g_propagate_error(error, result.error);
+    return result.ok;
+}
+
+static void
+tracker_writer_shutdown(LcMessageTracker *self)
+{
+    TrackJob *job;
+    GThread  *thread;
+
+    g_mutex_lock(&self->write_mu);
+    if (self->writer == NULL) {
+        self->writer_closed = TRUE;
+        g_mutex_unlock(&self->write_mu);
+        return;
+    }
+
+    self->writer_closed = TRUE;
+    job = track_job_new(TRACK_JOB_QUIT);
+    self->queued++;
+    g_async_queue_push(self->writes, job);
+    while (self->written < self->queued)
+        g_cond_wait(&self->write_cond, &self->write_mu);
+    thread = self->writer;
+    self->writer = NULL;
+    g_mutex_unlock(&self->write_mu);
+    g_thread_join(thread);
+}
+
+/* A caller that owns a main context must not wait.  mark_started is the
+ * exception: the turn's worker waits until the row is durable.  save()
+ * also waits, including on the thread that migrates the file, because
+ * its boolean is a finished write. */
+static gboolean
+tracker_caller_waits(void)
+{
+    return !tracker_on_event_thread();
+}
+
 const gchar *
 lc_message_tracker_add(
     LcMessageTracker *self,
@@ -357,6 +1022,7 @@ lc_message_tracker_add_tracked(
     g_autofree gchar *id = NULL;
     g_autofree gchar *preview = NULL;
     g_autofree gchar *stored = NULL;
+    TrackJob         *job;
     gint64            now;
     gint              body_kept;
     const gchar      *ret;
@@ -390,18 +1056,28 @@ lc_message_tracker_add_tracked(
     g_info("Message tracked: '%s' (session '%s', sender '%s')",
            msg->id, session_key, sender ? sender : "(unknown)");
 
-    {
-        GError *error = NULL;
-
-        if (!tracker_save_unlocked(self, &error)) {
-            g_warning("Failed to save message tracker: %s",
-                      error->message);
-            g_error_free(error);
-        }
+    /*
+     * A database add writes this row only.  YAML is one document, so
+     * that path rewrites the file from memory when the job runs.
+     */
+    if (self->database != NULL && lc_database_is_open(self->database)) {
+        job = track_job_new(TRACK_JOB_ROW);
+        job->row = snap_from_msg(msg);
+        job->next_seq = self->next_seq;
+        job->database = g_object_ref(self->database);
+    } else {
+        job = track_job_new(TRACK_JOB_FLUSH);
+        track_job_take_backend(self, job);
     }
 
     ret = msg->id;
     g_mutex_unlock(&self->lock);
+
+    if (job->database != NULL || job->persist_dir != NULL)
+        tracker_submit(self, job, tracker_caller_waits(), NULL);
+    else
+        track_job_free(job);
+
     return ret;
 }
 
@@ -412,64 +1088,41 @@ lc_message_tracker_mark_started(
     GError          **error
 ){
     LcTrackedMessage *found;
-    guint i;
+    TrackJob         *job;
 
     g_return_val_if_fail(LC_IS_MESSAGE_TRACKER(self), FALSE);
     g_return_val_if_fail(message_id != NULL, FALSE);
 
     /*
-     * The turn worker calls this, and the write finishes before it
-     * returns, which is before the text is given to the CLI.  The
-     * tracker lock is held across that write (then the database lock):
-     * the flag in memory moves only after the row does.
+     * The turn worker calls this and waits until the write is durable,
+     * which is before the text is given to the CLI.  The memory lock is
+     * not held across that wait: the writer sets the flag after the
+     * UPDATE, or rolls the YAML flag back when the file write fails.
+     * A missing id is not an error.  The turn runs, as it did before a
+     * failed mark refused it.
      */
     g_mutex_lock(&self->lock);
-
-    found = NULL;
-    for (i = 0; i < self->messages->len; i++) {
-        LcTrackedMessage *msg;
-
-        msg = (LcTrackedMessage *)g_ptr_array_index(self->messages, i);
-        if (g_strcmp0(msg->id, message_id) == 0) {
-            found = msg;
-            break;
-        }
-    }
-
-    if (found == NULL) {
-        g_mutex_unlock(&self->lock);
-        if (error == NULL || *error == NULL)
-            g_set_error(error, LC_ERROR, LC_ERROR_DATABASE,
-                        "tracked message '%s' is not in the tracker",
-                        message_id);
-        return FALSE;
-    }
-
-    if (found->turn_started == 1) {
+    found = tracker_find_unlocked(self, message_id);
+    if (found == NULL || found->turn_started == 1) {
         g_mutex_unlock(&self->lock);
         return TRUE;
     }
 
-    if (self->database != NULL && lc_database_is_open(self->database)) {
-        if (!lc_database_mark_message_started(self->database,
-                                              message_id, error)) {
-            g_mutex_unlock(&self->lock);
-            return FALSE;
-        }
-        found->turn_started = 1;
-        g_mutex_unlock(&self->lock);
-        return TRUE;
-    }
-
-    found->turn_started = 1;
-    if (!tracker_save_unlocked(self, error)) {
-        found->turn_started = 0;
-        g_mutex_unlock(&self->lock);
-        return FALSE;
-    }
-
+    job = track_job_new(TRACK_JOB_MARK);
+    job->id = g_strdup(message_id);
+    job->strict = TRUE;
+    track_job_take_backend(self, job);
     g_mutex_unlock(&self->lock);
-    return TRUE;
+
+    if (job->database == NULL && job->persist_dir == NULL) {
+        track_job_free(job);
+        g_set_error_literal(error, LC_ERROR, LC_ERROR_CONFIG_INVALID,
+                            "No persist_dir configured");
+        return FALSE;
+    }
+
+    /* Always wait, including when this caller owns a main context. */
+    return tracker_submit(self, job, TRUE, error);
 }
 
 gboolean
@@ -477,50 +1130,39 @@ lc_message_tracker_remove(
     LcMessageTracker *self,
     const gchar      *message_id
 ){
-    guint i;
+    TrackJob *job;
+    guint     i;
 
     g_return_val_if_fail(LC_IS_MESSAGE_TRACKER(self), FALSE);
     g_return_val_if_fail(message_id != NULL, FALSE);
 
     g_mutex_lock(&self->lock);
 
-    for (i = 0; i < self->messages->len; i++) {
+    for (i = 0; self->messages != NULL && i < self->messages->len; i++) {
         LcTrackedMessage *msg;
 
-        msg = (LcTrackedMessage *)g_ptr_array_index(self->messages, i);
-        if (g_strcmp0(msg->id, message_id) == 0) {
-            g_info("Message completed: '%s'", message_id);
+        msg = g_ptr_array_index(self->messages, i);
+        if (g_strcmp0(msg->id, message_id) != 0)
+            continue;
 
-            if (self->database != NULL &&
-                lc_database_is_open(self->database))
-            {
-                GError *error = NULL;
+        g_info("Message completed: '%s'", message_id);
+        g_ptr_array_remove_index(self->messages, i);
 
-                if (!lc_database_remove_message(self->database,
-                        message_id, &error))
-                {
-                    g_warning("Failed to remove message from DB: %s",
-                              error->message);
-                    g_error_free(error);
-                }
-            }
-
-            g_ptr_array_remove_index(self->messages, i);
-
-            if (self->database == NULL ||
-                !lc_database_is_open(self->database))
-            {
-                GError *error = NULL;
-
-                if (!tracker_save_unlocked(self, &error)) {
-                    g_warning("Failed to save message tracker: %s",
-                              error->message);
-                    g_error_free(error);
-                }
-            }
-            g_mutex_unlock(&self->lock);
-            return TRUE;
+        if (self->database != NULL && lc_database_is_open(self->database)) {
+            job = track_job_new(TRACK_JOB_REMOVE);
+            job->id = g_strdup(message_id);
+            job->database = g_object_ref(self->database);
+        } else {
+            job = track_job_new(TRACK_JOB_FLUSH);
+            track_job_take_backend(self, job);
         }
+        g_mutex_unlock(&self->lock);
+
+        if (job->database != NULL || job->persist_dir != NULL)
+            tracker_submit(self, job, tracker_caller_waits(), NULL);
+        else
+            track_job_free(job);
+        return TRUE;
     }
 
     g_mutex_unlock(&self->lock);
@@ -530,48 +1172,48 @@ lc_message_tracker_remove(
 void
 lc_message_tracker_clear(LcMessageTracker *self)
 {
-    guint i;
+    TrackJob *job;
+    guint     n;
+    guint     i;
 
     g_return_if_fail(LC_IS_MESSAGE_TRACKER(self));
 
     g_mutex_lock(&self->lock);
 
-    if (self->messages->len == 0) {
+    if (self->messages == NULL || self->messages->len == 0) {
         g_mutex_unlock(&self->lock);
         return;
     }
 
+    n = self->messages->len;
     if (self->database != NULL && lc_database_is_open(self->database)) {
+        /*
+         * The ids at queue time.  A row added after this clear was
+         * queued is not in the list, and the delete must not take it.
+         */
+        job = track_job_new(TRACK_JOB_CLEAR);
+        job->ids = g_ptr_array_new_with_free_func(g_free);
+        job->database = g_object_ref(self->database);
         for (i = 0; i < self->messages->len; i++) {
             LcTrackedMessage *msg;
-            GError *error = NULL;
 
-            msg = (LcTrackedMessage *)g_ptr_array_index(self->messages, i);
-            if (!lc_database_remove_message(self->database, msg->id, &error)) {
-                g_warning("Failed to remove message '%s' from DB: %s",
-                          msg->id, error->message);
-                g_error_free(error);
-            }
+            msg = g_ptr_array_index(self->messages, i);
+            g_ptr_array_add(job->ids, g_strdup(msg->id));
         }
+    } else {
+        job = track_job_new(TRACK_JOB_FLUSH);
+        track_job_take_backend(self, job);
     }
 
     g_info("Message tracker cleared (%u entr%s discarded before restart)",
-           self->messages->len,
-           self->messages->len == 1 ? "y" : "ies");
-
+           n, n == 1 ? "y" : "ies");
     g_ptr_array_set_size(self->messages, 0);
-
-    if (self->database == NULL || !lc_database_is_open(self->database)) {
-        GError *error = NULL;
-
-        if (!tracker_save_unlocked(self, &error)) {
-            g_warning("Failed to save cleared message tracker: %s",
-                      error->message);
-            g_error_free(error);
-        }
-    }
-
     g_mutex_unlock(&self->lock);
+
+    if (job->database != NULL || job->persist_dir != NULL)
+        tracker_submit(self, job, tracker_caller_waits(), NULL);
+    else
+        track_job_free(job);
 }
 
 guint
@@ -681,41 +1323,17 @@ lc_message_tracker_set_database(
 }
 
 static gboolean
-save_messages_to_db(LcMessageTracker *self, GError **error)
-{
-    guint i;
-
-    for (i = 0; i < self->messages->len; i++) {
-        LcTrackedMessage *msg;
-
-        msg = (LcTrackedMessage *)g_ptr_array_index(self->messages, i);
-        /*
-         * The resume write, not the older eight columns.  A negative
-         * flag is stored as unknown, and the body only when it was kept,
-         * so a later full save does not invent text or wipe a flag.
-         */
-        if (!lc_database_save_message_resume(self->database,
-                msg->id, msg->session_key, msg->ai_session_id,
-                msg->channel, msg->room, msg->sender,
-                msg->body_preview, msg->received_at,
-                msg->body_kept == 1 ? msg->body : NULL,
-                msg->body_kept, msg->turn_started, error))
-            return FALSE;
-    }
-
-    if (!lc_database_save_next_seq(self->database, self->next_seq, error))
-        return FALSE;
-
-    return TRUE;
-}
-
-static gboolean
-load_messages_from_db(LcMessageTracker *self, GError **error)
-{
+load_messages_from_db(
+    LcDatabase *db,
+    GPtrArray  *messages,
+    guint      *next_seq,
+    GError    **error
+){
     GPtrArray *rows;
     guint      i;
+    guint      restored;
 
-    rows = lc_database_load_messages(self->database, error);
+    rows = lc_database_load_messages(db, error);
     if (rows == NULL)
         return FALSE;
 
@@ -723,7 +1341,7 @@ load_messages_from_db(LcMessageTracker *self, GError **error)
         LcDbMessage *row;
 
         row = (LcDbMessage *)g_ptr_array_index(rows, i);
-        g_ptr_array_add(self->messages,
+        g_ptr_array_add(messages,
             lc_tracked_message_new(
                 row->id, row->session_key, row->ai_session_id,
                 row->channel, row->room, row->sender,
@@ -734,15 +1352,10 @@ load_messages_from_db(LcMessageTracker *self, GError **error)
     g_info("Loaded %u in-flight message(s) from database", rows->len);
     g_ptr_array_unref(rows);
 
-    {
-        guint restored;
+    restored = lc_database_load_next_seq(db);
+    if (restored > *next_seq)
+        *next_seq = restored;
 
-        restored = lc_database_load_next_seq(self->database);
-        if (restored > self->next_seq)
-            self->next_seq = restored;
-    }
-
-    tracker_sort_unlocked(self);
     return TRUE;
 }
 
@@ -750,127 +1363,44 @@ load_messages_from_db(LcMessageTracker *self, GError **error)
 /* Persistence                                                               */
 /* ========================================================================= */
 
-static gboolean
-tracker_save_unlocked(
-    LcMessageTracker *self,
-    GError          **error
-){
-    YamlMapping    *root;
-    YamlSequence   *messages_seq;
-    YamlDocument   *doc;
-    YamlGenerator  *gen;
-    YamlNode       *root_node;
-    g_autofree gchar *filepath = NULL;
-    gboolean         ret;
-    guint            i;
-
-    if (self->database != NULL && lc_database_is_open(self->database))
-        return save_messages_to_db(self, error);
-
-    if (self->persist_dir == NULL) {
-        g_set_error_literal(error, LC_ERROR, LC_ERROR_CONFIG_INVALID,
-                            "No persist_dir configured");
-        return FALSE;
-    }
-
-    if (lc_guarded_mkdir(self->persist_dir, 0755) != 0) {
-        g_set_error(error, LC_ERROR, LC_ERROR_CONFIG_IO,
-                    "Failed to create persist directory: %s",
-                    self->persist_dir);
-        return FALSE;
-    }
-
-    root = yaml_mapping_new();
-    messages_seq = yaml_sequence_new();
-
-    for (i = 0; i < self->messages->len; i++) {
-        LcTrackedMessage *msg;
-        YamlMapping      *entry;
-        YamlNode         *entry_node;
-
-        msg = (LcTrackedMessage *)g_ptr_array_index(self->messages, i);
-        entry = yaml_mapping_new();
-
-        yaml_mapping_set_string_member(entry, "id", msg->id);
-        yaml_mapping_set_string_member(entry, "session_key",
-                                        msg->session_key);
-        if (msg->ai_session_id != NULL)
-            yaml_mapping_set_string_member(entry, "ai_session_id",
-                                            msg->ai_session_id);
-        if (msg->channel != NULL)
-            yaml_mapping_set_string_member(entry, "channel", msg->channel);
-        if (msg->room != NULL)
-            yaml_mapping_set_string_member(entry, "room", msg->room);
-        if (msg->sender != NULL)
-            yaml_mapping_set_string_member(entry, "sender", msg->sender);
-        if (msg->body_preview != NULL)
-            yaml_mapping_set_string_member(entry, "body_preview",
-                                            msg->body_preview);
-        if (msg->received_at > 0)
-            yaml_mapping_set_int_member(entry, "received_at",
-                                         msg->received_at);
-        /*
-         * Unknown (-1) is omitted, so a file an older version reads
-         * still loads, and a key that is absent loads back as unknown.
-         * The body is written only when it was kept.
-         */
-        if (msg->body_kept >= 0)
-            yaml_mapping_set_int_member(entry, "body_kept",
-                                         (gint64)msg->body_kept);
-        if (msg->turn_started >= 0)
-            yaml_mapping_set_int_member(entry, "turn_started",
-                                         (gint64)msg->turn_started);
-        if (msg->body_kept == 1 && msg->body != NULL)
-            yaml_mapping_set_string_member(entry, "body", msg->body);
-
-        entry_node = yaml_node_new_mapping(entry);
-        yaml_sequence_add_element(messages_seq, entry_node);
-        yaml_node_unref(entry_node);
-        yaml_mapping_unref(entry);
-    }
-
-    yaml_mapping_set_sequence_member(root, "messages", messages_seq);
-    yaml_sequence_unref(messages_seq);
-
-    yaml_mapping_set_int_member(root, "next_seq", (gint64)self->next_seq);
-
-    root_node = yaml_node_new_mapping(root);
-    doc = yaml_document_new_with_root(root_node);
-    yaml_node_unref(root_node);
-    yaml_mapping_unref(root);
-
-    gen = yaml_generator_new();
-    yaml_generator_set_document(gen, doc);
-
-    filepath = g_build_filename(self->persist_dir,
-                                MESSAGE_PERSIST_FILENAME, NULL);
-    ret = lc_guarded_yaml_save(gen, filepath, error);
-
-    g_object_unref(gen);
-    g_object_unref(doc);
-
-    return ret;
-}
-
 gboolean
 lc_message_tracker_save(
     LcMessageTracker *self,
     GError          **error
 ){
-    gboolean ok;
+    TrackJob *job;
 
     g_return_val_if_fail(LC_IS_MESSAGE_TRACKER(self), FALSE);
 
+    /*
+     * Always waits, including on the event thread.  Startup checks the
+     * boolean and then renames messages.yaml; a queued write that had
+     * not landed yet would rename over a row that is not there.
+     * The snapshot is taken when the job runs, and the SQL keeps a
+     * turn_started of 1.
+     */
     g_mutex_lock(&self->lock);
-    ok = tracker_save_unlocked(self, error);
+    job = track_job_new(TRACK_JOB_FLUSH);
+    job->strict = TRUE;
+    track_job_take_backend(self, job);
     g_mutex_unlock(&self->lock);
-    return ok;
+
+    if (job->database == NULL && job->persist_dir == NULL) {
+        track_job_free(job);
+        g_set_error_literal(error, LC_ERROR, LC_ERROR_CONFIG_INVALID,
+                            "No persist_dir configured");
+        return FALSE;
+    }
+
+    return tracker_submit(self, job, TRUE, error);
 }
 
 static gboolean
-tracker_load_unlocked(
-    LcMessageTracker *self,
-    GError          **error
+tracker_load_yaml(
+    const gchar *persist_dir,
+    GPtrArray   *messages,
+    guint       *next_seq,
+    GError     **error
 ){
     g_autofree gchar *filepath = NULL;
     YamlParser       *parser;
@@ -879,13 +1409,10 @@ tracker_load_unlocked(
     YamlNode         *messages_node;
     GError           *local_error = NULL;
 
-    if (self->database != NULL && lc_database_is_open(self->database))
-        return load_messages_from_db(self, error);
-
-    if (self->persist_dir == NULL)
+    if (persist_dir == NULL)
         return TRUE;
 
-    filepath = g_build_filename(self->persist_dir,
+    filepath = g_build_filename(persist_dir,
                                 MESSAGE_PERSIST_FILENAME, NULL);
 
     if (!lc_guarded_exists(filepath))
@@ -953,7 +1480,7 @@ tracker_load_unlocked(
             if (yaml_mapping_has_member(entry, "body"))
                 body = yaml_mapping_get_string_member(entry, "body");
 
-            g_ptr_array_add(self->messages,
+            g_ptr_array_add(messages,
                 lc_tracked_message_new(
                     id, session_key,
                     yaml_mapping_get_string_member(entry, "ai_session_id"),
@@ -968,16 +1495,15 @@ tracker_load_unlocked(
         }
 
         g_info("Loaded %u in-flight message(s) from %s",
-               self->messages->len, filepath);
+               messages->len, filepath);
     }
 
     if (yaml_mapping_has_member(root, "next_seq")) {
         guint restored = (guint)yaml_mapping_get_int_member(root, "next_seq");
-        if (restored > self->next_seq)
-            self->next_seq = restored;
+        if (restored > *next_seq)
+            *next_seq = restored;
     }
 
-    tracker_sort_unlocked(self);
     g_object_unref(parser);
     return TRUE;
 }
@@ -987,12 +1513,47 @@ lc_message_tracker_load(
     LcMessageTracker *self,
     GError          **error
 ){
-    gboolean ok;
+    LcDatabase *db = NULL;
+    gchar      *dir = NULL;
+    GPtrArray  *fresh;
+    guint       seq;
+    gboolean    ok;
 
     g_return_val_if_fail(LC_IS_MESSAGE_TRACKER(self), FALSE);
 
+    /*
+     * The read is on this caller.  It is startup and the tests, not the
+     * per-message path.  The lock covers only the swap at the end.
+     */
     g_mutex_lock(&self->lock);
-    ok = tracker_load_unlocked(self, error);
+    if (self->database != NULL && lc_database_is_open(self->database))
+        db = g_object_ref(self->database);
+    else if (self->persist_dir != NULL)
+        dir = g_strdup(self->persist_dir);
+    seq = self->next_seq;
     g_mutex_unlock(&self->lock);
-    return ok;
+
+    fresh = g_ptr_array_new_with_free_func(
+        (GDestroyNotify)lc_tracked_message_free);
+    if (db != NULL)
+        ok = load_messages_from_db(db, fresh, &seq, error);
+    else
+        ok = tracker_load_yaml(dir, fresh, &seq, error);
+    g_clear_object(&db);
+    g_free(dir);
+
+    if (!ok) {
+        g_ptr_array_unref(fresh);
+        return FALSE;
+    }
+
+    g_mutex_lock(&self->lock);
+    if (self->messages != NULL)
+        g_ptr_array_unref(self->messages);
+    self->messages = fresh;
+    if (seq > self->next_seq)
+        self->next_seq = seq;
+    tracker_sort_unlocked(self);
+    g_mutex_unlock(&self->lock);
+    return TRUE;
 }

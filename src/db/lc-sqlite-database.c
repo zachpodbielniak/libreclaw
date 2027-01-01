@@ -187,6 +187,17 @@ static GCond    sqlite_seam_cond;
 /* lc_sqlite_database_test_set_write_hook(): called at a per-turn write. */
 static void (*sqlite_write_hook)(const gchar *what) = NULL;
 
+/* lc_sqlite_database_test_set_write_fail(): after the stall hook, before
+ * the statement runs.  A TRUE return is a real write error, not a missing
+ * row: the message must not contain "no message". */
+static gboolean (*sqlite_write_fail)(const gchar *what) = NULL;
+
+void
+lc_sqlite_database_test_set_write_fail(gboolean (*fail)(const gchar *what))
+{
+    sqlite_write_fail = fail;
+}
+
 void
 lc_sqlite_database_test_set_write_hook(void (*hook)(const gchar *what))
 {
@@ -1224,7 +1235,8 @@ sqlite_save_message_resume(
         "  received_at   = excluded.received_at, "
         "  body          = excluded.body, "
         "  body_kept     = excluded.body_kept, "
-        "  turn_started  = excluded.turn_started",
+        "  turn_started  = CASE WHEN messages.turn_started = 1 "
+        "    THEN 1 ELSE excluded.turn_started END",
         -1, &stmt, NULL);
     if (rc != SQLITE_OK)
         return set_sqlite_error(error, self->db,
@@ -1286,6 +1298,13 @@ sqlite_mark_message_started(
      * not call this: startup would stall the thread that loads.
      */
     sqlite_write_hook_call("message_started");
+
+    if (sqlite_write_fail != NULL && sqlite_write_fail("message_started")) {
+        sqlite3_finalize(stmt);
+        g_set_error_literal(error, LC_ERROR, LC_ERROR_DATABASE,
+                            "mark_message_started: injected failure");
+        return FALSE;
+    }
 
     rc = sqlite3_step(stmt);
     if (rc != SQLITE_DONE) {
