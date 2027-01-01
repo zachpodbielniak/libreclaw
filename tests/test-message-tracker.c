@@ -2024,6 +2024,317 @@ test_tracker_kept_cap(void)
     g_rmdir(dir);
 }
 
+static const LcTrackedMessage *
+only_tracked(LcMessageTracker *tracker)
+{
+    GList *list;
+    const LcTrackedMessage *msg;
+
+    list = lc_message_tracker_list(tracker);
+    g_assert_nonnull(list);
+    g_assert_null(list->next);
+    msg = list->data;
+    g_list_free(list);
+    return msg;
+}
+
+static LcMessageTracker *
+reload_tracked(LcDatabase *db)
+{
+    LcMessageTracker *tracker;
+    GError *error = NULL;
+
+    tracker = lc_message_tracker_new(NULL);
+    lc_message_tracker_set_database(tracker, db);
+    g_assert_true(lc_message_tracker_load(tracker, &error));
+    g_assert_no_error(error);
+    g_clear_error(&error);
+    return tracker;
+}
+
+/**
+ * test_tracker_resume_facts:
+ *
+ * A turn stores the facts a restore needs, and a later write that does
+ * not know them leaves them.  An unknown cgroup on a task does not run.
+ */
+static void
+test_tracker_resume_facts(void)
+{
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *dir = NULL;
+    g_autofree gchar *db_path = NULL;
+    g_autofree gchar *id = NULL;
+    g_autofree gchar *sql = NULL;
+    LcSqliteDatabase *sqlite_db;
+    g_autoptr(LcMessageTracker) tracker = NULL;
+    LcMessageTracker *loaded = NULL;
+    const LcTrackedMessage *msg;
+    LcInboundMessage *resume;
+    gint64 received;
+    gboolean ret;
+
+    dir = g_dir_make_tmp("lc-test-facts-XXXXXX", NULL);
+    g_assert_nonnull(dir);
+    db_path = g_build_filename(dir, "libreclaw.db", NULL);
+    sqlite_db = lc_sqlite_database_new();
+    ret = lc_database_open(LC_DATABASE(sqlite_db), db_path, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+
+    tracker = lc_message_tracker_new(NULL);
+    lc_message_tracker_set_database(tracker, LC_DATABASE(sqlite_db));
+    id = g_strdup(lc_message_tracker_add_turn(
+        tracker, "matrix:!room:alice", "ai-sess", "matrix", "!room",
+        "alice", "hello from the room", TRUE,
+        FALSE, "mid-1", "thr-1", "task-1",
+        "/sys/fs/cgroup/task", "/tmp/sess"));
+    g_assert_nonnull(id);
+
+    g_clear_object(&tracker);
+    loaded = reload_tracked(LC_DATABASE(sqlite_db));
+    msg = only_tracked(loaded);
+    g_assert_cmpint(lc_tracked_message_get_turn_facts(msg), ==, 1);
+    g_assert_cmpint(lc_tracked_message_get_relayed(msg), ==, 0);
+    g_assert_cmpstr(lc_tracked_message_get_message_id(msg), ==, "mid-1");
+    g_assert_cmpstr(lc_tracked_message_get_thread_id(msg), ==, "thr-1");
+    g_assert_cmpstr(lc_tracked_message_get_task_id(msg), ==, "task-1");
+    g_assert_cmpstr(lc_tracked_message_get_task_cgroup(msg), ==,
+                    "/sys/fs/cgroup/task");
+    g_assert_cmpstr(lc_tracked_message_get_session_dir(msg), ==, "/tmp/sess");
+    g_assert_cmpstr(lc_tracked_message_get_body(msg), ==,
+                    "hello from the room");
+
+    received = lc_tracked_message_get_received_at(msg);
+    g_assert_cmpint(
+        lc_message_tracker_resume_disposition(
+            msg, received, TRUE, TRUE),
+        ==, LC_RESUME_RUN);
+    g_assert_cmpint(
+        lc_message_tracker_resume_disposition(
+            msg, received + LC_MESSAGE_TRACKER_RESUME_MAX_AGE, TRUE, TRUE),
+        ==, LC_RESUME_RUN);
+    g_assert_cmpint(
+        lc_message_tracker_resume_disposition(
+            msg, received + LC_MESSAGE_TRACKER_RESUME_MAX_AGE + 1,
+            TRUE, TRUE),
+        ==, LC_RESUME_ASK);
+    g_assert_cmpint(
+        lc_message_tracker_resume_disposition(
+            msg, received, FALSE, TRUE),
+        ==, LC_RESUME_WAIT);
+    g_assert_cmpint(
+        lc_message_tracker_resume_disposition(
+            msg, received + LC_MESSAGE_TRACKER_RESUME_MAX_AGE + 1,
+            FALSE, TRUE),
+        ==, LC_RESUME_DROP);
+    g_assert_cmpint(
+        lc_message_tracker_resume_disposition(
+            msg, received, TRUE, FALSE),
+        ==, LC_RESUME_DROP);
+
+    resume = lc_inbound_message_new(
+        "matrix", "alice", "Alice", "!room",
+        lc_tracked_message_get_thread_id(msg), "continue", received);
+    g_assert_true(lc_inbound_message_get_sender_trusted(resume));
+    g_assert_false(lc_inbound_message_get_relayed(resume));
+    lc_message_tracker_resume_apply(msg, resume);
+    g_assert_false(lc_inbound_message_get_sender_trusted(resume));
+    g_assert_false(lc_inbound_message_get_overrides_allowed(resume));
+    g_assert_false(lc_inbound_message_get_relayed(resume));
+    g_assert_cmpstr(lc_inbound_message_get_message_id(resume), ==, "mid-1");
+    g_assert_cmpstr(lc_inbound_message_get_thread_id(resume), ==, "thr-1");
+    g_assert_cmpstr(lc_inbound_message_get_task_id(resume), ==, "task-1");
+    g_assert_cmpstr(lc_inbound_message_get_task_cgroup(resume), ==,
+                    "/sys/fs/cgroup/task");
+    g_assert_cmpstr(lc_inbound_message_get_session_dir(resume), ==,
+                    "/tmp/sess");
+    lc_inbound_message_free(resume);
+
+    /* A later write that does not know the facts must not clear them. */
+    ret = lc_database_save_message_turn(
+        LC_DATABASE(sqlite_db), id, "matrix:!room:alice", "ai-sess",
+        "matrix", "!room", "alice", "hello", received,
+        "hello from the room", 1, 0,
+        -1, NULL, NULL, NULL, NULL, NULL, -1, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+    g_object_unref(loaded);
+    loaded = reload_tracked(LC_DATABASE(sqlite_db));
+    msg = only_tracked(loaded);
+    g_assert_cmpint(lc_tracked_message_get_turn_facts(msg), ==, 1);
+    g_assert_cmpstr(lc_tracked_message_get_message_id(msg), ==, "mid-1");
+    g_assert_cmpint(lc_tracked_message_get_relayed(msg), ==, 0);
+
+    ret = lc_database_save_message_resume(
+        LC_DATABASE(sqlite_db), id, "matrix:!room:alice", "ai-sess",
+        "matrix", "!room", "alice", "hello", received,
+        "hello from the room", 1, 0, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+    g_object_unref(loaded);
+    loaded = reload_tracked(LC_DATABASE(sqlite_db));
+    msg = only_tracked(loaded);
+    g_assert_cmpint(lc_tracked_message_get_turn_facts(msg), ==, 1);
+    g_assert_cmpstr(lc_tracked_message_get_task_cgroup(msg), ==,
+                    "/sys/fs/cgroup/task");
+
+    /* A task whose cgroup was not stored does not run unconfined. */
+    sql = g_strdup_printf(
+        "UPDATE messages SET task_cgroup = NULL WHERE id = '%s'", id);
+    ret = lc_database_exec(LC_DATABASE(sqlite_db), sql, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+    g_object_unref(loaded);
+    loaded = reload_tracked(LC_DATABASE(sqlite_db));
+    msg = only_tracked(loaded);
+    g_assert_cmpint(lc_tracked_message_get_turn_facts(msg), ==, 1);
+    g_assert_null(lc_tracked_message_get_task_cgroup(msg));
+    g_assert_cmpint(
+        lc_message_tracker_resume_disposition(
+            msg, received, TRUE, TRUE),
+        ==, LC_RESUME_ASK);
+
+    g_object_unref(loaded);
+    g_object_unref(sqlite_db);
+    g_unlink(db_path);
+    g_rmdir(dir);
+}
+
+/**
+ * test_tracker_resume_unknown:
+ *
+ * A row that did not store the facts asks again, and an unknown
+ * relayed flag is applied as relayed.
+ */
+static void
+test_tracker_resume_unknown(void)
+{
+    g_autoptr(LcMessageTracker) tracker = NULL;
+    const LcTrackedMessage *msg;
+    LcInboundMessage *resume;
+    gint64 received;
+
+    tracker = lc_message_tracker_new(NULL);
+    g_assert_nonnull(lc_message_tracker_add_tracked(
+        tracker, "matrix:!room:alice", "ai-sess", "matrix", "!room",
+        "alice", "hello from the room", TRUE));
+    msg = only_tracked(tracker);
+    g_assert_cmpint(lc_tracked_message_get_turn_facts(msg), ==, -1);
+    g_assert_cmpint(lc_tracked_message_get_relayed(msg), ==, -1);
+    g_assert_null(lc_tracked_message_get_message_id(msg));
+    received = lc_tracked_message_get_received_at(msg);
+    g_assert_cmpint(
+        lc_message_tracker_resume_disposition(
+            msg, received, TRUE, TRUE),
+        ==, LC_RESUME_ASK);
+
+    resume = lc_inbound_message_new(
+        "matrix", "alice", "Alice", "!room", NULL, "hello", received);
+    g_assert_false(lc_inbound_message_get_relayed(resume));
+    lc_message_tracker_resume_apply(msg, resume);
+    g_assert_true(lc_inbound_message_get_relayed(resume));
+    g_assert_false(lc_inbound_message_get_sender_trusted(resume));
+    g_assert_false(lc_inbound_message_get_overrides_allowed(resume));
+    g_assert_null(lc_inbound_message_get_message_id(resume));
+    g_assert_null(lc_inbound_message_get_task_id(resume));
+    lc_inbound_message_free(resume);
+}
+
+/**
+ * test_tracker_resume_undated:
+ *
+ * A row with no received time does not wait forever for a channel,
+ * and it is not run when the channel is already up.
+ */
+static void
+test_tracker_resume_undated(void)
+{
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *dir = NULL;
+    g_autofree gchar *db_path = NULL;
+    LcSqliteDatabase *sqlite_db;
+    LcMessageTracker *loaded;
+    const LcTrackedMessage *msg;
+    gboolean ret;
+
+    dir = g_dir_make_tmp("lc-test-undated-XXXXXX", NULL);
+    g_assert_nonnull(dir);
+    db_path = g_build_filename(dir, "libreclaw.db", NULL);
+    sqlite_db = lc_sqlite_database_new();
+    ret = lc_database_open(LC_DATABASE(sqlite_db), db_path, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+
+    ret = lc_database_save_message_turn(
+        LC_DATABASE(sqlite_db), "msg-old", "key", "ai", "matrix", "!room",
+        "alice", "preview", 0, "hello", 1, 0,
+        0, "mid", "", "", "", "", 1, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+
+    loaded = reload_tracked(LC_DATABASE(sqlite_db));
+    msg = only_tracked(loaded);
+    g_assert_cmpint(lc_tracked_message_get_received_at(msg), ==, 0);
+    g_assert_cmpint(
+        lc_message_tracker_resume_disposition(msg, 100, TRUE, TRUE),
+        ==, LC_RESUME_ASK);
+    g_assert_cmpint(
+        lc_message_tracker_resume_disposition(msg, 100, FALSE, TRUE),
+        ==, LC_RESUME_DROP);
+
+    g_object_unref(loaded);
+    g_object_unref(sqlite_db);
+    g_unlink(db_path);
+    g_rmdir(dir);
+}
+
+/**
+ * test_tracker_resume_yaml:
+ *
+ * The YAML file keeps the same facts, including a known-absent id
+ * and a daemon turn.
+ */
+static void
+test_tracker_resume_yaml(void)
+{
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *dir = NULL;
+    g_autoptr(LcMessageTracker) tracker = NULL;
+    g_autoptr(LcMessageTracker) loaded = NULL;
+    const LcTrackedMessage *msg;
+    gboolean ret;
+
+    dir = g_dir_make_tmp("lc-test-facts-yaml-XXXXXX", NULL);
+    g_assert_nonnull(dir);
+    tracker = lc_message_tracker_new(dir);
+    g_assert_nonnull(lc_message_tracker_add_turn(
+        tracker, "key", "ai", "matrix", "!room", "alice", "hello", TRUE,
+        TRUE, NULL, "thr", NULL, NULL, NULL));
+    ret = lc_message_tracker_save(tracker, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+
+    loaded = lc_message_tracker_new(dir);
+    ret = lc_message_tracker_load(loaded, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+    msg = only_tracked(loaded);
+    g_assert_cmpint(lc_tracked_message_get_turn_facts(msg), ==, 1);
+    g_assert_cmpint(lc_tracked_message_get_relayed(msg), ==, 1);
+    g_assert_cmpstr(lc_tracked_message_get_message_id(msg), ==, "");
+    g_assert_cmpstr(lc_tracked_message_get_thread_id(msg), ==, "thr");
+    g_assert_cmpstr(lc_tracked_message_get_task_id(msg), ==, "");
+    g_assert_cmpstr(lc_tracked_message_get_task_cgroup(msg), ==, "");
+    g_assert_cmpstr(lc_tracked_message_get_session_dir(msg), ==, "");
+    g_assert_cmpint(
+        lc_message_tracker_resume_disposition(
+            msg, lc_tracked_message_get_received_at(msg), TRUE, TRUE),
+        ==, LC_RESUME_RUN);
+
+    remove_temp_dir(dir);
+}
+
 /* ========================================================================= */
 /* main                                                                      */
 /* ========================================================================= */
@@ -2093,6 +2404,14 @@ main(int argc, char *argv[])
                     test_tracker_yaml_plant_old);
     g_test_add_func("/message-tracker/db-was-created",
                     test_sqlite_was_created);
+    g_test_add_func("/message-tracker/resume-facts",
+                    test_tracker_resume_facts);
+    g_test_add_func("/message-tracker/resume-unknown",
+                    test_tracker_resume_unknown);
+    g_test_add_func("/message-tracker/resume-undated",
+                    test_tracker_resume_undated);
+    g_test_add_func("/message-tracker/resume-yaml",
+                    test_tracker_resume_yaml);
     g_test_add_func("/message-tracker/mark-missing",
                     test_tracker_mark_missing);
     g_test_add_func("/message-tracker/mark-monotonic",

@@ -55,7 +55,14 @@ static const gchar *SCHEMA_SQL =
     "    received_at    INTEGER,\n"
     "    body           TEXT,\n"
     "    body_kept      INTEGER,\n"
-    "    turn_started   INTEGER\n"
+    "    turn_started   INTEGER,\n"
+    "    relayed        INTEGER,\n"
+    "    message_id     TEXT,\n"
+    "    thread_id      TEXT,\n"
+    "    task_id        TEXT,\n"
+    "    task_cgroup    TEXT,\n"
+    "    session_dir    TEXT,\n"
+    "    turn_facts     INTEGER\n"
     ");\n"
     "\n"
     "CREATE TABLE IF NOT EXISTS metadata (\n"
@@ -656,6 +663,20 @@ sqlite_open(LcDatabase *base, const gchar *path, GError **error)
         !sqlite_add_column(self->db, "messages", "body_kept", "INTEGER",
                            error) ||
         !sqlite_add_column(self->db, "messages", "turn_started", "INTEGER",
+                           error) ||
+        !sqlite_add_column(self->db, "messages", "relayed", "INTEGER",
+                           error) ||
+        !sqlite_add_column(self->db, "messages", "message_id", "TEXT",
+                           error) ||
+        !sqlite_add_column(self->db, "messages", "thread_id", "TEXT",
+                           error) ||
+        !sqlite_add_column(self->db, "messages", "task_id", "TEXT",
+                           error) ||
+        !sqlite_add_column(self->db, "messages", "task_cgroup", "TEXT",
+                           error) ||
+        !sqlite_add_column(self->db, "messages", "session_dir", "TEXT",
+                           error) ||
+        !sqlite_add_column(self->db, "messages", "turn_facts", "INTEGER",
                            error))
         goto fail;
 
@@ -1301,6 +1322,19 @@ sqlite_bind_flag(sqlite3_stmt *stmt, gint idx, gint flag)
         sqlite3_bind_int(stmt, idx, flag);
 }
 
+/* NULL stays unknown.  An empty string is a fact that is absent. */
+static gchar *
+sqlite_dup_text(sqlite3_stmt *stmt, gint idx)
+{
+    const gchar *text;
+
+    if (sqlite3_column_type(stmt, idx) == SQLITE_NULL)
+        return NULL;
+
+    text = (const gchar *)sqlite3_column_text(stmt, idx);
+    return g_strdup(text);
+}
+
 static gboolean
 sqlite_save_message_resume(
     LcDatabase  *base,
@@ -1374,6 +1408,148 @@ sqlite_save_message_resume(
 }
 
 static gboolean
+sqlite_save_message_turn(
+    LcDatabase  *base,
+    const gchar *id,
+    const gchar *session_key,
+    const gchar *ai_session_id,
+    const gchar *channel,
+    const gchar *room,
+    const gchar *sender,
+    const gchar *body_preview,
+    gint64       received_at,
+    const gchar *body,
+    gint         body_kept,
+    gint         turn_started,
+    gint         relayed,
+    const gchar *message_id,
+    const gchar *thread_id,
+    const gchar *task_id,
+    const gchar *task_cgroup,
+    const gchar *session_dir,
+    gint         turn_facts,
+    GError     **error
+){
+    LcSqliteDatabase *self = LC_SQLITE_DATABASE(base);
+    sqlite3_stmt     *stmt = NULL;
+    gint              rc;
+    gboolean          known;
+
+    g_return_val_if_fail(self->db != NULL, FALSE);
+
+    /*
+     * A row whose facts are already known does not go back to unknown.
+     * The resume statement does not name these columns, so it cannot
+     * clear them either.
+     */
+    known = (turn_facts == 1);
+    rc = sqlite3_prepare_v2(self->db,
+        "INSERT INTO messages "
+        "(id, session_key, ai_session_id, channel, room, sender, "
+        " body_preview, received_at, body, body_kept, turn_started, "
+        " relayed, message_id, thread_id, task_id, task_cgroup, "
+        " session_dir, turn_facts) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+        "ON CONFLICT(id) DO UPDATE SET "
+        "  session_key   = excluded.session_key, "
+        "  ai_session_id = excluded.ai_session_id, "
+        "  channel       = excluded.channel, "
+        "  room          = excluded.room, "
+        "  sender        = excluded.sender, "
+        "  body_preview  = excluded.body_preview, "
+        "  received_at   = excluded.received_at, "
+        "  body          = excluded.body, "
+        "  body_kept     = excluded.body_kept, "
+        "  turn_started  = CASE WHEN messages.turn_started = 1 "
+        "    THEN 1 ELSE excluded.turn_started END, "
+        "  relayed       = CASE WHEN messages.turn_facts = 1 "
+        "    AND (excluded.turn_facts IS NULL OR excluded.turn_facts != 1) "
+        "    THEN messages.relayed ELSE excluded.relayed END, "
+        "  message_id    = CASE WHEN messages.turn_facts = 1 "
+        "    AND (excluded.turn_facts IS NULL OR excluded.turn_facts != 1) "
+        "    THEN messages.message_id ELSE excluded.message_id END, "
+        "  thread_id     = CASE WHEN messages.turn_facts = 1 "
+        "    AND (excluded.turn_facts IS NULL OR excluded.turn_facts != 1) "
+        "    THEN messages.thread_id ELSE excluded.thread_id END, "
+        "  task_id       = CASE WHEN messages.turn_facts = 1 "
+        "    AND (excluded.turn_facts IS NULL OR excluded.turn_facts != 1) "
+        "    THEN messages.task_id ELSE excluded.task_id END, "
+        "  task_cgroup   = CASE WHEN messages.turn_facts = 1 "
+        "    AND (excluded.turn_facts IS NULL OR excluded.turn_facts != 1) "
+        "    THEN messages.task_cgroup ELSE excluded.task_cgroup END, "
+        "  session_dir   = CASE WHEN messages.turn_facts = 1 "
+        "    AND (excluded.turn_facts IS NULL OR excluded.turn_facts != 1) "
+        "    THEN messages.session_dir ELSE excluded.session_dir END, "
+        "  turn_facts    = CASE WHEN messages.turn_facts = 1 THEN 1 "
+        "    WHEN excluded.turn_facts = 1 THEN 1 "
+        "    ELSE excluded.turn_facts END",
+        -1, &stmt, NULL);
+    if (rc != SQLITE_OK)
+        return set_sqlite_error(error, self->db,
+                                "save_message_turn prepare");
+
+    sqlite3_bind_text(stmt, 1, null_safe(id), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 2, null_safe(session_key), -1,
+                      SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 3, null_safe(ai_session_id), -1,
+                      SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 4, null_safe(channel), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 5, null_safe(room), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 6, null_safe(sender), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 7, null_safe(body_preview), -1,
+                      SQLITE_TRANSIENT);
+    sqlite3_bind_int64(stmt, 8, received_at);
+    if (body_kept == 1 && body != NULL)
+        sqlite3_bind_text(stmt, 9, body, -1, SQLITE_TRANSIENT);
+    else
+        sqlite3_bind_null(stmt, 9);
+    sqlite_bind_flag(stmt, 10, body_kept);
+    sqlite_bind_flag(stmt, 11, turn_started);
+    if (!known) {
+        sqlite3_bind_null(stmt, 12);
+        sqlite3_bind_null(stmt, 13);
+        sqlite3_bind_null(stmt, 14);
+        sqlite3_bind_null(stmt, 15);
+        sqlite3_bind_null(stmt, 16);
+        sqlite3_bind_null(stmt, 17);
+        sqlite3_bind_null(stmt, 18);
+    } else {
+        sqlite_bind_flag(stmt, 12, relayed);
+        /* NULL stays unknown.  "" is a fact the caller knows is absent. */
+        if (message_id != NULL)
+            sqlite3_bind_text(stmt, 13, message_id, -1, SQLITE_TRANSIENT);
+        else
+            sqlite3_bind_null(stmt, 13);
+        if (thread_id != NULL)
+            sqlite3_bind_text(stmt, 14, thread_id, -1, SQLITE_TRANSIENT);
+        else
+            sqlite3_bind_null(stmt, 14);
+        if (task_id != NULL)
+            sqlite3_bind_text(stmt, 15, task_id, -1, SQLITE_TRANSIENT);
+        else
+            sqlite3_bind_null(stmt, 15);
+        if (task_cgroup != NULL)
+            sqlite3_bind_text(stmt, 16, task_cgroup, -1, SQLITE_TRANSIENT);
+        else
+            sqlite3_bind_null(stmt, 16);
+        if (session_dir != NULL)
+            sqlite3_bind_text(stmt, 17, session_dir, -1, SQLITE_TRANSIENT);
+        else
+            sqlite3_bind_null(stmt, 17);
+        sqlite3_bind_int(stmt, 18, 1);
+    }
+
+    rc = sqlite3_step(stmt);
+    sqlite3_finalize(stmt);
+
+    if (rc != SQLITE_DONE)
+        return set_sqlite_error(error, self->db,
+                                "save_message_turn step");
+
+    return TRUE;
+}
+
+static gboolean
 sqlite_mark_message_started(
     LcDatabase  *base,
     const gchar *id,
@@ -1441,7 +1617,9 @@ sqlite_load_messages(LcDatabase *base, GError **error)
     rc = sqlite3_prepare_v2(self->db,
         "SELECT id, session_key, ai_session_id, channel, room, "
         "       sender, body_preview, received_at, "
-        "       body, body_kept, turn_started "
+        "       body, body_kept, turn_started, "
+        "       relayed, message_id, thread_id, task_id, task_cgroup, "
+        "       session_dir, turn_facts "
         "FROM messages ORDER BY received_at ASC",
         -1, &stmt, NULL);
     if (rc != SQLITE_OK) {
@@ -1470,6 +1648,20 @@ sqlite_load_messages(LcDatabase *base, GError **error)
         row->turn_started = sqlite3_column_type(stmt, 10) == SQLITE_NULL
             ? -1 : sqlite3_column_int(stmt, 10);
         row->body_kept = kept;
+        row->turn_facts = sqlite3_column_type(stmt, 17) == SQLITE_NULL
+            ? -1 : sqlite3_column_int(stmt, 17);
+        if (row->turn_facts == 1) {
+            row->relayed = sqlite3_column_type(stmt, 11) == SQLITE_NULL
+                ? -1 : sqlite3_column_int(stmt, 11);
+            row->message_id = sqlite_dup_text(stmt, 12);
+            row->thread_id = sqlite_dup_text(stmt, 13);
+            row->task_id = sqlite_dup_text(stmt, 14);
+            row->task_cgroup = sqlite_dup_text(stmt, 15);
+            row->session_dir = sqlite_dup_text(stmt, 16);
+        } else {
+            row->turn_facts = -1;
+            row->relayed = -1;
+        }
         if (kept == 1) {
             const gchar *body;
 
@@ -3629,6 +3821,43 @@ sqlite_save_message_resume_locked(
     return result;
 }
 
+static gboolean
+sqlite_save_message_turn_locked(
+    LcDatabase  *base,
+    const gchar *id,
+    const gchar *session_key,
+    const gchar *ai_session_id,
+    const gchar *channel,
+    const gchar *room,
+    const gchar *sender,
+    const gchar *body_preview,
+    gint64       received_at,
+    const gchar *body,
+    gint         body_kept,
+    gint         turn_started,
+    gint         relayed,
+    const gchar *message_id,
+    const gchar *thread_id,
+    const gchar *task_id,
+    const gchar *task_cgroup,
+    const gchar *session_dir,
+    gint         turn_facts,
+    GError     **error
+){
+    LcSqliteDatabase *self = LC_SQLITE_DATABASE(base);
+    gboolean result = FALSE;
+
+    sqlite_lock(self);
+    result = sqlite_save_message_turn(base, id, session_key, ai_session_id,
+                                      channel, room, sender, body_preview,
+                                      received_at, body, body_kept,
+                                      turn_started, relayed, message_id,
+                                      thread_id, task_id, task_cgroup,
+                                      session_dir, turn_facts, error);
+    sqlite_unlock(self);
+    return result;
+}
+
 
 static gboolean
 sqlite_mark_message_started_locked(
@@ -4088,6 +4317,7 @@ lc_sqlite_database_iface_init(LcDatabaseInterface *iface)
     iface->meta_get     = sqlite_meta_get_locked;
     iface->meta_set     = sqlite_meta_set_locked;
     iface->was_created  = sqlite_was_created_locked;
+    iface->save_message_turn = sqlite_save_message_turn_locked;
 }
 
 LcSqliteDatabase *

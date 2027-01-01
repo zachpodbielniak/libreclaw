@@ -804,6 +804,54 @@ lc_database_was_created(LcDatabase *self)
     return iface->was_created(self);
 }
 
+gboolean
+lc_database_save_message_turn(
+    LcDatabase  *self,
+    const gchar *id,
+    const gchar *session_key,
+    const gchar *ai_session_id,
+    const gchar *channel,
+    const gchar *room,
+    const gchar *sender,
+    const gchar *body_preview,
+    gint64       received_at,
+    const gchar *body,
+    gint         body_kept,
+    gint         turn_started,
+    gint         relayed,
+    const gchar *message_id,
+    const gchar *thread_id,
+    const gchar *task_id,
+    const gchar *task_cgroup,
+    const gchar *session_dir,
+    gint         turn_facts,
+    GError     **error
+){
+    LcDatabaseInterface *iface;
+
+    g_return_val_if_fail(LC_IS_DATABASE(self), FALSE);
+
+    iface = LC_DATABASE_GET_IFACE(self);
+    /*
+     * An out-of-tree backend that has not grown the slot keeps the
+     * resume save.  That leaves the facts unknown, and a resume then
+     * asks the room rather than inventing a trusted turn.
+     */
+    if (iface->save_message_turn == NULL)
+        return lc_database_save_message_resume(self, id, session_key,
+                                               ai_session_id, channel, room,
+                                               sender, body_preview,
+                                               received_at, body, body_kept,
+                                               turn_started, error);
+
+    return iface->save_message_turn(self, id, session_key, ai_session_id,
+                                    channel, room, sender, body_preview,
+                                    received_at, body, body_kept,
+                                    turn_started, relayed, message_id,
+                                    thread_id, task_id, task_cgroup,
+                                    session_dir, turn_facts, error);
+}
+
 /* ---- audit ---- */
 
 gboolean
@@ -962,6 +1010,8 @@ lc_db_message_new(
     /* 0 would mean "known, and no".  A fresh row has not been told. */
     row->body_kept      = -1;
     row->turn_started   = -1;
+    row->relayed        = -1;
+    row->turn_facts     = -1;
 
     return row;
 }
@@ -980,6 +1030,11 @@ lc_db_message_free(LcDbMessage *row)
     g_free(row->sender);
     g_free(row->body_preview);
     g_free(row->body);
+    g_free(row->message_id);
+    g_free(row->thread_id);
+    g_free(row->task_id);
+    g_free(row->task_cgroup);
+    g_free(row->session_dir);
     g_slice_free(LcDbMessage, row);
 }
 
@@ -1668,6 +1723,11 @@ lc_db_message_copy(const LcDbMessage *row)
 	copy->sender = g_strdup(row->sender);
 	copy->body_preview = g_strdup(row->body_preview);
 	copy->body = g_strdup(row->body);
+	copy->message_id = g_strdup(row->message_id);
+	copy->thread_id = g_strdup(row->thread_id);
+	copy->task_id = g_strdup(row->task_id);
+	copy->task_cgroup = g_strdup(row->task_cgroup);
+	copy->session_dir = g_strdup(row->session_dir);
 	return copy;
 }
 

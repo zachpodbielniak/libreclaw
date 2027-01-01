@@ -364,6 +364,35 @@ struct _LcDatabaseInterface {
 
     /* This open created the database (Since 0.53.0). */
     gboolean (*was_created) (LcDatabase *self);
+
+    /*
+     * The facts a restored turn needs (Since 0.53.0). turn_facts is
+     * -1 when they were not stored and 1 when the text columns are
+     * authoritative. relayed is -1 unknown, 0 no, 1 yes. A NULL text
+     * is unknown; "" is known to be absent. A backend that leaves
+     * this NULL falls back to save_message_resume(), which does not
+     * record the facts.
+     */
+    gboolean (*save_message_turn) (LcDatabase  *self,
+                                   const gchar *id,
+                                   const gchar *session_key,
+                                   const gchar *ai_session_id,
+                                   const gchar *channel,
+                                   const gchar *room,
+                                   const gchar *sender,
+                                   const gchar *body_preview,
+                                   gint64       received_at,
+                                   const gchar *body,
+                                   gint         body_kept,
+                                   gint         turn_started,
+                                   gint         relayed,
+                                   const gchar *message_id,
+                                   const gchar *thread_id,
+                                   const gchar *task_id,
+                                   const gchar *task_cgroup,
+                                   const gchar *session_dir,
+                                   gint         turn_facts,
+                                   GError     **error);
 };
 
 /* ---- Convenience wrappers ---- */
@@ -807,6 +836,60 @@ gboolean    lc_database_meta_set (LcDatabase  *self,
  */
 gboolean    lc_database_was_created (LcDatabase *self);
 
+/**
+ * lc_database_save_message_turn:
+ * @self: an #LcDatabase
+ * @id: the message id
+ * @session_key: the session key
+ * @ai_session_id: (nullable): the CLI session id
+ * @channel: (nullable): the origin channel
+ * @room: (nullable): the origin room
+ * @sender: (nullable): the sender
+ * @body_preview: (nullable): the short preview
+ * @received_at: when the message was tracked, unix seconds
+ * @body: (nullable): the full text, when it was kept
+ * @body_kept: -1 unknown, 0 not kept, 1 kept
+ * @turn_started: -1 unknown, 0 not started, 1 started
+ * @relayed: -1 unknown, 0 a person's turn, 1 a daemon turn
+ * @message_id: (nullable): the channel message id, "" when known absent
+ * @thread_id: (nullable): the thread id, "" when known absent
+ * @task_id: (nullable): the task id, "" when known absent
+ * @task_cgroup: (nullable): the task cgroup, "" when known absent
+ * @session_dir: (nullable): the room directory, "" when known absent
+ * @turn_facts: -1 when the facts were not stored, 1 when they were
+ * @error: (nullable): return location for a #GError
+ *
+ * Writes the tracked message and the facts a restored turn needs.
+ * A negative flag is stored as unknown. Once a row's facts are known,
+ * a later write with @turn_facts not 1 leaves them. A backend without
+ * this operation falls back to lc_database_save_message_resume(),
+ * which leaves the facts unknown.
+ *
+ * Returns: %TRUE on success
+ *
+ * Since: 0.53.0
+ */
+gboolean    lc_database_save_message_turn (LcDatabase  *self,
+                                           const gchar *id,
+                                           const gchar *session_key,
+                                           const gchar *ai_session_id,
+                                           const gchar *channel,
+                                           const gchar *room,
+                                           const gchar *sender,
+                                           const gchar *body_preview,
+                                           gint64       received_at,
+                                           const gchar *body,
+                                           gint         body_kept,
+                                           gint         turn_started,
+                                           gint         relayed,
+                                           const gchar *message_id,
+                                           const gchar *thread_id,
+                                           const gchar *task_id,
+                                           const gchar *task_cgroup,
+                                           const gchar *session_dir,
+                                           gint         turn_facts,
+                                           GError     **error);
+
 /* audit */
 gboolean    lc_database_add_audit_entry (LcDatabase  *self,
                                          const gchar *action,
@@ -1222,6 +1305,13 @@ typedef struct {
     gchar  *body;         /* full text when it was kept (Since 0.52.0) */
     gint    body_kept;    /* -1 unknown, 0 no, 1 yes (Since 0.52.0) */
     gint    turn_started; /* -1 unknown, 0 no, 1 yes (Since 0.52.0) */
+    gint    relayed;      /* -1 unknown, 0 no, 1 yes (Since 0.53.0) */
+    gchar  *message_id;   /* NULL unknown, "" absent (Since 0.53.0) */
+    gchar  *thread_id;    /* NULL unknown, "" absent (Since 0.53.0) */
+    gchar  *task_id;      /* NULL unknown, "" absent (Since 0.53.0) */
+    gchar  *task_cgroup;  /* NULL unknown, "" absent (Since 0.53.0) */
+    gchar  *session_dir;  /* NULL unknown, "" absent (Since 0.53.0) */
+    gint    turn_facts;   /* -1 unknown, 1 known (Since 0.53.0) */
 } LcDbMessage;
 
 LcDbMessage * lc_db_message_new  (const gchar *id,

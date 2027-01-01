@@ -51,7 +51,14 @@ static const gchar *SCHEMA_SQL =
     "    received_at    BIGINT,\n"
     "    body           TEXT,\n"
     "    body_kept      INTEGER,\n"
-    "    turn_started   INTEGER\n"
+    "    turn_started   INTEGER,\n"
+    "    relayed        INTEGER,\n"
+    "    message_id     TEXT,\n"
+    "    thread_id      TEXT,\n"
+    "    task_id        TEXT,\n"
+    "    task_cgroup    TEXT,\n"
+    "    session_dir    TEXT,\n"
+    "    turn_facts     INTEGER\n"
     ");\n"
     "\n"
     "CREATE TABLE IF NOT EXISTS metadata (\n"
@@ -742,6 +749,20 @@ postgres_open(LcDatabase *base, const gchar *connstr, GError **error)
         !pg_add_column(self->conn, "messages", "body_kept", "INTEGER",
                        error) ||
         !pg_add_column(self->conn, "messages", "turn_started", "INTEGER",
+                       error) ||
+        !pg_add_column(self->conn, "messages", "relayed", "INTEGER",
+                       error) ||
+        !pg_add_column(self->conn, "messages", "message_id", "TEXT",
+                       error) ||
+        !pg_add_column(self->conn, "messages", "thread_id", "TEXT",
+                       error) ||
+        !pg_add_column(self->conn, "messages", "task_id", "TEXT",
+                       error) ||
+        !pg_add_column(self->conn, "messages", "task_cgroup", "TEXT",
+                       error) ||
+        !pg_add_column(self->conn, "messages", "session_dir", "TEXT",
+                       error) ||
+        !pg_add_column(self->conn, "messages", "turn_facts", "INTEGER",
                        error)) {
         PQfinish(self->conn);
         self->conn = NULL;
@@ -1306,6 +1327,128 @@ postgres_save_message_resume(
 }
 
 static gboolean
+postgres_save_message_turn(
+    LcDatabase  *base,
+    const gchar *id,
+    const gchar *session_key,
+    const gchar *ai_session_id,
+    const gchar *channel,
+    const gchar *room,
+    const gchar *sender,
+    const gchar *body_preview,
+    gint64       received_at,
+    const gchar *body,
+    gint         body_kept,
+    gint         turn_started,
+    gint         relayed,
+    const gchar *message_id,
+    const gchar *thread_id,
+    const gchar *task_id,
+    const gchar *task_cgroup,
+    const gchar *session_dir,
+    gint         turn_facts,
+    GError     **error
+){
+    LcPostgresDatabase *self = LC_POSTGRES_DATABASE(base);
+    PGresult           *res;
+    g_autofree gchar   *received_str = NULL;
+    g_autofree gchar   *kept_str = NULL;
+    g_autofree gchar   *started_str = NULL;
+    g_autofree gchar   *relayed_str = NULL;
+    g_autofree gchar   *facts_str = NULL;
+    const gchar        *params[18];
+    gboolean            known;
+
+    g_return_val_if_fail(self->conn != NULL, FALSE);
+
+    received_str = g_strdup_printf("%" G_GINT64_FORMAT, received_at);
+    if (body_kept >= 0)
+        kept_str = g_strdup_printf("%d", body_kept);
+    if (turn_started >= 0)
+        started_str = g_strdup_printf("%d", turn_started);
+    known = (turn_facts == 1);
+    if (known) {
+        facts_str = g_strdup("1");
+        if (relayed >= 0)
+            relayed_str = g_strdup_printf("%d", relayed);
+    }
+
+    params[0] = null_safe(id);
+    params[1] = null_safe(session_key);
+    params[2] = null_safe(ai_session_id);
+    params[3] = null_safe(channel);
+    params[4] = null_safe(room);
+    params[5] = null_safe(sender);
+    params[6] = null_safe(body_preview);
+    params[7] = received_str;
+    params[8] = (body_kept == 1 && body != NULL) ? body : NULL;
+    params[9] = kept_str;
+    params[10] = started_str;
+    params[11] = relayed_str;
+    params[12] = known ? message_id : NULL;
+    params[13] = known ? thread_id : NULL;
+    params[14] = known ? task_id : NULL;
+    params[15] = known ? task_cgroup : NULL;
+    params[16] = known ? session_dir : NULL;
+    params[17] = facts_str;
+
+    g_mutex_lock(&self->lock);
+    res = pg_exec_params(self,
+        "INSERT INTO messages "
+        "(id, session_key, ai_session_id, channel, room, sender, "
+        " body_preview, received_at, body, body_kept, turn_started, "
+        " relayed, message_id, thread_id, task_id, task_cgroup, "
+        " session_dir, turn_facts) "
+        "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, "
+        "        $12, $13, $14, $15, $16, $17, $18) "
+        "ON CONFLICT (id) DO UPDATE SET "
+        "  session_key    = EXCLUDED.session_key, "
+        "  ai_session_id  = EXCLUDED.ai_session_id, "
+        "  channel        = EXCLUDED.channel, "
+        "  room           = EXCLUDED.room, "
+        "  sender         = EXCLUDED.sender, "
+        "  body_preview   = EXCLUDED.body_preview, "
+        "  received_at    = EXCLUDED.received_at, "
+        "  body           = EXCLUDED.body, "
+        "  body_kept      = EXCLUDED.body_kept, "
+        "  turn_started   = CASE WHEN messages.turn_started = 1 "
+        "    THEN 1 ELSE EXCLUDED.turn_started END, "
+        "  relayed        = CASE WHEN messages.turn_facts = 1 "
+        "    AND (EXCLUDED.turn_facts IS NULL OR EXCLUDED.turn_facts != 1) "
+        "    THEN messages.relayed ELSE EXCLUDED.relayed END, "
+        "  message_id     = CASE WHEN messages.turn_facts = 1 "
+        "    AND (EXCLUDED.turn_facts IS NULL OR EXCLUDED.turn_facts != 1) "
+        "    THEN messages.message_id ELSE EXCLUDED.message_id END, "
+        "  thread_id      = CASE WHEN messages.turn_facts = 1 "
+        "    AND (EXCLUDED.turn_facts IS NULL OR EXCLUDED.turn_facts != 1) "
+        "    THEN messages.thread_id ELSE EXCLUDED.thread_id END, "
+        "  task_id        = CASE WHEN messages.turn_facts = 1 "
+        "    AND (EXCLUDED.turn_facts IS NULL OR EXCLUDED.turn_facts != 1) "
+        "    THEN messages.task_id ELSE EXCLUDED.task_id END, "
+        "  task_cgroup    = CASE WHEN messages.turn_facts = 1 "
+        "    AND (EXCLUDED.turn_facts IS NULL OR EXCLUDED.turn_facts != 1) "
+        "    THEN messages.task_cgroup ELSE EXCLUDED.task_cgroup END, "
+        "  session_dir    = CASE WHEN messages.turn_facts = 1 "
+        "    AND (EXCLUDED.turn_facts IS NULL OR EXCLUDED.turn_facts != 1) "
+        "    THEN messages.session_dir ELSE EXCLUDED.session_dir END, "
+        "  turn_facts     = CASE WHEN messages.turn_facts = 1 THEN 1 "
+        "    WHEN EXCLUDED.turn_facts = 1 THEN 1 "
+        "    ELSE EXCLUDED.turn_facts END",
+        18, NULL, params, NULL, NULL, 0);
+
+    if (PQresultStatus(res) != PGRES_COMMAND_OK) {
+        set_pg_error(error, self->conn, "save_message_turn");
+        PQclear(res);
+        g_mutex_unlock(&self->lock);
+        return FALSE;
+    }
+
+    PQclear(res);
+    g_mutex_unlock(&self->lock);
+    return TRUE;
+}
+
+static gboolean
 postgres_mark_message_started(
     LcDatabase  *base,
     const gchar *id,
@@ -1358,7 +1501,9 @@ postgres_load_messages(LcDatabase *base, GError **error)
     res = pg_exec_params(self,
         "SELECT id, session_key, ai_session_id, channel, room, "
         "       sender, body_preview, received_at, "
-        "       body, body_kept, turn_started "
+        "       body, body_kept, turn_started, "
+        "       relayed, message_id, thread_id, task_id, task_cgroup, "
+        "       session_dir, turn_facts "
         "FROM messages ORDER BY received_at ASC",
         0, NULL, NULL, NULL, NULL, 0);
 
@@ -1391,6 +1536,21 @@ postgres_load_messages(LcDatabase *base, GError **error)
         row->turn_started = PQgetisnull(res, ri, 10)
             ? -1 : (gint)g_ascii_strtoll(PQgetvalue(res, ri, 10), NULL, 10);
         row->body_kept = kept;
+        row->turn_facts = PQgetisnull(res, ri, 17)
+            ? -1 : (gint)g_ascii_strtoll(PQgetvalue(res, ri, 17), NULL, 10);
+        if (row->turn_facts == 1) {
+            row->relayed = PQgetisnull(res, ri, 11)
+                ? -1 : (gint)g_ascii_strtoll(PQgetvalue(res, ri, 11),
+                                             NULL, 10);
+            row->message_id = g_strdup(pg_getval(res, ri, 12));
+            row->thread_id = g_strdup(pg_getval(res, ri, 13));
+            row->task_id = g_strdup(pg_getval(res, ri, 14));
+            row->task_cgroup = g_strdup(pg_getval(res, ri, 15));
+            row->session_dir = g_strdup(pg_getval(res, ri, 16));
+        } else {
+            row->turn_facts = -1;
+            row->relayed = -1;
+        }
         if (kept == 1) {
             const gchar *body;
 
@@ -3338,6 +3498,7 @@ lc_postgres_database_iface_init(LcDatabaseInterface *iface)
     iface->meta_get    = postgres_meta_get;
     iface->meta_set    = postgres_meta_set;
     iface->was_created = postgres_was_created;
+    iface->save_message_turn = postgres_save_message_turn;
 }
 
 static gchar *

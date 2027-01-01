@@ -38,6 +38,37 @@ G_BEGIN_DECLS
  */
 #define LC_MESSAGE_TRACKER_KEPT_MAX ((gsize)16 * 1024 * 1024)
 
+/**
+ * LC_MESSAGE_TRACKER_RESUME_MAX_AGE:
+ *
+ * How long, in seconds, a tracked message may still be resumed.
+ * Past this, a restart asks the room to send it again instead of
+ * running it. One day. A row with no received time is already past it.
+ *
+ * Since: 0.53.0
+ */
+#define LC_MESSAGE_TRACKER_RESUME_MAX_AGE ((gint64)86400)
+
+/**
+ * LcResumeDisposition:
+ * @LC_RESUME_WAIT: the channel is not up yet and the row is young enough to keep
+ * @LC_RESUME_ASK: tell the room to send the message again, and drop the row
+ * @LC_RESUME_DROP: drop the row without telling the room
+ * @LC_RESUME_RUN: resume the turn with the facts that were stored
+ *
+ * What a restart should do with one tracked message. An unknown fact
+ * is never %LC_RESUME_RUN: a restored turn is not more trusted than
+ * the one that was stored.
+ *
+ * Since: 0.53.0
+ */
+typedef enum {
+    LC_RESUME_WAIT = 0,
+    LC_RESUME_ASK,
+    LC_RESUME_DROP,
+    LC_RESUME_RUN
+} LcResumeDisposition;
+
 #define LC_TYPE_MESSAGE_TRACKER (lc_message_tracker_get_type())
 G_DECLARE_FINAL_TYPE(LcMessageTracker, lc_message_tracker, LC, MESSAGE_TRACKER, GObject)
 
@@ -116,6 +147,49 @@ lc_message_tracker_add_tracked(
     const gchar      *sender,
     const gchar      *body,
     gboolean          keep_body
+);
+
+/**
+ * lc_message_tracker_add_turn:
+ * @self: an #LcMessageTracker
+ * @session_key: the session key processing this message
+ * @ai_session_id: (nullable): the CLI session id
+ * @channel: the origin channel name
+ * @room: (nullable): the origin room ID
+ * @sender: the sender user ID
+ * @body: (nullable): the full message body
+ * @keep_body: %TRUE to store @body for a later resume
+ * @relayed: %TRUE when a daemon delivered this turn
+ * @message_id: (nullable): the channel message id, or %NULL when there is none
+ * @thread_id: (nullable): the thread id, or %NULL when there is none
+ * @task_id: (nullable): the task id, or %NULL when there is none
+ * @task_cgroup: (nullable): the task cgroup, or %NULL when there is none
+ * @session_dir: (nullable): the room directory, or %NULL when there is none
+ *
+ * Registers a new in-flight message and stores the facts a restored
+ * turn needs. A %NULL id is stored as known to be absent. The body
+ * rules are the same as lc_message_tracker_add_tracked().
+ *
+ * Returns: (transfer none): the auto-generated message ID
+ *
+ * Since: 0.53.0
+ */
+const gchar *
+lc_message_tracker_add_turn(
+    LcMessageTracker *self,
+    const gchar      *session_key,
+    const gchar      *ai_session_id,
+    const gchar      *channel,
+    const gchar      *room,
+    const gchar      *sender,
+    const gchar      *body,
+    gboolean          keep_body,
+    gboolean          relayed,
+    const gchar      *message_id,
+    const gchar      *thread_id,
+    const gchar      *task_id,
+    const gchar      *task_cgroup,
+    const gchar      *session_dir
 );
 
 /**
@@ -297,6 +371,121 @@ gint          lc_tracked_message_get_body_kept(const LcTrackedMessage *msg);
  * Since: 0.52.0
  */
 gint          lc_tracked_message_get_turn_started(const LcTrackedMessage *msg);
+
+/**
+ * lc_tracked_message_get_turn_facts:
+ * @msg: (nullable): a tracked message
+ *
+ * Returns: -1 when the facts below were not stored, 1 when they were.
+ *   A row from before 0.53.0 is -1, and a resume asks the room again.
+ *
+ * Since: 0.53.0
+ */
+gint          lc_tracked_message_get_turn_facts(const LcTrackedMessage *msg);
+
+/**
+ * lc_tracked_message_get_relayed:
+ * @msg: (nullable): a tracked message
+ *
+ * Returns: -1 when unknown, 0 when a person sent it, 1 when a daemon did.
+ *   Unknown is resumed as relayed, so a daemon turn is not announced as
+ *   a person's and its hop and budget limits stay.
+ *
+ * Since: 0.53.0
+ */
+gint          lc_tracked_message_get_relayed(const LcTrackedMessage *msg);
+
+/**
+ * lc_tracked_message_get_message_id:
+ * @msg: (nullable): a tracked message
+ *
+ * Returns: (nullable): the channel message id. %NULL is unknown.
+ *   "" was stored and there is none.
+ *
+ * Since: 0.53.0
+ */
+const gchar * lc_tracked_message_get_message_id(const LcTrackedMessage *msg);
+
+/**
+ * lc_tracked_message_get_thread_id:
+ * @msg: (nullable): a tracked message
+ *
+ * Returns: (nullable): the thread id. %NULL is unknown. "" is none.
+ *
+ * Since: 0.53.0
+ */
+const gchar * lc_tracked_message_get_thread_id(const LcTrackedMessage *msg);
+
+/**
+ * lc_tracked_message_get_task_id:
+ * @msg: (nullable): a tracked message
+ *
+ * Returns: (nullable): the task id. %NULL is unknown. "" is none.
+ *
+ * Since: 0.53.0
+ */
+const gchar * lc_tracked_message_get_task_id(const LcTrackedMessage *msg);
+
+/**
+ * lc_tracked_message_get_task_cgroup:
+ * @msg: (nullable): a tracked message
+ *
+ * Returns: (nullable): the task cgroup. %NULL is unknown. "" is none.
+ *
+ * Since: 0.53.0
+ */
+const gchar * lc_tracked_message_get_task_cgroup(const LcTrackedMessage *msg);
+
+/**
+ * lc_tracked_message_get_session_dir:
+ * @msg: (nullable): a tracked message
+ *
+ * Returns: (nullable): the room directory. %NULL is unknown. "" is none.
+ *
+ * Since: 0.53.0
+ */
+const gchar * lc_tracked_message_get_session_dir(const LcTrackedMessage *msg);
+
+/**
+ * lc_message_tracker_resume_disposition:
+ * @msg: (nullable): a tracked message
+ * @now: unix time, in seconds, to judge the age against
+ * @channel_present: %TRUE when the origin channel is connected
+ * @sender_allowed: %TRUE when the sender is still on the allow list
+ *
+ * Decides what a restart should do with @msg. @sender_allowed is the
+ * caller's check of the lists that gate a turn (an email allow list,
+ * a daemon injection list). A row older than
+ * %LC_MESSAGE_TRACKER_RESUME_MAX_AGE is not run. A missing channel
+ * that is still young is kept. Unknown facts are not run.
+ *
+ * Returns: the disposition
+ *
+ * Since: 0.53.0
+ */
+LcResumeDisposition lc_message_tracker_resume_disposition(
+    const LcTrackedMessage *msg,
+    gint64                  now,
+    gboolean                channel_present,
+    gboolean                sender_allowed);
+
+/**
+ * lc_message_tracker_resume_apply:
+ * @msg: (nullable): a tracked message
+ * @resume: (nullable): the message a resume is about to run
+ *
+ * Copies the stored facts onto @resume. The sender is not trusted and
+ * may not use an override. An unknown relayed flag is set, so the turn
+ * is not announced as a person's. A fact that was not stored is left
+ * unset. An empty stored id is left unset. @resume's thread id is not
+ * changed here: pass lc_tracked_message_get_thread_id() to
+ * lc_inbound_message_new().
+ *
+ * Since: 0.53.0
+ */
+void lc_message_tracker_resume_apply(
+    const LcTrackedMessage *msg,
+    LcInboundMessage       *resume);
 
 /**
  * lc_message_tracker_clear:

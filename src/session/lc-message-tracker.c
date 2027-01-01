@@ -37,7 +37,24 @@ struct _LcTrackedMessage
     gchar  *body;          /* full text, only when body_kept == 1 */
     gint    body_kept;     /* -1 unknown, 0 no, 1 yes */
     gint    turn_started;  /* -1 unknown, 0 no, 1 yes */
+    gint    relayed;       /* -1 unknown, 0 no, 1 yes */
+    gchar  *message_id;    /* NULL unknown, "" absent */
+    gchar  *thread_id;
+    gchar  *task_id;
+    gchar  *task_cgroup;
+    gchar  *session_dir;
+    gint    turn_facts;    /* -1 unknown, 1 the texts are authoritative */
 };
+
+/* A fact that is not UTF-8 cannot be written.  Dropping it makes the
+ * row ask again, which is the careful choice. */
+static gchar *
+dup_utf8_fact(const gchar *text)
+{
+    if (text == NULL || !g_utf8_validate(text, -1, NULL))
+        return NULL;
+    return g_strdup(text);
+}
 
 static LcTrackedMessage *
 lc_tracked_message_new(
@@ -51,7 +68,14 @@ lc_tracked_message_new(
     gint64       received_at,
     const gchar *body,
     gint         body_kept,
-    gint         turn_started
+    gint         turn_started,
+    gint         turn_facts,
+    gint         relayed,
+    const gchar *message_id,
+    const gchar *thread_id,
+    const gchar *task_id,
+    const gchar *task_cgroup,
+    const gchar *session_dir
 ){
     LcTrackedMessage *msg;
 
@@ -87,6 +111,24 @@ lc_tracked_message_new(
     if (msg->body_kept == 1)
         msg->body = g_strdup(body);
 
+    /*
+     * 0 would mean "a person sent this".  Unknown stays -1, and a
+     * resume treats that as relayed so a daemon turn is not announced
+     * as a person's.
+     */
+    if (turn_facts == 1) {
+        msg->turn_facts = 1;
+        msg->relayed = (relayed == 0) ? 0 : 1;
+        msg->message_id = dup_utf8_fact(message_id);
+        msg->thread_id = dup_utf8_fact(thread_id);
+        msg->task_id = dup_utf8_fact(task_id);
+        msg->task_cgroup = dup_utf8_fact(task_cgroup);
+        msg->session_dir = dup_utf8_fact(session_dir);
+    } else {
+        msg->turn_facts = -1;
+        msg->relayed = -1;
+    }
+
     return msg;
 }
 
@@ -104,6 +146,11 @@ lc_tracked_message_free(LcTrackedMessage *msg)
     g_free(msg->sender);
     g_free(msg->body_preview);
     g_free(msg->body);
+    g_free(msg->message_id);
+    g_free(msg->thread_id);
+    g_free(msg->task_id);
+    g_free(msg->task_cgroup);
+    g_free(msg->session_dir);
     g_slice_free(LcTrackedMessage, msg);
 }
 
@@ -171,6 +218,140 @@ gint
 lc_tracked_message_get_turn_started(const LcTrackedMessage *msg)
 {
     return msg ? msg->turn_started : -1;
+}
+
+gint
+lc_tracked_message_get_turn_facts(const LcTrackedMessage *msg)
+{
+    return msg ? msg->turn_facts : -1;
+}
+
+gint
+lc_tracked_message_get_relayed(const LcTrackedMessage *msg)
+{
+    return msg ? msg->relayed : -1;
+}
+
+const gchar *
+lc_tracked_message_get_message_id(const LcTrackedMessage *msg)
+{
+    return msg ? msg->message_id : NULL;
+}
+
+const gchar *
+lc_tracked_message_get_thread_id(const LcTrackedMessage *msg)
+{
+    return msg ? msg->thread_id : NULL;
+}
+
+const gchar *
+lc_tracked_message_get_task_id(const LcTrackedMessage *msg)
+{
+    return msg ? msg->task_id : NULL;
+}
+
+const gchar *
+lc_tracked_message_get_task_cgroup(const LcTrackedMessage *msg)
+{
+    return msg ? msg->task_cgroup : NULL;
+}
+
+const gchar *
+lc_tracked_message_get_session_dir(const LcTrackedMessage *msg)
+{
+    return msg ? msg->session_dir : NULL;
+}
+
+static gboolean
+resume_row_runnable(const LcTrackedMessage *msg)
+{
+    const gchar *task;
+
+    if (msg->turn_facts != 1)
+        return FALSE;
+    /* NULL is unknown.  "" is known to be absent, and that may run. */
+    if (msg->message_id == NULL || msg->thread_id == NULL ||
+        msg->task_id == NULL || msg->session_dir == NULL)
+        return FALSE;
+
+    task = msg->task_id;
+    if (task[0] != '\0' && msg->task_cgroup == NULL)
+        return FALSE;
+
+    if (msg->turn_started < 0)
+        return FALSE;
+    if (msg->turn_started == 0 &&
+        (msg->body_kept != 1 || msg->body == NULL))
+        return FALSE;
+    if (msg->turn_started == 1 &&
+        (msg->ai_session_id == NULL || msg->ai_session_id[0] == '\0'))
+        return FALSE;
+
+    return TRUE;
+}
+
+LcResumeDisposition
+lc_message_tracker_resume_disposition(
+    const LcTrackedMessage *msg,
+    gint64                  now,
+    gboolean                channel_present,
+    gboolean                sender_allowed
+){
+    gint64   received;
+    gboolean old;
+
+    if (msg == NULL || !sender_allowed)
+        return LC_RESUME_DROP;
+
+    received = msg->received_at;
+    if (received <= 0)
+        old = TRUE;
+    else if (now < received)
+        old = FALSE;
+    else
+        old = (now - received) > LC_MESSAGE_TRACKER_RESUME_MAX_AGE;
+
+    if (!channel_present)
+        return old ? LC_RESUME_DROP : LC_RESUME_WAIT;
+    if (old || !resume_row_runnable(msg))
+        return LC_RESUME_ASK;
+
+    return LC_RESUME_RUN;
+}
+
+void
+lc_message_tracker_resume_apply(
+    const LcTrackedMessage *msg,
+    LcInboundMessage       *resume
+){
+    gboolean relayed;
+
+    if (msg == NULL || resume == NULL)
+        return;
+
+    /*
+     * A restored message is not trusted and may not command.  Unknown
+     * relayed is relayed: announcing it as a person's turn would lift
+     * the hop and budget limits.  thread_id has no setter; the caller
+     * passes lc_tracked_message_get_thread_id() to
+     * lc_inbound_message_new().
+     */
+    lc_inbound_message_set_sender_trusted(resume, FALSE);
+    lc_inbound_message_set_overrides_allowed(resume, FALSE);
+    relayed = (msg->turn_facts == 1 && msg->relayed == 0) ? FALSE : TRUE;
+    lc_inbound_message_set_relayed(resume, relayed);
+
+    if (msg->turn_facts != 1)
+        return;
+
+    if (msg->message_id != NULL && msg->message_id[0] != '\0')
+        lc_inbound_message_set_message_id(resume, msg->message_id);
+    if (msg->task_id != NULL && msg->task_id[0] != '\0')
+        lc_inbound_message_set_task(resume, msg->task_id,
+            (msg->task_cgroup != NULL && msg->task_cgroup[0] != '\0')
+                ? msg->task_cgroup : NULL);
+    if (msg->session_dir != NULL && msg->session_dir[0] != '\0')
+        lc_inbound_message_set_session_dir(resume, msg->session_dir);
 }
 
 /* The numeric prefix of msg-<seq>-<unix>, or 0 when the id is not that. */
@@ -397,9 +578,16 @@ typedef struct {
     gchar  *sender;
     gchar  *body_preview;
     gchar  *body;
+    gchar  *message_id;
+    gchar  *thread_id;
+    gchar  *task_id;
+    gchar  *task_cgroup;
+    gchar  *session_dir;
     gint64  received_at;
     gint    body_kept;
     gint    turn_started;
+    gint    relayed;
+    gint    turn_facts;
 } TrackSnap;
 
 typedef struct {
@@ -428,6 +616,11 @@ snap_free(TrackSnap *snap)
     g_free(snap->sender);
     g_free(snap->body_preview);
     g_free(snap->body);
+    g_free(snap->message_id);
+    g_free(snap->thread_id);
+    g_free(snap->task_id);
+    g_free(snap->task_cgroup);
+    g_free(snap->session_dir);
     g_free(snap);
 }
 
@@ -445,9 +638,16 @@ snap_from_msg(const LcTrackedMessage *msg)
     snap->sender        = g_strdup(msg->sender);
     snap->body_preview  = g_strdup(msg->body_preview);
     snap->body          = g_strdup(msg->body);
+    snap->message_id    = g_strdup(msg->message_id);
+    snap->thread_id     = g_strdup(msg->thread_id);
+    snap->task_id       = g_strdup(msg->task_id);
+    snap->task_cgroup   = g_strdup(msg->task_cgroup);
+    snap->session_dir   = g_strdup(msg->session_dir);
     snap->received_at   = msg->received_at;
     snap->body_kept     = msg->body_kept;
     snap->turn_started  = msg->turn_started;
+    snap->relayed       = msg->relayed;
+    snap->turn_facts    = msg->turn_facts;
     return snap;
 }
 
@@ -566,6 +766,23 @@ tracker_db_write_snap(
     TrackSnap  *snap,
     GError    **error
 ){
+    /*
+     * An unknown row uses the older statement, which does not name
+     * the fact columns, so it cannot clear a known row.  A known row
+     * writes the facts, and a later unknown write of this statement
+     * leaves a known fact in place.
+     */
+    if (snap->turn_facts == 1)
+        return lc_database_save_message_turn(db,
+            snap->id, snap->session_key, snap->ai_session_id,
+            snap->channel, snap->room, snap->sender,
+            snap->body_preview, snap->received_at,
+            snap->body_kept == 1 ? snap->body : NULL,
+            snap->body_kept, snap->turn_started,
+            snap->relayed, snap->message_id, snap->thread_id,
+            snap->task_id, snap->task_cgroup, snap->session_dir,
+            snap->turn_facts, error);
+
     return lc_database_save_message_resume(db,
         snap->id, snap->session_key, snap->ai_session_id,
         snap->channel, snap->room, snap->sender,
@@ -697,6 +914,31 @@ tracker_yaml_write(
             yaml_mapping_set_string_member(entry, "body", msg->body);
         else if (msg->body_kept == 1)
             yaml_mapping_set_int_member(entry, "body_kept", 0);
+        /*
+         * Unknown facts are omitted.  A missing key loads back as
+         * unknown.  A known absent id is an empty string, which is
+         * not the same as a key that was never stored.
+         */
+        if (msg->turn_facts == 1) {
+            yaml_mapping_set_int_member(entry, "turn_facts", 1);
+            yaml_mapping_set_int_member(entry, "relayed",
+                msg->relayed == 0 ? (gint64)0 : (gint64)1);
+            if (msg->message_id != NULL)
+                yaml_mapping_set_string_member(entry, "message_id",
+                                                msg->message_id);
+            if (msg->thread_id != NULL)
+                yaml_mapping_set_string_member(entry, "thread_id",
+                                                msg->thread_id);
+            if (msg->task_id != NULL)
+                yaml_mapping_set_string_member(entry, "task_id",
+                                                msg->task_id);
+            if (msg->task_cgroup != NULL)
+                yaml_mapping_set_string_member(entry, "task_cgroup",
+                                                msg->task_cgroup);
+            if (msg->session_dir != NULL)
+                yaml_mapping_set_string_member(entry, "session_dir",
+                                                msg->session_dir);
+        }
 
         entry_node = yaml_node_new_mapping(entry);
         yaml_sequence_add_element(messages_seq, entry_node);
@@ -1184,6 +1426,28 @@ lc_message_tracker_add(
                                           channel, room, sender, body, TRUE);
 }
 
+static const gchar *tracker_add(LcMessageTracker *self,
+                               const gchar *session_key,
+                               const gchar *ai_session_id,
+                               const gchar *channel,
+                               const gchar *room,
+                               const gchar *sender,
+                               const gchar *body,
+                               gboolean keep_body,
+                               gint turn_facts,
+                               gint relayed,
+                               const gchar *message_id,
+                               const gchar *thread_id,
+                               const gchar *task_id,
+                               const gchar *task_cgroup,
+                               const gchar *session_dir);
+
+static const gchar *
+fact_or_empty(const gchar *text)
+{
+    return text != NULL ? text : "";
+}
+
 const gchar *
 lc_message_tracker_add_tracked(
     LcMessageTracker *self,
@@ -1194,6 +1458,57 @@ lc_message_tracker_add_tracked(
     const gchar      *sender,
     const gchar      *body,
     gboolean          keep_body
+){
+    /* Facts stay unknown.  A resume of this row asks the room again. */
+    return tracker_add(self, session_key, ai_session_id, channel, room,
+                       sender, body, keep_body,
+                       -1, -1, NULL, NULL, NULL, NULL, NULL);
+}
+
+const gchar *
+lc_message_tracker_add_turn(
+    LcMessageTracker *self,
+    const gchar      *session_key,
+    const gchar      *ai_session_id,
+    const gchar      *channel,
+    const gchar      *room,
+    const gchar      *sender,
+    const gchar      *body,
+    gboolean          keep_body,
+    gboolean          relayed,
+    const gchar      *message_id,
+    const gchar      *thread_id,
+    const gchar      *task_id,
+    const gchar      *task_cgroup,
+    const gchar      *session_dir
+){
+    return tracker_add(self, session_key, ai_session_id, channel, room,
+                       sender, body, keep_body,
+                       1, relayed ? 1 : 0,
+                       fact_or_empty(message_id),
+                       fact_or_empty(thread_id),
+                       fact_or_empty(task_id),
+                       fact_or_empty(task_cgroup),
+                       fact_or_empty(session_dir));
+}
+
+static const gchar *
+tracker_add(
+    LcMessageTracker *self,
+    const gchar      *session_key,
+    const gchar      *ai_session_id,
+    const gchar      *channel,
+    const gchar      *room,
+    const gchar      *sender,
+    const gchar      *body,
+    gboolean          keep_body,
+    gint              turn_facts,
+    gint              relayed,
+    const gchar      *message_id,
+    const gchar      *thread_id,
+    const gchar      *task_id,
+    const gchar      *task_cgroup,
+    const gchar      *session_dir
 ){
     LcTrackedMessage *msg;
     g_autofree gchar *id = NULL;
@@ -1227,7 +1542,9 @@ lc_message_tracker_add_tracked(
     msg = lc_tracked_message_new(
         id, session_key, ai_session_id,
         channel, room, sender, preview, now,
-        stored, body_kept, 0);
+        stored, body_kept, 0,
+        turn_facts, relayed, message_id, thread_id,
+        task_id, task_cgroup, session_dir);
     /*
      * 256 messages at the per-message bound are the whole budget.
      * The next one keeps its preview, and the room is asked again.
@@ -1549,7 +1866,10 @@ load_messages_from_db(
                 row->id, row->session_key, row->ai_session_id,
                 row->channel, row->room, row->sender,
                 row->body_preview, row->received_at,
-                row->body, row->body_kept, row->turn_started));
+                row->body, row->body_kept, row->turn_started,
+                row->turn_facts, row->relayed,
+                row->message_id, row->thread_id, row->task_id,
+                row->task_cgroup, row->session_dir));
     }
 
     g_info("Loaded %u in-flight message(s) from database", rows->len);
@@ -1655,8 +1975,15 @@ tracker_load_yaml(
             const gchar *id;
             const gchar *session_key;
             const gchar *body;
+            const gchar *message_id;
+            const gchar *thread_id;
+            const gchar *task_id;
+            const gchar *task_cgroup;
+            const gchar *session_dir;
             gint         body_kept;
             gint         turn_started;
+            gint         turn_facts;
+            gint         relayed;
 
             elem = yaml_sequence_get_element(seq, i);
             if (elem == NULL ||
@@ -1674,6 +2001,13 @@ tracker_load_yaml(
             body = NULL;
             body_kept = -1;
             turn_started = -1;
+            turn_facts = -1;
+            relayed = -1;
+            message_id = NULL;
+            thread_id = NULL;
+            task_id = NULL;
+            task_cgroup = NULL;
+            session_dir = NULL;
             if (yaml_mapping_has_member(entry, "body_kept"))
                 body_kept = (gint)yaml_mapping_get_int_member(entry,
                                                                "body_kept");
@@ -1682,6 +2016,32 @@ tracker_load_yaml(
                                                               "turn_started");
             if (yaml_mapping_has_member(entry, "body"))
                 body = yaml_mapping_get_string_member(entry, "body");
+            /*
+             * A missing key is unknown, including on a row that says
+             * its facts were stored.  An empty string is known absent.
+             */
+            if (yaml_mapping_has_member(entry, "turn_facts") &&
+                yaml_mapping_get_int_member(entry, "turn_facts") == 1) {
+                turn_facts = 1;
+                if (yaml_mapping_has_member(entry, "relayed"))
+                    relayed = (gint)yaml_mapping_get_int_member(entry,
+                                                                 "relayed");
+                if (yaml_mapping_has_member(entry, "message_id"))
+                    message_id = yaml_mapping_get_string_member(entry,
+                                                                 "message_id");
+                if (yaml_mapping_has_member(entry, "thread_id"))
+                    thread_id = yaml_mapping_get_string_member(entry,
+                                                                "thread_id");
+                if (yaml_mapping_has_member(entry, "task_id"))
+                    task_id = yaml_mapping_get_string_member(entry,
+                                                              "task_id");
+                if (yaml_mapping_has_member(entry, "task_cgroup"))
+                    task_cgroup = yaml_mapping_get_string_member(
+                        entry, "task_cgroup");
+                if (yaml_mapping_has_member(entry, "session_dir"))
+                    session_dir = yaml_mapping_get_string_member(
+                        entry, "session_dir");
+            }
 
             g_ptr_array_add(messages,
                 lc_tracked_message_new(
@@ -1694,7 +2054,9 @@ tracker_load_yaml(
                     yaml_mapping_has_member(entry, "received_at")
                         ? yaml_mapping_get_int_member(entry, "received_at")
                         : 0,
-                    body, body_kept, turn_started));
+                    body, body_kept, turn_started,
+                    turn_facts, relayed, message_id, thread_id,
+                    task_id, task_cgroup, session_dir));
         }
 
         g_info("Loaded %u in-flight message(s) from %s",

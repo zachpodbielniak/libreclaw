@@ -7271,6 +7271,42 @@ on_signal_thread_dump(gpointer user_data)
     return G_SOURCE_CONTINUE;
 }
 
+/*
+ * resume_sender_still_allowed:
+ *
+ * The lists that gate a turn, checked again at restore.  An email
+ * sender who was removed is refused, and so is a daemon injection
+ * whose channel is no longer in inject_channels.  A relayed flag that
+ * was not stored is not treated as an injection: that row asks again
+ * instead of running.
+ */
+static gboolean
+resume_sender_still_allowed(
+    LcApp                  *self,
+    LcChannel              *chan,
+    const LcTrackedMessage *tmsg
+){
+    if (LC_IS_EMAIL_CHANNEL(chan) &&
+        !lc_email_channel_sender_allowed(
+            LC_EMAIL_CHANNEL(chan),
+            lc_tracked_message_get_sender(tmsg)))
+        return FALSE;
+
+    if (lc_tracked_message_get_relayed(tmsg) == 1) {
+        const gchar *channel_id;
+        GStrv        allowed;
+
+        channel_id = lc_tracked_message_get_channel(tmsg);
+        allowed = lc_config_get_channel_string_list(
+            self->config, "clawtilla", "inject_channels");
+        if (channel_id == NULL || allowed == NULL ||
+            !g_strv_contains((const gchar *const *)allowed, channel_id))
+            return FALSE;
+    }
+
+    return TRUE;
+}
+
 /**
  * on_channels_connected:
  * @source: the #LcChannelManager (as GObject)
@@ -7332,10 +7368,12 @@ on_channels_connected(
             LcInboundMessage *resume_msg;
             ResumeData       *rdata;
             gint              started;
-            gint              kept;
             const gchar      *kept_body;
             const gchar      *send_body;
-            gboolean          ask_again;
+            const gchar      *thread;
+            gboolean          sender_allowed;
+            gint64            now_sec;
+            LcResumeDisposition how;
 
             tmsg = (LcTrackedMessage *)iter->data;
             msg_session_key  = lc_tracked_message_get_session_key(tmsg);
@@ -7352,32 +7390,44 @@ on_channels_connected(
             /* Look up the originating channel */
             chan = lc_channel_manager_get_channel(self->channel_manager,
                                                   msg_channel);
-            if (chan == NULL) {
+            /*
+             * Allow lists are checked again.  A sender removed while
+             * this process was down does not get the turn.  A missing
+             * channel has nothing to check; the age decides whether
+             * the row waits.
+             */
+            sender_allowed = TRUE;
+            if (chan != NULL)
+                sender_allowed = resume_sender_still_allowed(
+                    self, chan, tmsg);
+            now_sec = g_get_real_time() / G_USEC_PER_SEC;
+            how = lc_message_tracker_resume_disposition(
+                tmsg, now_sec, chan != NULL, sender_allowed);
+
+            if (how == LC_RESUME_WAIT) {
                 g_warning("Resume '%s': channel '%s' not available, skipping",
                           msg_id, msg_channel ? msg_channel : "(null)");
                 continue;
             }
+            if (how == LC_RESUME_DROP) {
+                if (!sender_allowed)
+                    g_warning("Resume '%s': sender is no longer allowed",
+                              msg_id);
+                else
+                    g_warning("Resume '%s': channel '%s' still missing, "
+                              "dropped",
+                              msg_id, msg_channel ? msg_channel : "(null)");
+                lc_message_tracker_remove(self->message_tracker, msg_id);
+                continue;
+            }
 
             started = lc_tracked_message_get_turn_started(tmsg);
-            kept = lc_tracked_message_get_body_kept(tmsg);
             kept_body = lc_tracked_message_get_body(tmsg);
             /*
-             * Unknown (a row from before the started flag, or one whose
-             * text was not stored), or a started turn with no conversation
-             * to continue: the preview is not the message.  Ask for it.
-             * Do not log the text.  It is private.
+             * Unknown facts, a row older than a day, or one whose text
+             * was not stored: ask for it.  Do not log the text.
              */
-            ask_again = FALSE;
-            if (started < 0)
-                ask_again = TRUE;
-            else if (started == 0 && (kept != 1 || kept_body == NULL))
-                ask_again = TRUE;
-            else if (started == 1 &&
-                     (msg_ai_session_id == NULL ||
-                      *msg_ai_session_id == '\0'))
-                ask_again = TRUE;
-
-            if (ask_again) {
+            if (how == LC_RESUME_ASK) {
                 g_autofree gchar *id = g_strdup(msg_id);
                 g_autofree gchar *notice = g_strdup_printf(
                     "I was restarted before I could answer your message "
@@ -7393,16 +7443,19 @@ on_channels_connected(
             }
 
             /* Started: "continue".  Not started, text kept: that text,
-             * from the person who sent it.  Their voucher is not stored,
-             * so a restored message is not trusted and may not command. */
+             * from the person who sent it.  resume_apply() clears trust
+             * and copies the stored facts.  An empty thread is none. */
             send_body = (started == 1) ? "continue" : kept_body;
+            thread = lc_tracked_message_get_thread_id(tmsg);
+            if (thread != NULL && thread[0] == '\0')
+                thread = NULL;
             if (started == 1) {
                 resume_msg = lc_inbound_message_new(
                     msg_channel,
                     "resume",
                     "Resume",
                     msg_room,
-                    NULL,       /* thread_id */
+                    thread,
                     send_body,
                     0           /* timestamp */
                 );
@@ -7417,13 +7470,12 @@ on_channels_connected(
                     who,
                     who,
                     msg_room,
-                    NULL,
+                    thread,
                     send_body,
                     0
                 );
-                lc_inbound_message_set_sender_trusted(resume_msg, FALSE);
-                lc_inbound_message_set_overrides_allowed(resume_msg, FALSE);
             }
+            lc_message_tracker_resume_apply(tmsg, resume_msg);
             lc_inbound_message_set_tracked_id(resume_msg, msg_id);
 
             rdata = resume_data_new(self, msg_id, msg_channel, msg_room);
@@ -9041,7 +9093,7 @@ dispatch_to_ai_session(
 
 			attachments = lc_inbound_message_get_attachments(final_msg);
 			keep_body = (attachments == NULL || attachments->len == 0);
-			msg_id = lc_message_tracker_add_tracked(
+			msg_id = lc_message_tracker_add_turn(
 			    self->message_tracker,
 			    session_key,
 			    lc_session_get_ai_session_id(session),
@@ -9049,7 +9101,13 @@ dispatch_to_ai_session(
 			    lc_inbound_message_get_room_id(final_msg),
 			    lc_inbound_message_get_sender_id(final_msg),
 			    lc_inbound_message_get_body(final_msg),
-			    keep_body);
+			    keep_body,
+			    lc_inbound_message_get_relayed(final_msg),
+			    lc_inbound_message_get_message_id(final_msg),
+			    lc_inbound_message_get_thread_id(final_msg),
+			    lc_inbound_message_get_task_id(final_msg),
+			    lc_inbound_message_get_task_cgroup(final_msg),
+			    lc_inbound_message_get_session_dir(final_msg));
 
 			if (msg_id != NULL) {
 				data->tracked_message_id = g_strdup(msg_id);
