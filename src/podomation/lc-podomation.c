@@ -937,51 +937,19 @@ lc_podomation_get_module(LcPodomation *self)
 	return self->module;
 }
 
-/*
- * A binding whose event is the response event.  "on_response" as a
- * whole token, so on_response_extra is a different event and
- * on_response( or a path ending in /on_response still counts.
- */
-static gboolean
-binding_event_is_response(const gchar *name)
-{
-	const gchar *hit;
-	gsize n = strlen("on_response");
-
-	if (name == NULL)
-		return FALSE;
-
-	for (hit = strstr(name, "on_response");
-	     hit != NULL;
-	     hit = strstr(hit + 1, "on_response")) {
-		gchar next;
-		gboolean left_ok;
-		gboolean right_ok;
-
-		left_ok = (hit == name) ||
-			!(g_ascii_isalnum((gchar)hit[-1]) || hit[-1] == '_');
-		next = hit[n];
-		right_ok = (next == '\0') ||
-			!(g_ascii_isalnum(next) || next == '_');
-
-		if (left_ok && right_ok)
-			return TRUE;
-	}
-
-	return FALSE;
-}
-
 /**
  * lc_podomation_blocks_reply_parts:
  * @self: an #LcPodomation
  *
- * Whether a live reply must wait until the turn ends because a
- * response handler would run.  Not running is not a block (a filter
- * plugin is a separate question).  A running engine that cannot be
- * asked -- no engine, no pod list, or a pod whose bindings cannot be
- * listed -- is a block: the safe side is to send the reply whole.
- * An empty pod list, or pods whose events are not the response
- * event, is not.
+ * Whether a live reply must wait until the turn ends because a rule may
+ * see it.  Any pod made from lc_event counts, whatever its rules are on:
+ * an event name may be a glob or a regular expression, and a rule in a
+ * block, in a function or in inline code is in no list of bindings, so
+ * which rules would run on the response cannot be read off the engine.
+ * Without such a pod no event of libreclaw reaches the engine at all.
+ * Not running is not a block (a filter plugin is a separate question).
+ * A running engine that cannot be asked is one: the safe side is to send
+ * the reply whole.
  *
  * Returns: %TRUE when live and last must fall back to end
  *
@@ -998,37 +966,15 @@ lc_podomation_blocks_reply_parts(LcPodomation *self)
 	if (!self->running)
 		return FALSE;
 
-	if (self->engine == NULL)
-		return TRUE;
-
-	pods = pod_engine_get_pods(self->engine);
-
+	pods = self->engine != NULL ? pod_engine_get_pods(self->engine) : NULL;
 	if (pods == NULL)
 		return TRUE;
 
 	for (i = 0; i < pods->len; i++) {
-		PodPod *pod = g_ptr_array_index(pods, i);
-		GPtrArray *bindings;
-		guint b;
+		PodModule *source = pod_pod_get_source(g_ptr_array_index(pods, i));
 
-		if (!POD_IS_POD(pod))
+		if (source == NULL || LC_IS_POD_MODULE(source))
 			return TRUE;
-
-		bindings = pod_pod_get_bindings(pod);
-
-		if (bindings == NULL)
-			return TRUE;
-
-		for (b = 0; b < bindings->len; b++) {
-			PodBinding *binding = g_ptr_array_index(bindings, b);
-
-			if (!POD_IS_BINDING(binding))
-				return TRUE;
-
-			if (binding_event_is_response(
-				pod_binding_get_event_name(binding)))
-				return TRUE;
-		}
 	}
 
 	return FALSE;

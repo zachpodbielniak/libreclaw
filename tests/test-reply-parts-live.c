@@ -1272,9 +1272,10 @@ test_block_message_forces_end(void)
 	fx_clear(&fx);
 }
 
-/* on_message is not a reply filter.  live stays live, and nothing warns. */
+/* A rule on another event forces the end as well: which rules would run
+ * on the response cannot be told from outside. */
 static void
-test_on_message_does_not_force_end(void)
+test_any_rule_forces_end(void)
 {
 	Fx fx = { 0 };
 	g_autofree gchar *body = NULL;
@@ -1291,18 +1292,17 @@ test_on_message_does_not_force_end(void)
 	        "  enabled: \"true\"\n"
 	        "  dsl: |\n"
 	        "    pod lc = lc_event->new();\n"
-	        "    lc->on_message => lc_event->block_message(\"no\");\n",
+	        "    lc->on_message => lc_event->dump_providers();\n",
 	        "true\n");
-	g_assert_cmpint(filter_warns, ==, 0);
+	g_assert_cmpint(filter_warns, ==, 1);
 	body = wait_after_tool(fx.dir);
 	write_script(fx.dir, body);
 	say(&fx, "hello");
-	PUMP_UNTIL(fx.sink->sent->len >= 1);
-	g_assert_cmpstr(sent_body(&fx, 0), ==, "Let me look.");
-	/* The tool is still waiting.  Let the run end before the app
-	 * stops, or the cancel is a warning and the test dies on it. */
+	PUMP_UNTIL(flagged(&fx, "at"));
+	g_assert_cmpuint(fx.sink->sent->len, ==, 0);
 	touch_go(&fx);
 	PUMP_UNTIL(fx.sink->sent->len >= 2);
+	g_assert_cmpstr(sent_body(&fx, 0), ==, "Let me look.");
 	g_assert_cmpstr(sent_body(&fx, 1), ==, "Found it.");
 	g_log_set_always_fatal(old);
 	g_log_remove_handler("LibreClaw", handler);
@@ -1344,9 +1344,9 @@ test_shared_engine_handler_forces_end(void)
 	PUMP_UNTIL(flagged(&fx, "at"));
 	g_assert_cmpuint(fx.sink->sent->len, ==, 0);
 	touch_go(&fx);
-	PUMP_UNTIL(fx.sink->sent->len >= 2);
-	g_assert_cmpstr(sent_body(&fx, 0), ==, "Let me look.");
-	g_assert_cmpstr(sent_body(&fx, 1), ==, "Found it.");
+	/* And the rule has its way with the whole of it. */
+	PUMP_UNTIL(!fx.sink->typing);
+	g_assert_cmpuint(fx.sink->sent->len, ==, 0);
 	g_assert_cmpint(filter_warns, ==, 0);
 	g_log_set_always_fatal(old);
 	g_log_remove_handler("LibreClaw", handler);
@@ -2011,8 +2011,8 @@ main(int argc, char **argv)
 	                test_filter_plugin_sends_at_the_end);
 	g_test_add_func("/reply-parts/block-message-forces-end",
 	                test_block_message_forces_end);
-	g_test_add_func("/reply-parts/on-message-does-not-force-end",
-	                test_on_message_does_not_force_end);
+	g_test_add_func("/reply-parts/any-rule-forces-end",
+	                test_any_rule_forces_end);
 	g_test_add_func("/reply-parts/shared-engine-handler-forces-end",
 	                test_shared_engine_handler_forces_end);
 	g_test_add_func("/reply-parts/filter-loaded-mid-turn-holds-the-rest",

@@ -853,6 +853,45 @@ test_rule_on_other_events(void)
 	fx_clear(&fx);
 }
 
+/*
+ * Every form in which a rule may run on the response holds a live reply
+ * back, also those no list of bindings shows.  Without a pod of ours
+ * nothing does.
+ */
+static void
+test_rules_hold_reply_parts(void)
+{
+	static const gchar *const rules[] = {
+		POD "lc->on_response => lc_event->block_message(\"no\");",
+		POD "lc->on_* => lc_event->block_message(\"no\");",
+		POD "lc->*response => lc_event->block_message(\"no\");",
+		POD "retry(2) {\n"
+		"  lc->on_* => lc_event->block_message(\"no\");\n};",
+		POD "lc->on_message => lc_event->dump_providers();",
+		POD,
+	};
+	guint i;
+
+	for (i = 0; i < G_N_ELEMENTS(rules); i++) {
+		Fx fx = { NULL, NULL, NULL, NULL };
+
+		fx_init(&fx, rules[i]);
+		g_test_message("%s", rules[i]);
+		g_assert_true(lc_podomation_blocks_reply_parts(fx.pod));
+		lc_podomation_stop(fx.pod);
+		g_assert_false(lc_podomation_blocks_reply_parts(fx.pod));
+		fx_clear(&fx);
+	}
+
+	{
+		Fx fx = { NULL, NULL, NULL, NULL };
+
+		fx_init(&fx, "");
+		g_assert_false(lc_podomation_blocks_reply_parts(fx.pod));
+		fx_clear(&fx);
+	}
+}
+
 /* ── A handler that waits ────────────────────────────────────────── */
 
 /*
@@ -1109,6 +1148,8 @@ main(int argc, char *argv[])
 	g_test_add_func("/pod-verdict/modify-keeps-outbound-fields",
 	                test_modify_keeps_outbound_fields);
 	g_test_add_func("/pod-verdict/other-events", test_rule_on_other_events);
+	g_test_add_func("/pod-verdict/rules-hold-reply-parts",
+	                test_rules_hold_reply_parts);
 	g_test_add_data_func("/pod-verdict/late/rule-waits-first",
 		"    lc->on_message where event->body == \"spam\"\n"
 		"        => slow->hang() | lc_event->block_message(\"no\");\n"

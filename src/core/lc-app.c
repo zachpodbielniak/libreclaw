@@ -5007,10 +5007,10 @@ apply_provider_to_session(
  * at start and at reload, and not on every turn.
  */
 /*
- * What would really run on a reply right now.  A filter plugin that
- * has been activated, or podomation running with a handler for the
- * response event -- including one bound on a shared engine, or added
- * after startup.  Not a search of the configuration text.
+ * What may run on a reply right now.  A filter plugin that has been
+ * activated, or podomation running with a pod made from lc_event --
+ * including one on a shared engine, or added after startup.  Not a
+ * search of the configuration text.
  */
 static gboolean
 app_reply_filter_active(LcApp *self)
