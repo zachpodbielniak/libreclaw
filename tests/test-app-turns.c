@@ -1281,6 +1281,8 @@ static void
 test_pod_blocks_inbound(void)
 {
 	Fx fx = { 0 };
+	g_autofree gchar *path = NULL;
+	g_autofree gchar *prompts = NULL;
 
 	fx_init(&fx, VERDICTS(
 		"    lc->on_message where event->body == \"forbidden\"\n"
@@ -1291,6 +1293,9 @@ test_pod_blocks_inbound(void)
 	g_assert_cmpstr(ask(&fx, "room", "fine"), ==, "answer from opus");
 	g_assert_cmpuint(count_lines(fx.dir, "turns"), ==, 1);
 	g_assert_cmpuint(fx.sink->sent->len, ==, 1);
+	path = g_build_filename(fx.dir, "prompts", NULL);
+	g_assert_true(g_file_get_contents(path, &prompts, NULL, NULL));
+	g_assert_null(strstr(prompts, "forbidden"));
 	fx_clear(&fx);
 }
 
