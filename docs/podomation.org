@@ -191,7 +191,20 @@ These are only valid during =on_message= or =on_response= events:
 | =block_message=  | =reason=   | Drop the in-flight message         |
 | =modify_message= | =new_body= | Replace the in-flight message body |
 
-If both block and modify are called in the same event dispatch, block takes priority.
+Since 0.52.1 (before this version the two calls had no effect: every rule using them let the message through unchanged and logged =called outside interception context=).
+
+Both =lc_event->block_message()= and =<pod>->block_message()= work, from any number of pods. If both block and modify are called for the same message, block takes priority, whichever rule ran first.
+
+A modified inbound message keeps the sender's trust, attachments and session fields. A modified reply keeps its room, thread, mentions, attachments and failure mark; its HTML body and its split into parts are dropped, since both are the old text.
+
+*The verdict has to be given before the filter returns.* It is not, and the message goes through unfiltered, when:
+
+- the engine is busy: a handler of any rule is waiting for an answer (=http=, =ai=, a container), so the event is queued and its rules run later
+- the rule itself waits for such an answer before it calls =block_message= or =modify_message=
+
+The log then says once, for each pod, event and call, that the message was NOT blocked or modified. Do not rely on these rules for access control in a configuration that also has rules that wait; use the channel's own sender allow list for that.
+
+Only the reply as a whole is filtered. Text a channel has already streamed while the turn ran is not taken back, and command answers, cron output and error notices do not pass through =on_response=.
 
 *** Session Control
 | Handler                | Arguments              | Description                                |

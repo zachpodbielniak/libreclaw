@@ -1003,9 +1003,7 @@ test_reply_quote_command_hook(void)
 /*
  * Answers a message-received event with a MODIFY on the lc_event module
  * itself, while lc_podomation_filter_inbound() holds its interception
- * context ("rewritten " + the body).  A DSL rule cannot do it here: the
- * engine runs its handlers on per-pod instances, which never see the
- * context (a separate podomation bug, reported with #711).
+ * context ("rewritten " + the body), which it finds by the event's data.
  */
 static void
 on_pod_event_modify(
@@ -1026,7 +1024,7 @@ on_pod_event_modify(
 	params = g_variant_ref_sink(g_variant_new("(s)", rewritten));
 	g_assert_true(pod_event_handler_handle_event(
 		POD_EVENT_HANDLER(module), LC_POD_HANDLER_MODIFY_MESSAGE,
-		NULL, params, NULL));
+		event_data, params, NULL));
 	g_variant_unref(params);
 }
 

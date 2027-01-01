@@ -13,6 +13,7 @@
  */
 
 #include "libreclaw.h"
+#include "podomation/lc-pod-module-private.h"
 
 /* ------------------------------------------------------------------ */
 /* Private structure                                                    */
@@ -771,7 +772,6 @@ lc_podomation_filter_inbound(LcPodomation           *self,
 
 	/* Set up intercept context */
 	ctx = lc_pod_intercept_ctx_new();
-	lc_pod_module_set_intercept_ctx(self->module, ctx);
 
 	/* Build event data and emit synchronously */
 	data = build_event_dict(
@@ -782,11 +782,17 @@ lc_podomation_filter_inbound(LcPodomation           *self,
 		"thread_id", g_variant_new_string(S(lc_inbound_message_get_thread_id(msg))),
 		NULL);
 
+	/*
+	 * The verdict is tied to this event's data, not to a module: see
+	 * lc_pod_verdict_open().  Our reference keeps the address ours until
+	 * the context is closed.
+	 */
+	g_variant_ref_sink(data);
+	lc_pod_verdict_open(data, ctx);
 	lc_pod_module_emit_event(self->module,
 	                         LC_POD_EVENT_MESSAGE_RECEIVED, data);
-
-	/* Clear intercept context from module */
-	lc_pod_module_set_intercept_ctx(self->module, NULL);
+	lc_pod_verdict_close(data);
+	g_variant_unref(data);
 
 	/* Evaluate verdict */
 	switch (ctx->verdict) {
@@ -820,6 +826,45 @@ lc_podomation_filter_inbound(LcPodomation           *self,
 	return result;
 }
 
+/*
+ * A copy of @msg saying @body instead.  The address, the mentions, the
+ * attachments and the failure mark stay.  The HTML and the parts do not:
+ * both are the old text, and a channel sends them in place of the body.
+ */
+static LcOutboundMessage *
+outbound_with_body(const LcOutboundMessage *msg,
+                   const gchar             *body)
+{
+	LcOutboundMessage *derived;
+	GPtrArray *mentions;
+	GPtrArray *attachments;
+	guint i;
+
+	derived = lc_outbound_message_new(
+		lc_outbound_message_get_channel_id(msg),
+		lc_outbound_message_get_target_room(msg),
+		lc_outbound_message_get_target_user(msg),
+		body != NULL ? body : "",
+		NULL,
+		lc_outbound_message_get_thread_id(msg));
+
+	mentions = lc_outbound_message_get_mentions(msg);
+	for (i = 0; i < mentions->len; i++)
+		lc_outbound_message_add_mention(derived,
+		                                g_ptr_array_index(mentions, i));
+
+	attachments = lc_outbound_message_get_attachments(msg);
+	for (i = 0; i < attachments->len; i++)
+		lc_outbound_message_add_attachment(derived,
+		                                   g_ptr_array_index(attachments, i));
+
+	if (lc_outbound_message_get_failure(msg) != NULL)
+		lc_outbound_message_set_failure(derived,
+		                                lc_outbound_message_get_failure(msg));
+
+	return derived;
+}
+
 LcOutboundMessage *
 lc_podomation_filter_outbound(LcPodomation            *self,
                               const LcOutboundMessage *msg)
@@ -836,7 +881,6 @@ lc_podomation_filter_outbound(LcPodomation            *self,
 
 	/* Set up intercept context */
 	ctx = lc_pod_intercept_ctx_new();
-	lc_pod_module_set_intercept_ctx(self->module, ctx);
 
 	/* Build event data and emit synchronously */
 	data = build_event_dict(
@@ -847,11 +891,17 @@ lc_podomation_filter_outbound(LcPodomation            *self,
 		"thread_id", g_variant_new_string(S(lc_outbound_message_get_thread_id(msg))),
 		NULL);
 
+	/*
+	 * The verdict is tied to this event's data, not to a module: see
+	 * lc_pod_verdict_open().  Our reference keeps the address ours until
+	 * the context is closed.
+	 */
+	g_variant_ref_sink(data);
+	lc_pod_verdict_open(data, ctx);
 	lc_pod_module_emit_event(self->module,
 	                         LC_POD_EVENT_RESPONSE_GENERATED, data);
-
-	/* Clear intercept context */
-	lc_pod_module_set_intercept_ctx(self->module, NULL);
+	lc_pod_verdict_close(data);
+	g_variant_unref(data);
 
 	/* Evaluate verdict */
 	switch (ctx->verdict) {
@@ -863,13 +913,7 @@ lc_podomation_filter_outbound(LcPodomation            *self,
 
 	case LC_POD_VERDICT_MODIFY:
 		g_info("Podomation modified outbound message body");
-		result = lc_outbound_message_new(
-			lc_outbound_message_get_channel_id(msg),
-			lc_outbound_message_get_target_room(msg),
-			lc_outbound_message_get_target_user(msg),
-			ctx->modified_body,
-			NULL,   /* html_body cleared on modify */
-			lc_outbound_message_get_thread_id(msg));
+		result = outbound_with_body(msg, ctx->modified_body);
 		break;
 
 	case LC_POD_VERDICT_ALLOW:

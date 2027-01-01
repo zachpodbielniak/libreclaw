@@ -16,6 +16,7 @@
 #include "channel/lc-channel-private.h"
 #include "core/lc-app-private.h"
 #include "session/lc-session-private.h"
+#include "podomation/lc-pod-module-private.h"
 
 /* ------------------------------------------------------------------ */
 /* Private structure                                                    */
@@ -25,12 +26,110 @@ struct _LcPodModule {
 	PodModule          parent_instance;
 
 	gpointer           app;            /* borrowed LcApp* — no ref */
-	LcPodInterceptCtx *intercept_ctx;  /* borrowed; valid during dispatch */
+	LcPodInterceptCtx *intercept_ctx;  /* borrowed; direct callers only */
+	guint              warned;         /* unapplied verdicts already logged */
 	gboolean           source_started; /* whether start() has been called */
 
 	/* Signal handler IDs for cleanup on deactivate */
 	GPtrArray         *signal_ids;     /* element-type: SignalConnection* */
 };
+
+/* ------------------------------------------------------------------ */
+/* Verdicts in flight                                                   */
+/*                                                                      */
+/* The engine runs a rule on a per-pod instance, and may run it after   */
+/* the filter call has returned.  The interception context is therefore */
+/* looked up by the event data the handler was given, and only under    */
+/* the lock: a handler whose event is closed finds nothing, and can     */
+/* write neither into freed memory nor into another message's verdict.  */
+/* ------------------------------------------------------------------ */
+
+static GMutex      verdict_lock;
+static GHashTable *verdicts;  /* GVariant* -> LcPodInterceptCtx*, borrowed */
+
+void
+lc_pod_verdict_open(GVariant          *event_data,
+                    LcPodInterceptCtx *ctx)
+{
+	g_mutex_lock(&verdict_lock);
+	if (verdicts == NULL)
+		verdicts = g_hash_table_new(NULL, NULL);
+	g_hash_table_insert(verdicts, event_data, ctx);
+	g_mutex_unlock(&verdict_lock);
+}
+
+void
+lc_pod_verdict_close(GVariant *event_data)
+{
+	g_mutex_lock(&verdict_lock);
+	if (verdicts != NULL)
+		g_hash_table_remove(verdicts, event_data);
+	g_mutex_unlock(&verdict_lock);
+}
+
+/*
+ * The context @event_data's verdict goes to, or NULL.  A direct call of
+ * a handler with no event data uses the one set on the module.  Called
+ * with verdict_lock held.
+ */
+static LcPodInterceptCtx *
+verdict_for(LcPodModule *self,
+            GVariant    *event_data)
+{
+	if (event_data == NULL)
+		return self->intercept_ctx;
+
+	return verdicts != NULL
+		? g_hash_table_lookup(verdicts, event_data) : NULL;
+}
+
+/*
+ * Says once per pod, event and call that a verdict went nowhere, and
+ * returns whether the event was one that carries a message.  Only
+ * on_message and on_response carry a message, told apart by the fields
+ * lc_podomation_filter_inbound() and _outbound() put in the event.
+ * Called with verdict_lock held.
+ */
+static gboolean
+warn_verdict_unapplied(LcPodModule *self,
+                       GVariant    *event_data,
+                       const gchar *call,
+                       gboolean     blocking)
+{
+	const gchar *event = "another event";
+	guint kind = 0;
+	guint bit;
+
+	if (event_data != NULL &&
+	    g_variant_is_of_type(event_data, G_VARIANT_TYPE_VARDICT)) {
+		g_autoptr(GVariant) sender = NULL;
+		g_autoptr(GVariant) html = NULL;
+
+		sender = g_variant_lookup_value(event_data, "sender", NULL);
+		html = g_variant_lookup_value(event_data, "html_body", NULL);
+		if (sender != NULL && html == NULL) {
+			event = "on_message";
+			kind = 1;
+		} else if (html != NULL) {
+			event = "on_response";
+			kind = 2;
+		}
+	}
+
+	bit = 1u << (kind * 2 + (blocking ? 1 : 0));
+	if (self->warned & bit)
+		return kind != 0;
+	self->warned |= bit;
+
+	g_warning("LcPodModule: %s called outside interception context: a rule "
+	          "on %s asked for it, but no message was waiting for the "
+	          "answer, so it was NOT %s. Only rules on on_message and "
+	          "on_response can do this, and only while the engine is not "
+	          "busy with another handler. Logged once for this pod.",
+	          call, event, blocking ? "blocked" : "modified");
+
+	return kind != 0;
+}
 
 /*
  * SignalConnection:
@@ -304,8 +403,12 @@ lc_pod_module_get_help(PodModule *base)
 		"NOTES\n"
 		"  - Constructor takes no arguments: lc_event->new().\n"
 		"  - A pod declaration is required before binding events.\n"
-		"  - on_message and on_response are synchronous; block_message\n"
-		"    and modify_message only work during these events.\n"
+		"  - block_message and modify_message only work in rules on\n"
+		"    on_message and on_response (since 0.52.1; before, they had\n"
+		"    no effect). A rule that runs late, because the engine is\n"
+		"    waiting on another handler or the rule itself waits first,\n"
+		"    is too late: the message has gone through, and the log says\n"
+		"    so.\n"
 		"  - Event data is accessible via {event->field} interpolation.\n"
 		"  - This module is registered automatically by libreclaw and\n"
 		"    does not need to be loaded as an external .so.\n";
@@ -436,53 +539,79 @@ tuple_get_string(GVariant *params, guint index)
 
 static gboolean
 handler_block_message(LcPodModule *self,
-                      GVariant    *params,
-                      GVariant   **result)
+                      GVariant    *event_data,
+                      GVariant    *params)
 {
-	const gchar *reason = NULL;
-
-	(void)result;
-
-	if (self->intercept_ctx == NULL) {
-		g_warning("LcPodModule: block_message called outside interception context");
-		return FALSE;
-	}
+	LcPodInterceptCtx *ctx;
+	const gchar *reason;
 
 	reason = tuple_get_string(params, 0);
 
-	self->intercept_ctx->verdict = LC_POD_VERDICT_BLOCK;
-	g_free(self->intercept_ctx->block_reason);
-	self->intercept_ctx->block_reason = g_strdup(reason ? reason : "blocked by podomation rule");
+	g_mutex_lock(&verdict_lock);
+	ctx = verdict_for(self, event_data);
+	if (ctx == NULL) {
+		gboolean late;
+
+		/*
+		 * A late verdict on a real message is not reported as a
+		 * failed handler: after five of those the engine stops
+		 * running the pod, and the rule would be off for the
+		 * messages it is in time for.
+		 */
+		late = warn_verdict_unapplied(self, event_data,
+		                              "block_message", TRUE);
+		g_mutex_unlock(&verdict_lock);
+		return late;
+	}
+
+	ctx->verdict = LC_POD_VERDICT_BLOCK;
+	g_free(ctx->block_reason);
+	ctx->block_reason = g_strdup(reason ? reason : "blocked by podomation rule");
+	g_mutex_unlock(&verdict_lock);
 
 	return TRUE;
 }
 
 static gboolean
 handler_modify_message(LcPodModule *self,
-                       GVariant    *params,
-                       GVariant   **result)
+                       GVariant    *event_data,
+                       GVariant    *params)
 {
-	const gchar *new_body = NULL;
-
-	(void)result;
-
-	if (self->intercept_ctx == NULL) {
-		g_warning("LcPodModule: modify_message called outside interception context");
-		return FALSE;
-	}
+	LcPodInterceptCtx *ctx;
+	const gchar *new_body;
 
 	new_body = tuple_get_string(params, 0);
+
+	g_mutex_lock(&verdict_lock);
+	ctx = verdict_for(self, event_data);
+	if (ctx == NULL) {
+		gboolean late;
+
+		/*
+		 * A late verdict on a real message is not reported as a
+		 * failed handler: after five of those the engine stops
+		 * running the pod, and the rule would be off for the
+		 * messages it is in time for.
+		 */
+		late = warn_verdict_unapplied(self, event_data,
+		                              "modify_message", FALSE);
+		g_mutex_unlock(&verdict_lock);
+		return late;
+	}
+
 	if (new_body == NULL) {
+		g_mutex_unlock(&verdict_lock);
 		g_warning("LcPodModule: modify_message requires 'new_body' parameter");
 		return FALSE;
 	}
 
 	/* Only promote to MODIFY if not already BLOCKed — BLOCK wins */
-	if (self->intercept_ctx->verdict != LC_POD_VERDICT_BLOCK) {
-		self->intercept_ctx->verdict = LC_POD_VERDICT_MODIFY;
-		g_free(self->intercept_ctx->modified_body);
-		self->intercept_ctx->modified_body = g_strdup(new_body);
+	if (ctx->verdict != LC_POD_VERDICT_BLOCK) {
+		ctx->verdict = LC_POD_VERDICT_MODIFY;
+		g_free(ctx->modified_body);
+		ctx->modified_body = g_strdup(new_body);
 	}
+	g_mutex_unlock(&verdict_lock);
 
 	return TRUE;
 }
@@ -801,8 +930,6 @@ static const HandlerEntry handler_table[] = {
 	{ LC_POD_HANDLER_SESSION_RESET,   handler_session_reset   },
 	{ LC_POD_HANDLER_RELOAD_CONFIG,   handler_reload_config   },
 	{ LC_POD_HANDLER_GET_BUDGET,      handler_get_budget      },
-	{ LC_POD_HANDLER_BLOCK_MESSAGE,   handler_block_message   },
-	{ LC_POD_HANDLER_MODIFY_MESSAGE,  handler_modify_message  },
 	{ LC_POD_HANDLER_INJECT_SYSTEM,   handler_inject_system   },
 	{ LC_POD_HANDLER_DUMP_SESSIONS,   handler_dump_sessions   },
 	{ LC_POD_HANDLER_DUMP_PROVIDERS,  handler_dump_providers  },
@@ -820,12 +947,16 @@ lc_pod_module_handle_event(PodEventHandler  *iface,
 	LcPodModule *self = LC_POD_MODULE(iface);
 	const HandlerEntry *entry;
 
-	(void)event_data;
-
 	if (self->app == NULL) {
 		g_warning("LcPodModule: handler '%s' called without app", event_name);
 		return FALSE;
 	}
+
+	/* These two answer the event itself, so they take its data. */
+	if (g_strcmp0(event_name, LC_POD_HANDLER_BLOCK_MESSAGE) == 0)
+		return handler_block_message(self, event_data, params);
+	if (g_strcmp0(event_name, LC_POD_HANDLER_MODIFY_MESSAGE) == 0)
+		return handler_modify_message(self, event_data, params);
 
 	for (entry = handler_table; entry->name != NULL; entry++) {
 		if (g_strcmp0(event_name, entry->name) == 0)
@@ -869,6 +1000,7 @@ lc_pod_module_init(LcPodModule *self)
 {
 	self->app            = NULL;
 	self->intercept_ctx  = NULL;
+	self->warned         = 0;
 	self->source_started = FALSE;
 	self->signal_ids     = g_ptr_array_new_with_free_func(signal_connection_free);
 }

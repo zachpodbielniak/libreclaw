@@ -1257,6 +1257,82 @@ test_pod_events_carry_their_data(void)
 	fx_clear(&fx);
 }
 
+/* ── Podomation verdicts ─────────────────────────────────────────── */
+
+#define VERDICTS(rules) \
+	FLAT_AI \
+	"channels:\n" \
+	"  sink:\n" \
+	"    track_messages: true\n" \
+	"podomation:\n" \
+	"  enabled: \"true\"\n" \
+	"  dsl: |\n" \
+	"    pod lc = lc_event->new();\n" \
+	rules
+
+static guint
+tracked(Fx *fx)
+{
+	return lc_message_tracker_get_count(lc_app_peek_message_tracker(fx->app));
+}
+
+/* A blocked message starts no turn and leaves nothing behind. */
+static void
+test_pod_blocks_inbound(void)
+{
+	Fx fx = { 0 };
+
+	fx_init(&fx, VERDICTS(
+		"    lc->on_message where event->body == \"forbidden\"\n"
+		"        => lc_event->block_message(\"no\");\n"));
+	say(&fx, "room", "forbidden");
+	g_assert_false(fx.sink->typing);
+	g_assert_cmpuint(tracked(&fx), ==, 0);
+	g_assert_cmpstr(ask(&fx, "room", "fine"), ==, "answer from opus");
+	g_assert_cmpuint(count_lines(fx.dir, "turns"), ==, 1);
+	g_assert_cmpuint(fx.sink->sent->len, ==, 1);
+	fx_clear(&fx);
+}
+
+/* A blocked reply is not sent, and the typing indicator stops. */
+static void
+test_pod_blocks_reply(void)
+{
+	Fx fx = { 0 };
+
+	fx_init(&fx, VERDICTS(
+		"    lc->on_response => lc_event->block_message(\"no\");\n"));
+	flag(&fx, "hold", TRUE);
+	say(&fx, "room", "one");
+	PUMP_UNTIL(count_lines(fx.dir, "turns") == 1);
+	g_assert_true(fx.sink->typing);
+	g_assert_cmpuint(tracked(&fx), ==, 1);
+	flag(&fx, "hold", FALSE);
+	PUMP_UNTIL(!fx.sink->typing);
+	g_assert_cmpuint(fx.sink->sent->len, ==, 0);
+	g_assert_cmpuint(tracked(&fx), ==, 0);
+	fx_clear(&fx);
+}
+
+/* The model reads the rewritten message, the room the rewritten reply. */
+static void
+test_pod_modifies_both_ways(void)
+{
+	Fx fx = { 0 };
+	g_autofree gchar *path = NULL;
+	g_autofree gchar *prompts = NULL;
+
+	fx_init(&fx, VERDICTS(
+		"    lc->on_message => lc_event->modify_message(\"rewritten\");\n"
+		"    lc->on_response => lc_event->modify_message(\"redacted\");\n"));
+	g_assert_cmpstr(ask(&fx, "room", "secret words"), ==, "redacted");
+	path = g_build_filename(fx.dir, "prompts", NULL);
+	g_assert_true(g_file_get_contents(path, &prompts, NULL, NULL));
+	g_assert_nonnull(strstr(prompts, "rewritten"));
+	g_assert_null(strstr(prompts, "secret words"));
+	fx_clear(&fx);
+}
+
 /* ── A queue's messages keep their own model and effort ──────────── */
 
 /* What the CLI was started with for turn @n, "MODEL EFFORT". */
@@ -2892,6 +2968,12 @@ main(int argc, char *argv[])
 	                test_cron_does_not_overlap);
 	g_test_add_func("/app-turns/podomation/events-carry-their-data",
 	                test_pod_events_carry_their_data);
+	g_test_add_func("/app-turns/podomation/blocks-inbound",
+	                test_pod_blocks_inbound);
+	g_test_add_func("/app-turns/podomation/blocks-reply",
+	                test_pod_blocks_reply);
+	g_test_add_func("/app-turns/podomation/modifies-both-ways",
+	                test_pod_modifies_both_ways);
 	g_test_add_data_func("/app-turns/linked-files/confined",
 	                     FLAT_AI "  confine_tools: true\n",
 	                     test_linked_workspace_files);

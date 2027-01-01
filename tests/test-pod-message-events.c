@@ -572,6 +572,442 @@ test_rule_cannot_feed_itself(void)
 	fx_clear(&fx);
 }
 
+/* ── Verdicts from real rules ────────────────────────────────────── */
+
+/*
+ * block_message and modify_message, from DSL rules through the real
+ * engine.  The engine runs a rule on a per-pod instance, which never saw
+ * the context the filters used to set on the module they emit from, so
+ * both calls did nothing.
+ */
+
+#define POD "pod lc = lc_event->new();\n"
+
+static LcInboundMessage *
+filter_in(
+	LcPodomation *pod,
+	const gchar  *body
+){
+	LcInboundMessage *msg;
+	LcInboundMessage *out;
+
+	msg = lc_inbound_message_new("c", "s", "S", "r", NULL, body, 0);
+	out = lc_podomation_filter_inbound(pod, msg);
+	lc_inbound_message_free(msg);
+	return out;
+}
+
+static LcOutboundMessage *
+filter_out(
+	LcPodomation *pod,
+	const gchar  *body
+){
+	LcOutboundMessage *msg;
+	LcOutboundMessage *out;
+
+	msg = lc_outbound_message_new("c", "r", NULL, body, NULL, NULL);
+	out = lc_podomation_filter_outbound(pod, msg);
+	lc_outbound_message_free(msg);
+	return out;
+}
+
+/*
+ * Runs @dsl on one message.  @expected is what comes back: NULL when the
+ * message is to be blocked.
+ */
+static void
+check_verdict(
+	const gchar *dsl,
+	gboolean     outbound,
+	const gchar *expected
+){
+	Fx fx = { NULL, NULL, NULL, NULL };
+
+	fx_init(&fx, dsl);
+	if (outbound) {
+		LcOutboundMessage *out = filter_out(fx.pod, "ORIGINAL");
+
+		g_assert_cmpstr(out != NULL ? lc_outbound_message_get_body(out)
+		                : NULL, ==, expected);
+		lc_outbound_message_free(out);
+	} else {
+		LcInboundMessage *out = filter_in(fx.pod, "ORIGINAL");
+
+		g_assert_cmpstr(out != NULL ? lc_inbound_message_get_body(out)
+		                : NULL, ==, expected);
+		g_clear_pointer(&out, lc_inbound_message_free);
+	}
+	fx_clear(&fx);
+}
+
+static void
+test_rule_blocks_inbound(void)
+{
+	check_verdict(POD "lc->on_message => lc_event->block_message(\"no\");",
+	              FALSE, NULL);
+	check_verdict(POD "lc->on_message => lc->block_message(\"no\");",
+	              FALSE, NULL);
+}
+
+static void
+test_rule_modifies_inbound(void)
+{
+	check_verdict(POD "lc->on_message => lc_event->modify_message(\"NEW\");",
+	              FALSE, "NEW");
+	check_verdict(POD "lc->on_message => lc->modify_message(\"NEW\");",
+	              FALSE, "NEW");
+}
+
+static void
+test_rule_blocks_outbound(void)
+{
+	check_verdict(POD "lc->on_response => lc_event->block_message(\"no\");",
+	              TRUE, NULL);
+	check_verdict(POD "lc->on_response => lc->block_message(\"no\");",
+	              TRUE, NULL);
+}
+
+static void
+test_rule_modifies_outbound(void)
+{
+	check_verdict(POD "lc->on_response => lc_event->modify_message(\"NEW\");",
+	              TRUE, "NEW");
+	check_verdict(POD "lc->on_response => lc->modify_message(\"NEW\");",
+	              TRUE, "NEW");
+}
+
+/* Two pods with rules on the same event: BLOCK wins, in either order. */
+static void
+test_block_wins_across_pods(void)
+{
+	guint out;
+
+	for (out = 0; out < 2; out++) {
+		const gchar *ev = out ? "on_response" : "on_message";
+		g_autofree gchar *block_first = g_strdup_printf(
+			"pod a = lc_event->new();\n"
+			"pod b = lc_event->new();\n"
+			"a->%s => lc_event->block_message(\"no\");\n"
+			"b->%s => lc_event->modify_message(\"NEW\");", ev, ev);
+		g_autofree gchar *block_last = g_strdup_printf(
+			"pod a = lc_event->new();\n"
+			"pod b = lc_event->new();\n"
+			"a->%s => lc_event->modify_message(\"NEW\");\n"
+			"b->%s => lc_event->block_message(\"no\");", ev, ev);
+
+		check_verdict(block_first, out != 0, NULL);
+		check_verdict(block_last, out != 0, NULL);
+	}
+}
+
+/* The same rules on an engine the embedder owns and has started. */
+static void
+test_external_engine(void)
+{
+	Fx fx = { NULL, NULL, NULL, NULL };
+	g_autoptr(PodEngine) engine = pod_engine_new();
+	g_autoptr(LcConfig) config = lc_config_new();
+	g_autoptr(LcPodomation) pod = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *path = NULL;
+	LcInboundMessage *in;
+	LcOutboundMessage *out;
+
+	fx_init(&fx, NULL);
+	path = g_build_filename(fx.dir, "shared.yaml", NULL);
+	g_assert_true(g_file_set_contents(path,
+		"podomation:\n"
+		"  enabled: \"true\"\n"
+		"  dsl: |\n"
+		"    pod lc = lc_event->new();\n"
+		"    lc->on_message => lc_event->block_message(\"no\");\n"
+		"    lc->on_response => lc_event->modify_message(\"NEW\");\n",
+		-1, NULL));
+	g_assert_true(lc_config_load_from_path(config, path, &error));
+	pod_config_set_handler_timeout_seconds(pod_engine_get_config(engine),
+	                                       0);
+	g_assert_true(pod_engine_start_embedded(engine, &error));
+	g_assert_no_error(error);
+
+	pod = lc_podomation_new_with_engine(config, engine);
+	lc_podomation_set_app(pod, fx.app);
+	g_assert_true(lc_podomation_start(pod, &error));
+	g_assert_no_error(error);
+
+	in = filter_in(pod, "ORIGINAL");
+	g_assert_null(in);
+	out = filter_out(pod, "ORIGINAL");
+	g_assert_nonnull(out);
+	g_assert_cmpstr(lc_outbound_message_get_body(out), ==, "NEW");
+	lc_outbound_message_free(out);
+
+	lc_podomation_stop(pod);
+	g_clear_object(&pod);
+	pod_engine_stop(engine);
+	/*
+	 * Before the app: on a shared engine stop() leaves the module
+	 * connected to the app signals, until the engine lets it go.
+	 */
+	g_clear_object(&engine);
+	fx_clear(&fx);
+}
+
+/* A rewrite changes the words and nothing else about the sender. */
+static void
+test_modify_keeps_inbound_fields(void)
+{
+	Fx fx = { NULL, NULL, NULL, NULL };
+	g_autoptr(LcAttachment) file = NULL;
+	LcInboundMessage *msg;
+	LcInboundMessage *out;
+
+	fx_init(&fx, POD "lc->on_message => lc_event->modify_message(\"NEW\");");
+	msg = lc_inbound_message_new("c", "s", "S", "r", "thread", "ORIGINAL", 0);
+	lc_inbound_message_set_sender_trusted(msg, FALSE);
+	lc_inbound_message_set_overrides_allowed(msg, FALSE);
+	file = lc_attachment_new(LC_ATTACHMENT_KIND_FILE, "note.txt",
+	                         "text/plain", NULL, NULL, 0);
+	lc_inbound_message_add_attachment(msg, file);
+
+	out = lc_podomation_filter_inbound(fx.pod, msg);
+	g_assert_nonnull(out);
+	g_assert_cmpstr(lc_inbound_message_get_body(out), ==, "NEW");
+	g_assert_false(lc_inbound_message_get_sender_trusted(out));
+	g_assert_false(lc_inbound_message_get_overrides_allowed(out));
+	g_assert_cmpstr(lc_inbound_message_get_thread_id(out), ==, "thread");
+	g_assert_cmpuint(lc_inbound_message_get_attachments(out)->len, ==, 1);
+
+	lc_inbound_message_free(out);
+	lc_inbound_message_free(msg);
+	fx_clear(&fx);
+}
+
+/*
+ * A rewritten reply keeps where it goes and what it carries, and loses
+ * the HTML and the parts, which are the old words.
+ */
+static void
+test_modify_keeps_outbound_fields(void)
+{
+	Fx fx = { NULL, NULL, NULL, NULL };
+	g_autoptr(LcAttachment) file = NULL;
+	LcOutboundMessage *msg;
+	LcOutboundMessage *out;
+
+	fx_init(&fx, POD "lc->on_response => lc_event->modify_message(\"NEW\");");
+	msg = lc_outbound_message_new("c", "r", "u", "ORIGINAL", "<b>old</b>",
+	                              "thread");
+	lc_outbound_message_add_mention(msg, "@a:x");
+	file = lc_attachment_new(LC_ATTACHMENT_KIND_FILE, "note.txt",
+	                         "text/plain", NULL, NULL, 0);
+	lc_outbound_message_add_attachment(msg, file);
+	lc_outbound_message_add_segment(msg, "ORIG", NULL);
+	lc_outbound_message_add_segment(msg, "INAL", NULL);
+	lc_outbound_message_set_failure(msg, "it broke");
+
+	out = lc_podomation_filter_outbound(fx.pod, msg);
+	g_assert_nonnull(out);
+	g_assert_cmpstr(lc_outbound_message_get_body(out), ==, "NEW");
+	g_assert_cmpstr(lc_outbound_message_get_target_room(out), ==, "r");
+	g_assert_cmpstr(lc_outbound_message_get_target_user(out), ==, "u");
+	g_assert_cmpstr(lc_outbound_message_get_thread_id(out), ==, "thread");
+	g_assert_cmpuint(lc_outbound_message_get_mentions(out)->len, ==, 1);
+	g_assert_cmpuint(lc_outbound_message_get_attachments(out)->len, ==, 1);
+	g_assert_cmpstr(lc_outbound_message_get_failure(out), ==, "it broke");
+	g_assert_null(lc_outbound_message_get_html_body(out));
+	g_assert_null(lc_outbound_message_get_segments(out));
+
+	lc_outbound_message_free(out);
+	lc_outbound_message_free(msg);
+	fx_clear(&fx);
+}
+
+/* ── A handler that waits ────────────────────────────────────────── */
+
+/*
+ * slow->hang() parks its pipe until the test answers it, as an http or ai
+ * handler does until its far end answers.
+ */
+#define TEST_TYPE_SLOW (test_slow_get_type())
+G_DECLARE_FINAL_TYPE(TestSlow, test_slow, TEST, SLOW, PodModule)
+
+struct _TestSlow
+{
+	PodModule parent_instance;
+};
+
+static PodPending *slow_pending; /* the completer's reference */
+
+static gboolean
+slow_handle_event(
+	PodEventHandler  *handler,
+	const gchar      *name,
+	GVariant         *event_data,
+	GVariant         *params,
+	GVariant        **result
+){
+	PodPending *pending = pod_pending_begin(0);
+
+	(void)handler;
+	(void)name;
+	(void)event_data;
+	(void)params;
+	g_assert_nonnull(pending);
+	g_assert_null(slow_pending);
+	slow_pending = pod_pending_ref(pending);
+	return pod_pending_wait(pending, result, NULL);
+}
+
+static const gchar *const *
+slow_get_supported_handlers(PodEventHandler *handler)
+{
+	static const gchar *const names[] = { "hang", NULL };
+
+	(void)handler;
+	return names;
+}
+
+static void
+test_slow_handler_iface_init(PodEventHandlerInterface *iface)
+{
+	iface->handle_event           = slow_handle_event;
+	iface->get_supported_handlers = slow_get_supported_handlers;
+}
+
+G_DEFINE_FINAL_TYPE_WITH_CODE(TestSlow, test_slow, POD_TYPE_MODULE,
+	G_IMPLEMENT_INTERFACE(POD_TYPE_EVENT_HANDLER,
+	                      test_slow_handler_iface_init))
+
+static const gchar *
+slow_get_name(PodModule *module)
+{
+	(void)module;
+	return "slow";
+}
+
+static gboolean
+slow_activate(PodModule *module)
+{
+	(void)module;
+	return TRUE;
+}
+
+static void
+test_slow_class_init(TestSlowClass *klass)
+{
+	POD_MODULE_CLASS(klass)->get_name = slow_get_name;
+	POD_MODULE_CLASS(klass)->activate = slow_activate;
+}
+
+static void
+test_slow_init(TestSlow *self)
+{
+	(void)self;
+}
+
+static guint unapplied; /* warnings that a verdict went nowhere */
+
+static void
+count_unapplied(
+	const gchar    *domain,
+	GLogLevelFlags  level,
+	const gchar    *message,
+	gpointer        user_data
+){
+	if (strstr(message, "it was NOT blocked") != NULL)
+		unapplied++;
+	g_log_default_handler(domain, level, message, user_data);
+}
+
+/*
+ * A verdict that comes after the filter has returned: the rule waited
+ * first, or the engine was busy with another handler that waits.  The
+ * message has gone through (the filter cannot wait).  The late rule must
+ * reach no message's context, its own being gone and the next one's not
+ * its business, and the log says so once.
+ */
+static void
+test_late_verdict(gconstpointer data)
+{
+	const gchar *rules = data;
+	Fx fx = { NULL, NULL, NULL, NULL };
+	g_autoptr(PodEngine) engine = pod_engine_new();
+	g_autoptr(LcConfig) config = lc_config_new();
+	g_autoptr(LcPodomation) pod = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *path = NULL;
+	g_autofree gchar *yaml = NULL;
+	GLogLevelFlags fatal;
+	guint handler;
+	guint i;
+
+	fx_init(&fx, NULL);
+	path = g_build_filename(fx.dir, "late.yaml", NULL);
+	yaml = g_strconcat("podomation:\n"
+	                   "  enabled: \"true\"\n"
+	                   "  dsl: |\n"
+	                   "    pod lc = lc_event->new();\n",
+	                   rules, NULL);
+	g_assert_true(g_file_set_contents(path, yaml, -1, NULL));
+	g_assert_true(lc_config_load_from_path(config, path, &error));
+	pod_config_set_handler_timeout_seconds(pod_engine_get_config(engine),
+	                                       0);
+	g_assert_true(pod_module_manager_register(
+		pod_engine_get_module_manager(engine),
+		g_object_new(TEST_TYPE_SLOW, NULL)));
+	g_assert_true(pod_engine_start_embedded(engine, &error));
+	g_assert_no_error(error);
+	pod = lc_podomation_new_with_engine(config, engine);
+	lc_podomation_set_app(pod, fx.app);
+	lc_podomation_start(pod, &error);
+	g_assert_no_error(error);
+
+	unapplied = 0;
+	/* The warnings are the point here, ours and the engine's. */
+	fatal = g_log_set_always_fatal(G_LOG_FATAL_MASK);
+	handler = g_log_set_handler("LibreClaw", G_LOG_LEVEL_WARNING,
+	                            count_unapplied, NULL);
+
+	for (i = 0; i < 6; i++) {
+		LcInboundMessage *first = filter_in(pod, "spam");
+		LcInboundMessage *second;
+
+		g_assert_nonnull(first);
+		g_assert_nonnull(slow_pending);
+		/* Another message while the first one's rule is parked */
+		second = filter_in(pod, "hello");
+		g_assert_nonnull(second);
+		g_assert_cmpstr(lc_inbound_message_get_body(second), ==, "hello");
+
+		pod_pending_complete(g_steal_pointer(&slow_pending), NULL, NULL);
+		pump_for(100);
+		/* The queued message may have parked in turn. */
+		if (slow_pending != NULL) {
+			pod_pending_complete(g_steal_pointer(&slow_pending),
+			                     NULL, NULL);
+			pump_for(100);
+		}
+		g_assert_cmpstr(lc_inbound_message_get_body(second), ==, "hello");
+		lc_inbound_message_free(first);
+		lc_inbound_message_free(second);
+	}
+	g_assert_cmpuint(unapplied, ==, 1);
+	/* Six late verdicts have not switched the pod off. */
+	g_assert_null(filter_in(pod, "bad"));
+
+	g_log_remove_handler("LibreClaw", handler);
+	g_log_set_always_fatal(fatal);
+	lc_podomation_stop(pod);
+	g_clear_object(&pod);
+	pod_engine_stop(engine);
+	/*
+	 * Before the app: on a shared engine stop() leaves the module
+	 * connected to the app signals, until the engine lets it go.
+	 */
+	g_clear_object(&engine);
+	fx_clear(&fx);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -598,6 +1034,35 @@ main(int argc, char *argv[])
 	                test_rule_receives_events);
 	g_test_add_func("/pod-message-events/rule-cannot-feed-itself",
 	                test_rule_cannot_feed_itself);
+
+	g_test_add_func("/pod-verdict/inbound-block", test_rule_blocks_inbound);
+	g_test_add_func("/pod-verdict/inbound-modify",
+	                test_rule_modifies_inbound);
+	g_test_add_func("/pod-verdict/outbound-block", test_rule_blocks_outbound);
+	g_test_add_func("/pod-verdict/outbound-modify",
+	                test_rule_modifies_outbound);
+	g_test_add_func("/pod-verdict/block-wins-across-pods",
+	                test_block_wins_across_pods);
+	g_test_add_func("/pod-verdict/external-engine", test_external_engine);
+	g_test_add_func("/pod-verdict/modify-keeps-inbound-fields",
+	                test_modify_keeps_inbound_fields);
+	g_test_add_func("/pod-verdict/modify-keeps-outbound-fields",
+	                test_modify_keeps_outbound_fields);
+	g_test_add_data_func("/pod-verdict/late/rule-waits-first",
+		"    lc->on_message where event->body == \"spam\"\n"
+		"        => slow->hang() | lc_event->block_message(\"no\");\n"
+		"    lc->on_message where event->body == \"bad\"\n"
+		"        => lc_event->block_message(\"no\");\n",
+		test_late_verdict);
+	g_test_add_data_func("/pod-verdict/late/engine-busy",
+		"    lc->on_message where event->body == \"spam\"\n"
+		"        => slow->hang();\n"
+		"    pod other = lc_event->new();\n"
+		"    other->on_message where event->body == \"spam\"\n"
+		"        => lc_event->block_message(\"no\");\n"
+		"    other->on_message where event->body == \"bad\"\n"
+		"        => lc_event->block_message(\"no\");\n",
+		test_late_verdict);
 
 	rc = g_test_run();
 	remove_tree(dir);

@@ -99,9 +99,9 @@ lc_pod_module_emit_event(LcPodModule *self,
  * lc_pod_module_get_intercept_ctx:
  * @self: an #LcPodModule
  *
- * Returns the current in-flight interception context, or %NULL if
- * no interception is active. The context is valid only during the
- * synchronous dispatch of on_message or on_response events.
+ * Returns the context set with lc_pod_module_set_intercept_ctx(), or
+ * %NULL.  The message filters do not set it: they tie their context to
+ * the event they emit, so this is %NULL during a rule's dispatch.
  *
  * Returns: (transfer none) (nullable): the current intercept context
  */
@@ -113,9 +113,10 @@ lc_pod_module_get_intercept_ctx(LcPodModule *self);
  * @self: an #LcPodModule
  * @ctx: (transfer none) (nullable): the intercept context to set
  *
- * Sets the current in-flight interception context. Called by the
- * message filter before emitting on_message or on_response events.
- * The module does NOT take ownership of the context.
+ * Sets the context for block_message and modify_message handlers that a
+ * caller invokes directly, with no event data.  A handler dispatched for
+ * an event never uses it: the message filters tie their context to the
+ * event's data.  The module does NOT take ownership of the context.
  */
 void
 lc_pod_module_set_intercept_ctx(LcPodModule       *self,
