@@ -13,7 +13,9 @@
 #include "session/lc-message-tracker-private.h"
 #include "util/lc-guarded-file.h"
 #include <glib/gstdio.h>
+#include <limits.h>
 #include <stdio.h>
+#include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -2757,6 +2759,186 @@ test_tracker_flag_not_integer(void)
 }
 
 static void
+plant_message(LcDatabase  *db,
+              const gchar *id,
+              const gchar *body,
+              gint64       received,
+              const gchar *task_id,
+              const gchar *cgroup,
+              const gchar *preview)
+{
+    g_autofree gchar *sql = NULL;
+    g_autoptr(GError) error = NULL;
+
+    sql = g_strdup_printf(
+        "INSERT INTO messages (id, session_key, ai_session_id, channel, "
+        "room, sender, body_preview, received_at, body, body_kept, "
+        "turn_started, relayed, message_id, thread_id, task_id, "
+        "task_cgroup, session_dir, turn_facts) VALUES ("
+        "'%s','key','ai','matrix','room','alice','%s',%" G_GINT64_FORMAT
+        ",'%s',1,0,0,'mid','','%s','%s','',1)",
+        id, preview, received, body, task_id, cgroup);
+    g_assert_true(lc_database_exec(db, sql, &error));
+    g_assert_no_error(error);
+}
+
+static LcTrackedMessage *
+find_tracked(LcMessageTracker *tracker, const gchar *id)
+{
+    GList *list;
+    GList *link;
+    LcTrackedMessage *found;
+
+    found = NULL;
+    list = lc_message_tracker_list(tracker);
+    for (link = list; link != NULL; link = link->next) {
+        if (g_strcmp0(lc_tracked_message_get_id(link->data), id) == 0) {
+            found = (LcTrackedMessage *)link->data;
+            link->data = NULL;
+            break;
+        }
+    }
+    g_list_free_full(list, (GDestroyNotify)lc_tracked_message_free);
+    return found;
+}
+
+/*
+ * test_tracker_load_bounds:
+ *
+ * A body, an id or a path past the limit is not cut down and used.
+ * The row asks again.  A received time more than five minutes ahead
+ * is already old; five minutes ahead still runs.
+ */
+static void
+test_tracker_load_bounds(void)
+{
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *dir = NULL;
+    g_autofree gchar *db_path = NULL;
+    g_autofree gchar *exact = NULL;
+    g_autofree gchar *over = NULL;
+    g_autofree gchar *long_id = NULL;
+    g_autofree gchar *long_path = NULL;
+    g_autofree gchar *long_preview = NULL;
+    LcSqliteDatabase *sqlite_db;
+    LcMessageTracker *loaded;
+    LcTrackedMessage *msg;
+    gint64 now;
+    gboolean ret;
+
+    dir = g_dir_make_tmp("lc-test-bounds-XXXXXX", NULL);
+    g_assert_nonnull(dir);
+    db_path = g_build_filename(dir, "libreclaw.db", NULL);
+    sqlite_db = lc_sqlite_database_new();
+    ret = lc_database_open(LC_DATABASE(sqlite_db), db_path, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+
+    exact = g_new(gchar, LC_MESSAGE_TRACKER_BODY_MAX + 1);
+    memset(exact, 'A', LC_MESSAGE_TRACKER_BODY_MAX);
+    exact[LC_MESSAGE_TRACKER_BODY_MAX] = '\0';
+    over = g_new(gchar, LC_MESSAGE_TRACKER_BODY_MAX + 2);
+    memset(over, 'B', LC_MESSAGE_TRACKER_BODY_MAX + 1);
+    over[LC_MESSAGE_TRACKER_BODY_MAX + 1] = '\0';
+    long_id = g_new(gchar, 1026);
+    memset(long_id, 'i', 1025);
+    long_id[1025] = '\0';
+    long_path = g_new(gchar, (gsize)PATH_MAX + 1);
+    memset(long_path, 'p', (gsize)PATH_MAX);
+    long_path[0] = '/';
+    long_path[PATH_MAX] = '\0';
+    long_preview = g_new(gchar, LC_MESSAGE_TRACKER_BODY_MAX + 2);
+    memset(long_preview, 'q', LC_MESSAGE_TRACKER_BODY_MAX + 1);
+    long_preview[LC_MESSAGE_TRACKER_BODY_MAX + 1] = '\0';
+
+    now = 1700000000;
+    plant_message(LC_DATABASE(sqlite_db), "msg-exact", exact, now,
+                  "", "", "preview");
+    plant_message(LC_DATABASE(sqlite_db), "msg-over", over, now,
+                  "", "", "preview");
+    plant_message(LC_DATABASE(sqlite_db), long_id, "hi", now,
+                  "", "", "preview");
+    plant_message(LC_DATABASE(sqlite_db), "msg-path", "hi", now,
+                  "task-1", long_path, "preview");
+    plant_message(LC_DATABASE(sqlite_db), "msg-ahead", "hi", now + 301,
+                  "", "", "preview");
+    plant_message(LC_DATABASE(sqlite_db), "msg-slack", "hi", now + 300,
+                  "", "", "preview");
+    plant_message(LC_DATABASE(sqlite_db), "msg-preview", "hi", now,
+                  "", "", long_preview);
+
+    loaded = reload_tracked(LC_DATABASE(sqlite_db));
+
+    msg = find_tracked(loaded, "msg-exact");
+    g_assert_nonnull(msg);
+    g_assert_cmpuint(strlen(lc_tracked_message_get_body(msg)),
+                     ==, LC_MESSAGE_TRACKER_BODY_MAX);
+    g_assert_cmpint(
+        lc_message_tracker_resume_disposition(msg, now, TRUE, TRUE),
+        ==, LC_RESUME_RUN);
+    lc_tracked_message_free(msg);
+
+    msg = find_tracked(loaded, "msg-over");
+    g_assert_nonnull(msg);
+    g_assert_null(lc_tracked_message_get_body(msg));
+    g_assert_cmpint(lc_tracked_message_get_body_kept(msg), ==, -1);
+    g_assert_cmpint(lc_tracked_message_get_turn_facts(msg), ==, -1);
+    g_assert_cmpint(
+        lc_message_tracker_resume_disposition(msg, now, TRUE, TRUE),
+        ==, LC_RESUME_ASK);
+    lc_tracked_message_free(msg);
+
+    msg = find_tracked(loaded, long_id);
+    g_assert_nonnull(msg);
+    g_assert_cmpstr(lc_tracked_message_get_id(msg), ==, long_id);
+    g_assert_cmpint(lc_tracked_message_get_turn_facts(msg), ==, -1);
+    g_assert_cmpint(
+        lc_message_tracker_resume_disposition(msg, now, TRUE, TRUE),
+        ==, LC_RESUME_ASK);
+    lc_tracked_message_free(msg);
+
+    msg = find_tracked(loaded, "msg-path");
+    g_assert_nonnull(msg);
+    g_assert_null(lc_tracked_message_get_task_cgroup(msg));
+    g_assert_cmpint(
+        lc_message_tracker_resume_disposition(msg, now, TRUE, TRUE),
+        ==, LC_RESUME_ASK);
+    lc_tracked_message_free(msg);
+
+    msg = find_tracked(loaded, "msg-ahead");
+    g_assert_nonnull(msg);
+    g_assert_cmpint(
+        lc_message_tracker_resume_disposition(msg, now, TRUE, TRUE),
+        ==, LC_RESUME_ASK);
+    g_assert_cmpint(
+        lc_message_tracker_resume_disposition(msg, now, FALSE, TRUE),
+        ==, LC_RESUME_DROP);
+    lc_tracked_message_free(msg);
+
+    msg = find_tracked(loaded, "msg-slack");
+    g_assert_nonnull(msg);
+    g_assert_cmpint(
+        lc_message_tracker_resume_disposition(msg, now, TRUE, TRUE),
+        ==, LC_RESUME_RUN);
+    lc_tracked_message_free(msg);
+
+    msg = find_tracked(loaded, "msg-preview");
+    g_assert_nonnull(msg);
+    g_assert_cmpstr(lc_tracked_message_get_body_preview(msg), ==,
+                    "(invalid)");
+    g_assert_cmpstr(lc_tracked_message_get_body(msg), ==, "hi");
+    g_assert_cmpint(
+        lc_message_tracker_resume_disposition(msg, now, TRUE, TRUE),
+        ==, LC_RESUME_RUN);
+    lc_tracked_message_free(msg);
+
+    g_object_unref(loaded);
+    g_object_unref(sqlite_db);
+    g_unlink(db_path);
+    g_rmdir(dir);
+}
+
+static void
 pg_exec_ok(LcDatabase *db, const gchar *sql)
 {
     g_autoptr(GError) error = NULL;
@@ -3130,6 +3312,8 @@ main(int argc, char *argv[])
                     test_tracker_resume_yaml);
     g_test_add_func("/message-tracker/flag-not-integer",
                     test_tracker_flag_not_integer);
+    g_test_add_func("/message-tracker/load-bounds",
+                    test_tracker_load_bounds);
     g_test_add_func("/message-tracker/owned-copies",
                     test_tracker_owned_copies);
     g_test_add_func("/message-tracker/postgres",

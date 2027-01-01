@@ -50,6 +50,27 @@ G_BEGIN_DECLS
 #define LC_MESSAGE_TRACKER_RESUME_MAX_AGE ((gint64)86400)
 
 /**
+ * LC_MESSAGE_TRACKER_RESUME_FUTURE_SLACK:
+ *
+ * How many seconds ahead of @now a received time may be and still be
+ * resumed. Further ahead counts as already old. Clocks differ a little.
+ *
+ * Since: 0.53.0
+ */
+#define LC_MESSAGE_TRACKER_RESUME_FUTURE_SLACK ((gint64)300)
+
+/**
+ * LC_MESSAGE_TRACKER_ID_MAX:
+ *
+ * The most bytes of an id, a channel, a room or a sender that still
+ * count as known. A longer value is kept whole and the row asks again.
+ * It is not cut down to this length.
+ *
+ * Since: 0.53.0
+ */
+#define LC_MESSAGE_TRACKER_ID_MAX ((gsize)1024)
+
+/**
  * LcResumeDisposition:
  * @LC_RESUME_WAIT: the channel is not up yet and the row is young enough to keep
  * @LC_RESUME_ASK: tell the room to send the message again, and drop the row
@@ -470,8 +491,10 @@ const gchar * lc_tracked_message_get_session_dir(const LcTrackedMessage *msg);
  * Decides what a restart should do with @msg. @sender_allowed is the
  * caller's check of the lists that gate a turn (an email allow list,
  * a daemon injection list). A row older than
- * %LC_MESSAGE_TRACKER_RESUME_MAX_AGE is not run. A missing channel
- * that is still young is kept. Unknown facts are not run.
+ * %LC_MESSAGE_TRACKER_RESUME_MAX_AGE is not run, and so is one more
+ * than %LC_MESSAGE_TRACKER_RESUME_FUTURE_SLACK seconds ahead of @now.
+ * A missing channel that is still young is kept. Unknown facts are
+ * not run. A body, id or path past its limit is unknown, not shortened.
  *
  * Returns: the disposition
  *

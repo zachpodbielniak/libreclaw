@@ -14,6 +14,7 @@
 #include <yaml-glib.h>
 #include <glib/gstdio.h>
 #include <errno.h>
+#include <limits.h>
 #include <string.h>
 
 #define MESSAGE_PERSIST_FILENAME "messages.yaml"
@@ -56,6 +57,46 @@ dup_utf8_fact(const gchar *text)
     return g_strdup(text);
 }
 
+static gboolean
+text_longer_than(const gchar *text, gsize max)
+{
+    return text != NULL && strlen(text) > max;
+}
+
+/* A stored row past a limit is unknown.  Nothing here keeps a prefix. */
+static gboolean
+tracked_row_over(const gchar *id,
+                 const gchar *session_key,
+                 const gchar *ai_session_id,
+                 const gchar *channel,
+                 const gchar *room,
+                 const gchar *sender,
+                 const gchar *body,
+                 const gchar *message_id,
+                 const gchar *thread_id,
+                 const gchar *task_id,
+                 const gchar *task_cgroup,
+                 const gchar *session_dir)
+{
+    if (body != NULL && strlen(body) > LC_MESSAGE_TRACKER_BODY_MAX)
+        return TRUE;
+    if (task_cgroup != NULL && strlen(task_cgroup) >= PATH_MAX)
+        return TRUE;
+    if (session_dir != NULL && strlen(session_dir) >= PATH_MAX)
+        return TRUE;
+    if (text_longer_than(id, LC_MESSAGE_TRACKER_ID_MAX) ||
+        text_longer_than(session_key, LC_MESSAGE_TRACKER_ID_MAX) ||
+        text_longer_than(ai_session_id, LC_MESSAGE_TRACKER_ID_MAX) ||
+        text_longer_than(channel, LC_MESSAGE_TRACKER_ID_MAX) ||
+        text_longer_than(room, LC_MESSAGE_TRACKER_ID_MAX) ||
+        text_longer_than(sender, LC_MESSAGE_TRACKER_ID_MAX) ||
+        text_longer_than(message_id, LC_MESSAGE_TRACKER_ID_MAX) ||
+        text_longer_than(thread_id, LC_MESSAGE_TRACKER_ID_MAX) ||
+        text_longer_than(task_id, LC_MESSAGE_TRACKER_ID_MAX))
+        return TRUE;
+    return FALSE;
+}
+
 static LcTrackedMessage *
 lc_tracked_message_new(
     const gchar *id,
@@ -95,9 +136,23 @@ lc_tracked_message_new(
      * is what a resume shows the room.
      */
     if (msg->body_preview != NULL &&
-        !g_utf8_validate(msg->body_preview, -1, NULL)) {
+        (!g_utf8_validate(msg->body_preview, -1, NULL) ||
+         strlen(msg->body_preview) > LC_MESSAGE_TRACKER_BODY_MAX)) {
         g_free(msg->body_preview);
         msg->body_preview = g_strdup("(invalid)");
+    }
+    /*
+     * Past the limit the row is unknown, not a shorter copy of the
+     * same message.  The id stays whole so the row can still be
+     * removed.  An oversized path is not kept as a path.
+     */
+    if (tracked_row_over(id, session_key, ai_session_id, channel, room,
+                         sender, body, message_id, thread_id, task_id,
+                         task_cgroup, session_dir)) {
+        msg->body_kept = -1;
+        msg->turn_facts = -1;
+        msg->relayed = -1;
+        return msg;
     }
     /*
      * A kept flag with no text is not a message.  A body that is not
@@ -337,6 +392,8 @@ lc_message_tracker_resume_disposition(
 
     received = msg->received_at;
     if (received <= 0)
+        old = TRUE;
+    else if (received > now + LC_MESSAGE_TRACKER_RESUME_FUTURE_SLACK)
         old = TRUE;
     else if (now < received)
         old = FALSE;
