@@ -250,7 +250,7 @@ lc_clawtilla_channel_begin_channel_turn(LcClawtillaChannel *self,
  * message is dealt with, whether or not it ever had one.  Repeated after
  * every reconnect until then.
  *
- * Since: 0.51.8
+ * Since: 0.52.0
  */
 void
 lc_clawtilla_channel_wait_channel_turn(LcClawtillaChannel *self,
