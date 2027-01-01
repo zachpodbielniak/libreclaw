@@ -1331,6 +1331,51 @@ test_tracker_db_symlink_not_followed(void)
     g_rmdir(dir);
 }
 
+/*
+ * test_tracker_db_linked_directory:
+ *
+ * A link on the way to the database is not a link in its place.  /home
+ * is one on an ostree system, and a persist_dir may sit below another.
+ * Such a path opens, and the file is in the directory the link names.
+ */
+static void
+test_tracker_db_linked_directory(void)
+{
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *dir = NULL;
+    g_autofree gchar *real_dir = NULL;
+    g_autofree gchar *link_dir = NULL;
+    g_autofree gchar *path = NULL;
+    g_autofree gchar *real_path = NULL;
+    LcSqliteDatabase *db;
+    struct stat st;
+    gboolean ret;
+
+    dir = g_dir_make_tmp("lc-test-dblinkdir-XXXXXX", NULL);
+    g_assert_nonnull(dir);
+    real_dir = g_build_filename(dir, "real", NULL);
+    link_dir = g_build_filename(dir, "link", NULL);
+    path = g_build_filename(link_dir, "libreclaw.db", NULL);
+    real_path = g_build_filename(real_dir, "libreclaw.db", NULL);
+    g_assert_cmpint(g_mkdir(real_dir, 0755), ==, 0);
+    g_assert_cmpint(symlink("real", link_dir), ==, 0);
+    g_assert_false(lc_guarded_covers(path));
+
+    db = lc_sqlite_database_new();
+    ret = lc_database_open(LC_DATABASE(db), path, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+    g_assert_true(lc_database_was_created(LC_DATABASE(db)));
+    g_assert_cmpint(g_lstat(real_path, &st), ==, 0);
+    g_assert_cmpuint(st.st_mode & 0777, ==, 0600);
+    g_object_unref(db);
+
+    g_unlink(link_dir);
+    g_unlink(real_path);
+    g_assert_cmpint(g_rmdir(real_dir), ==, 0);
+    g_rmdir(dir);
+}
+
 static void
 write_plant(const gchar *dir, const gchar *body)
 {
@@ -3296,6 +3341,8 @@ main(int argc, char *argv[])
                     test_tracker_db_shm_symlink);
     g_test_add_func("/message-tracker/db-symlink-not-followed",
                     test_tracker_db_symlink_not_followed);
+    g_test_add_func("/message-tracker/db-linked-directory",
+                    test_tracker_db_linked_directory);
     g_test_add_func("/message-tracker/yaml-plant-new",
                     test_tracker_yaml_plant_new);
     g_test_add_func("/message-tracker/yaml-plant-old",

@@ -14,6 +14,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <sqlite3.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -584,6 +585,29 @@ static gboolean sqlite_restate_token_usage_totals(sqlite3  *db,
                                                   GError  **error);
 static void     sqlite_rollback(sqlite3 *db);
 
+/*
+ * @path with the links of its directory resolved.  SQLITE_OPEN_NOFOLLOW
+ * refuses a link anywhere in the name, and /home is one on an ostree
+ * system; only the database itself may not be a link.  NULL when the
+ * directory cannot be resolved: then @path is opened as it is, and
+ * SQLite says what is wrong.
+ */
+static gchar *
+sqlite_resolve_directory(const gchar *path)
+{
+    g_autofree gchar *dir = g_path_get_dirname(path);
+    g_autofree gchar *base = g_path_get_basename(path);
+    gchar *real;
+    gchar *resolved;
+
+    real = realpath(dir, NULL);
+    if (real == NULL)
+        return NULL;
+    resolved = g_build_filename(real, base, NULL);
+    free(real);
+    return resolved;
+}
+
 static gboolean
 sqlite_open(LcDatabase *base, const gchar *path, GError **error)
 {
@@ -607,14 +631,21 @@ sqlite_open(LcDatabase *base, const gchar *path, GError **error)
      */
     if (g_strcmp0(path, ":memory:") != 0) {
         name = lc_guarded_name_for(path, &guarded);
-        /* NOFOLLOW is set for every file path, not only a guarded one. */
-        (void)guarded;
         if (name == NULL) {
             g_set_error(error, LC_ERROR, LC_ERROR_CONFIG_IO,
                         "Failed to open database '%s': it is not a regular "
                         "file inside the agent's own directory: %s",
                         path, g_strerror(errno));
             return FALSE;
+        }
+        /* A guarded name has no link left in it already. */
+        if (!guarded) {
+            gchar *resolved = sqlite_resolve_directory(path);
+
+            if (resolved != NULL) {
+                g_free(name);
+                name = resolved;
+            }
         }
         /*
          * Before the file is created.  An existing file is not new,
