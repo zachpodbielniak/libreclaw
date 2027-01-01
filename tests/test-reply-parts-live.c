@@ -12,6 +12,8 @@
 
 #include <libreclaw.h>
 
+#include "session/lc-session-private.h"
+
 #include <glib/gstdio.h>
 #include <string.h>
 
@@ -50,6 +52,11 @@
 
 typedef struct {
 	gchar *body;
+	gchar *html;
+	gchar *room;
+	gchar *failure;
+	gchar *attachment;
+	guint  mentions;
 	guint  index;
 	guint  count;
 } Sent;
@@ -57,8 +64,14 @@ typedef struct {
 static void
 sent_free(gpointer data)
 {
-	g_free(((Sent *)data)->body);
-	g_free(data);
+	Sent *sent = data;
+
+	g_free(sent->body);
+	g_free(sent->html);
+	g_free(sent->room);
+	g_free(sent->failure);
+	g_free(sent->attachment);
+	g_free(sent);
 }
 
 #define TEST_TYPE_SINK_CHANNEL (test_sink_channel_get_type())
@@ -75,10 +88,12 @@ struct _TestSinkChannel {
 };
 
 static void test_sink_channel_iface_init(LcChannelInterface *iface);
+static void test_sink_matrix_init(LcMatrixBackendInterface *iface);
 
 G_DEFINE_FINAL_TYPE_WITH_CODE(TestSinkChannel, test_sink_channel,
                               G_TYPE_OBJECT,
-	G_IMPLEMENT_INTERFACE(LC_TYPE_CHANNEL, test_sink_channel_iface_init))
+	G_IMPLEMENT_INTERFACE(LC_TYPE_CHANNEL, test_sink_channel_iface_init)
+	G_IMPLEMENT_INTERFACE(LC_TYPE_MATRIX_BACKEND, test_sink_matrix_init))
 
 static const gchar *
 sink_get_id(LcChannel *channel)
@@ -113,8 +128,21 @@ sink_send_message_async(LcChannel *channel, LcOutboundMessage *msg,
 
 	sent = g_new0(Sent, 1);
 	sent->body = g_strdup(lc_outbound_message_get_body(msg));
+	sent->html = g_strdup(lc_outbound_message_get_html_body(msg));
+	sent->room = g_strdup(lc_outbound_message_get_target_room(msg));
+	sent->failure = g_strdup(lc_outbound_message_get_failure(msg));
 	sent->index = lc_outbound_message_get_segment_index(msg);
 	sent->count = lc_outbound_message_get_segment_count(msg);
+	{
+		GPtrArray *mentions = lc_outbound_message_get_mentions(msg);
+		GPtrArray *files = lc_outbound_message_get_attachments(msg);
+
+		if (mentions != NULL)
+			sent->mentions = mentions->len;
+		if (files != NULL && files->len > 0)
+			sent->attachment = g_strdup(lc_attachment_get_filename(
+				g_ptr_array_index(files, 0)));
+	}
 	g_ptr_array_add(self->sent, sent);
 
 	/* Only the first send waits.  A later one must complete, or the
@@ -159,6 +187,35 @@ sink_connect_async(LcChannel *channel, GCancellable *cancellable,
 	                                   user_data);
 
 	g_task_return_boolean(task, TRUE);
+}
+
+static const gchar *
+sink_user_id(LcMatrixBackend *backend)
+{
+	(void)backend;
+	return "@bot:example";
+}
+
+static GPtrArray *
+sink_mentions(LcMatrixBackend *backend, const gchar *room_id,
+              const gchar *body)
+{
+	GPtrArray *ids = g_ptr_array_new_with_free_func(g_free);
+
+	(void)backend;
+	(void)room_id;
+
+	if (body != NULL && strstr(body, "@bob") != NULL)
+		g_ptr_array_add(ids, g_strdup("@bob:example"));
+
+	return ids;
+}
+
+static void
+test_sink_matrix_init(LcMatrixBackendInterface *iface)
+{
+	iface->get_user_id = sink_user_id;
+	iface->resolve_mentions_in_room = sink_mentions;
 }
 
 static void
@@ -224,13 +281,16 @@ write_script(const gchar *dir, const gchar *body)
 }
 
 static void
-fx_init(Fx *fx, const gchar *channel, const gchar *extra, const gchar *body)
+fx_init_ex(Fx *fx, const gchar *channel, const gchar *extra,
+           const gchar *session_extra, const gchar *prelude,
+           const gchar *body, PodEngine *engine)
 {
 	g_autofree gchar *config = NULL;
 
 	fx->dir = g_dir_make_tmp("lc-parts-XXXXXX", NULL);
 	fx->config_path = g_build_filename(fx->dir, "config.yaml", NULL);
 	config = g_strdup_printf(
+		"%s"
 		"agent:\n"
 		"  name: parts\n"
 		"  workspace: %s\n"
@@ -242,18 +302,28 @@ fx_init(Fx *fx, const gchar *channel, const gchar *extra, const gchar *body)
 		"session:\n"
 		"  persist_dir: %s/state\n"
 		"  command_allowed_users: [\"someone\"]\n"
+		"%s"
 		"channels:\n"
 		"  sink:\n"
 		"%s",
-		fx->dir, extra != NULL ? extra : "", fx->dir, channel);
+		prelude != NULL ? prelude : "",
+		fx->dir, extra != NULL ? extra : "", fx->dir,
+		session_extra != NULL ? session_extra : "",
+		channel);
 	g_assert_true(g_file_set_contents(fx->config_path, config, -1, NULL));
 	write_script(fx->dir, body);
 
 	fx->sink = g_object_new(TEST_TYPE_SINK_CHANNEL, NULL);
-	fx->app = lc_app_new_embedded(fx->config_path, NULL, NULL);
+	fx->app = lc_app_new_embedded(fx->config_path, NULL, engine);
 	g_assert_true(lc_app_start_embedded(fx->app, NULL));
 	g_assert_true(lc_channel_manager_register(
 		lc_app_get_channel_manager(fx->app), LC_CHANNEL(fx->sink)));
+}
+
+static void
+fx_init(Fx *fx, const gchar *channel, const gchar *extra, const gchar *body)
+{
+	fx_init_ex(fx, channel, extra, NULL, NULL, body, NULL);
 }
 
 static void
@@ -275,14 +345,26 @@ fx_clear(Fx *fx)
 }
 
 static void
-say(Fx *fx, const gchar *body)
+say_in(Fx *fx, const gchar *room, const gchar *body)
 {
 	LcInboundMessage *msg = lc_inbound_message_new(
-		"sink", "someone", "Someone", "room", NULL, body, 0);
+		"sink", "someone", "Someone", room, NULL, body, 0);
 
 	lc_inbound_message_set_message_id(msg, "m1");
 	g_signal_emit_by_name(fx->sink, "message-received", msg);
 	lc_inbound_message_free(msg);
+}
+
+static void
+say(Fx *fx, const gchar *body)
+{
+	say_in(fx, "room", body);
+}
+
+static Sent *
+sent_at(Fx *fx, guint i)
+{
+	return g_ptr_array_index(fx->sink->sent, i);
 }
 
 static const gchar *
@@ -291,6 +373,20 @@ sent_body(Fx *fx, guint i)
 	Sent *sent = g_ptr_array_index(fx->sink->sent, i);
 
 	return sent->body;
+}
+
+static guint
+count_body(Fx *fx, const gchar *body)
+{
+	guint i;
+	guint n = 0;
+
+	for (i = 0; i < fx->sink->sent->len; i++) {
+		if (g_strcmp0(sent_body(fx, i), body) == 0)
+			n++;
+	}
+
+	return n;
 }
 
 static gboolean
@@ -554,6 +650,7 @@ test_rerun_keeps_the_failed_run(void)
 }
 
 static gint filter_warns;
+static gint typing_overlap_warns;
 
 static void
 count_filter_warn(const gchar *log_domain, GLogLevelFlags flags,
@@ -563,6 +660,23 @@ count_filter_warn(const gchar *log_domain, GLogLevelFlags flags,
 
 	if (message != NULL && strstr(message, "reply filter is active") != NULL)
 		filter_warns++;
+
+	g_log_default_handler(log_domain, flags, message, NULL);
+}
+
+/* The previous turn's last part can still be queued.  Its typing
+ * indicator is still armed, and the next turn says so. */
+static void
+count_typing_overlap(const gchar *log_domain, GLogLevelFlags flags,
+                     const gchar *message, gpointer user_data)
+{
+	(void)user_data;
+
+	if (message != NULL &&
+	    strstr(message, "typing indicator from the previous turn") != NULL) {
+		typing_overlap_warns++;
+		return;
+	}
 
 	g_log_default_handler(log_domain, flags, message, NULL);
 }
@@ -774,6 +888,631 @@ test_config_values(void)
 	}
 }
 
+/* A: a later run's early part is not sent again with the final.
+ * The old lane joined every run's text and cut the final only when
+ * the body started with that join. */
+static void
+test_second_run_sends_its_part_once(void)
+{
+	Fx fx = { 0 };
+	g_autofree gchar *body = NULL;
+
+	fx_init(&fx, "    reply_parts: live\n", NULL, "true\n");
+	/*
+	 * The first run's whole reply has to be the artifact, which is
+	 * what starts the second run.  A real sentence in that reply is
+	 * kept and the run is not retried (session_response_text).  The
+	 * artifact is still a part that went out.  The second run is the
+	 * one the old lane repeated: it sends "two" before the final.
+	 */
+	body = g_strdup_printf(
+		"if printf '%%s' \"$prompt\" | grep -q "
+		"'Please answer that question directly'; then\n"
+		"%s"
+		"touch '%s/at2'\n"
+		"while [ ! -e '%s/go2' ]; do sleep 0.05; done\n"
+		"%s"
+		"exit 0\n"
+		"fi\n"
+		"%s"
+		"touch '%s/at'\n"
+		"while [ ! -e '%s/go' ]; do sleep 0.05; done\n"
+		"%s",
+		ASSIST_TOOL("two", "t2"),
+		fx.dir, fx.dir,
+		ASSIST("three") RESULT("three"),
+		ASSIST_TOOL("No response requested.", "t1"),
+		fx.dir, fx.dir,
+		RESULT("No response requested."));
+	write_script(fx.dir, body);
+	say(&fx, "hello");
+	PUMP_UNTIL(flagged(&fx, "at") && fx.sink->sent->len >= 1);
+	g_assert_cmpstr(sent_body(&fx, 0), ==, "No response requested.");
+	g_test_expect_message("LibreClaw", G_LOG_LEVEL_WARNING,
+	                      "*non-answer artifact*");
+	touch_go(&fx);
+	PUMP_UNTIL(flagged(&fx, "at2") && fx.sink->sent->len >= 2);
+	g_test_assert_expected_messages();
+	g_assert_cmpstr(sent_body(&fx, 1), ==, "two");
+	{
+		g_autofree gchar *path = g_build_filename(fx.dir, "go2", NULL);
+
+		g_assert_true(g_file_set_contents(path, "", -1, NULL));
+	}
+	PUMP_UNTIL(fx.sink->sent->len >= 3);
+	g_assert_cmpuint(fx.sink->sent->len, ==, 3);
+	g_assert_cmpuint(count_body(&fx, "No response requested."), ==, 1);
+	g_assert_cmpuint(count_body(&fx, "two"), ==, 1);
+	g_assert_cmpstr(sent_body(&fx, 2), ==, "three");
+	fx_clear(&fx);
+}
+
+/* A: an error while nothing is in flight used to leave the sent text
+ * in place, so the next turn repeated its first part. */
+static void
+test_error_does_not_prefix_the_next_turn(void)
+{
+	Fx fx = { 0 };
+	g_autofree gchar *body = NULL;
+	guint handler;
+	GLogLevelFlags old;
+
+	fx_init(&fx, "    reply_parts: live\n", NULL, "true\n");
+	body = g_strdup_printf(
+		"%s"
+		"touch '%s/at'\n"
+		"while [ ! -e '%s/go' ]; do sleep 0.05; done\n"
+		"echo 'API Error: Claude usage limit reached' >&2\n"
+		"exit 1\n",
+		ASSIST_TOOL("one", "t1"), fx.dir, fx.dir);
+	write_script(fx.dir, body);
+	say(&fx, "hello");
+	PUMP_UNTIL(flagged(&fx, "at") && fx.sink->sent->len >= 1);
+	g_assert_cmpstr(sent_body(&fx, 0), ==, "one");
+	filter_warns = 0;
+	handler = g_log_set_handler("LibreClaw",
+		G_LOG_LEVEL_WARNING | G_LOG_FLAG_FATAL | G_LOG_FLAG_RECURSION,
+		count_filter_warn, NULL);
+	old = g_log_set_always_fatal(G_LOG_FATAL_MASK);
+	touch_go(&fx);
+	PUMP_UNTIL(fx.sink->sent->len >= 2);
+	g_assert_true(g_str_has_prefix(sent_body(&fx, 1), "Error:"));
+	{
+		g_autofree gchar *next = g_strdup_printf(
+			"%s"
+			"%s",
+			ASSIST_TOOL("two", "t2"),
+			ASSIST("three") RESULT("three"));
+
+		write_script(fx.dir, next);
+	}
+	say(&fx, "again");
+	PUMP_UNTIL(fx.sink->sent->len >= 4);
+	g_log_set_always_fatal(old);
+	g_log_remove_handler("LibreClaw", handler);
+	g_assert_cmpuint(count_body(&fx, "two"), ==, 1);
+	g_assert_cmpuint(count_body(&fx, "one"), ==, 1);
+	g_assert_cmpstr(sent_body(&fx, 2), ==, "two");
+	g_assert_cmpstr(sent_body(&fx, 3), ==, "three");
+	fx_clear(&fx);
+}
+
+/* B: one session, two rooms.  A slow send in the first room must not
+ * take the second room's part, and !stop of the second must not drop
+ * the first room's last part. */
+static void
+test_two_rooms_keep_their_parts(void)
+{
+	Fx fx = { 0 };
+	g_autofree gchar *body = NULL;
+
+	fx_init_ex(&fx, "    reply_parts: live\n", NULL,
+	           "  routing_mode: agent\n", NULL, "true\n", NULL);
+	fx.sink->hold = TRUE;
+	body = g_strdup_printf(
+		"echo x >> '%s/runs'\n"
+		"n=$(grep -c '^x$' '%s/runs')\n"
+		"if [ \"$n\" = 1 ]; then\n"
+		"%s"
+		"touch '%s/ata'\n"
+		"while [ ! -e '%s/goa' ]; do sleep 0.05; done\n"
+		"%s"
+		"touch '%s/done-a'\n"
+		"exit 0\n"
+		"fi\n"
+		"%s"
+		"touch '%s/atb'\n"
+		"while [ ! -e '%s/gob' ]; do sleep 0.05; done\n"
+		"%s",
+		fx.dir, fx.dir,
+		ASSIST_TOOL("early-a", "t1"),
+		fx.dir, fx.dir,
+		ASSIST("final-a") RESULT("final-a"),
+		fx.dir,
+		ASSIST_TOOL("early-b", "t2"),
+		fx.dir, fx.dir,
+		ASSIST("final-b") RESULT("final-b"));
+	write_script(fx.dir, body);
+	say_in(&fx, "room-a", "hello");
+	PUMP_UNTIL(flagged(&fx, "ata") && fx.sink->sent->len >= 1);
+	g_assert_cmpstr(sent_at(&fx, 0)->room, ==, "room-a");
+	g_assert_cmpstr(sent_body(&fx, 0), ==, "early-a");
+	touch_go(&fx);
+	{
+		g_autofree gchar *path = g_build_filename(fx.dir, "goa", NULL);
+
+		g_assert_true(g_file_set_contents(path, "", -1, NULL));
+	}
+	PUMP_UNTIL(flagged(&fx, "done-a"));
+	g_assert_cmpuint(fx.sink->sent->len, ==, 1);
+	/*
+	 * The first turn's last part is still behind the slow send, so its
+	 * typing indicator is still armed.  Infos land before that warning,
+	 * so it is counted rather than expected as the next log line.
+	 */
+	{
+		guint handler;
+		GLogLevelFlags old;
+
+		typing_overlap_warns = 0;
+		handler = g_log_set_handler("LibreClaw",
+			G_LOG_LEVEL_WARNING | G_LOG_FLAG_FATAL |
+			G_LOG_FLAG_RECURSION,
+			count_typing_overlap, NULL);
+		old = g_log_set_always_fatal(G_LOG_FATAL_MASK);
+		say_in(&fx, "room-b", "hello");
+		PUMP_UNTIL(flagged(&fx, "atb"));
+		g_log_set_always_fatal(old);
+		g_log_remove_handler("LibreClaw", handler);
+		g_assert_cmpint(typing_overlap_warns, ==, 1);
+	}
+	g_assert_cmpuint(fx.sink->sent->len, ==, 1);
+	g_task_return_boolean(fx.sink->held, TRUE);
+	g_clear_object(&fx.sink->held);
+	PUMP_UNTIL(fx.sink->sent->len >= 3);
+	g_assert_cmpstr(sent_body(&fx, 1), ==, "final-a");
+	g_assert_cmpstr(sent_at(&fx, 1)->room, ==, "room-a");
+	g_assert_cmpstr(sent_body(&fx, 2), ==, "early-b");
+	g_assert_cmpstr(sent_at(&fx, 2)->room, ==, "room-b");
+	/* Let the second run finish.  Stopping the app under it cancels
+	 * the CLI, and that warning fails the test. */
+	{
+		g_autofree gchar *path = g_build_filename(fx.dir, "gob", NULL);
+
+		g_assert_true(g_file_set_contents(path, "", -1, NULL));
+	}
+	PUMP_UNTIL(fx.sink->sent->len >= 4);
+	g_assert_cmpstr(sent_body(&fx, 3), ==, "final-b");
+	g_assert_cmpstr(sent_at(&fx, 3)->room, ==, "room-b");
+	fx_clear(&fx);
+}
+
+static void
+test_stop_does_not_drop_the_other_turn(void)
+{
+	Fx fx = { 0 };
+	g_autofree gchar *body = NULL;
+	GLogLevelFlags old;
+
+	fx_init_ex(&fx, "    reply_parts: live\n", NULL,
+	           "  routing_mode: agent\n", NULL, "true\n", NULL);
+	fx.sink->hold = TRUE;
+	body = g_strdup_printf(
+		"echo x >> '%s/runs'\n"
+		"n=$(grep -c '^x$' '%s/runs')\n"
+		"if [ \"$n\" = 1 ]; then\n"
+		"%s"
+		"touch '%s/ata'\n"
+		"while [ ! -e '%s/goa' ]; do sleep 0.05; done\n"
+		"%s"
+		"touch '%s/done-a'\n"
+		"exit 0\n"
+		"fi\n"
+		"%s"
+		"touch '%s/atb'\n"
+		"while [ ! -e '%s/gob' ]; do sleep 0.05; done\n"
+		"%s",
+		fx.dir, fx.dir,
+		ASSIST_TOOL("early-a", "t1"),
+		fx.dir, fx.dir,
+		ASSIST("final-a") RESULT("final-a"),
+		fx.dir,
+		ASSIST_TOOL("early-b", "t2"),
+		fx.dir, fx.dir,
+		ASSIST("final-b") RESULT("final-b"));
+	write_script(fx.dir, body);
+	say_in(&fx, "room-a", "hello");
+	PUMP_UNTIL(flagged(&fx, "ata") && fx.sink->sent->len >= 1);
+	{
+		g_autofree gchar *path = g_build_filename(fx.dir, "goa", NULL);
+
+		g_assert_true(g_file_set_contents(path, "", -1, NULL));
+	}
+	PUMP_UNTIL(flagged(&fx, "done-a"));
+	{
+		guint handler;
+		GLogLevelFlags saved;
+
+		typing_overlap_warns = 0;
+		handler = g_log_set_handler("LibreClaw",
+			G_LOG_LEVEL_WARNING | G_LOG_FLAG_FATAL |
+			G_LOG_FLAG_RECURSION,
+			count_typing_overlap, NULL);
+		saved = g_log_set_always_fatal(G_LOG_FATAL_MASK);
+		say_in(&fx, "room-b", "hello");
+		PUMP_UNTIL(flagged(&fx, "atb"));
+		g_log_set_always_fatal(saved);
+		g_log_remove_handler("LibreClaw", handler);
+		g_assert_cmpint(typing_overlap_warns, ==, 1);
+	}
+	g_assert_cmpuint(fx.sink->sent->len, ==, 1);
+	old = g_log_set_always_fatal(G_LOG_FATAL_MASK);
+	say_in(&fx, "room-b", "!stop");
+	g_task_return_boolean(fx.sink->held, TRUE);
+	g_clear_object(&fx.sink->held);
+	PUMP_UNTIL(fx.sink->sent->len >= 2 && !fx.sink->typing);
+	g_log_set_always_fatal(old);
+	g_assert_cmpuint(count_body(&fx, "early-b"), ==, 0);
+	g_assert_cmpuint(count_body(&fx, "final-a"), ==, 1);
+	g_assert_cmpuint(count_body(&fx, "Stopped."), ==, 1);
+	{
+		guint i;
+
+		for (i = 0; i < fx.sink->sent->len; i++) {
+			if (g_strcmp0(sent_body(&fx, i), "final-a") == 0)
+				g_assert_cmpstr(sent_at(&fx, i)->room, ==,
+				                "room-a");
+			if (g_strcmp0(sent_body(&fx, i), "Stopped.") == 0)
+				g_assert_cmpstr(sent_at(&fx, i)->room, ==,
+				                "room-b");
+		}
+	}
+	fx_clear(&fx);
+}
+
+static void
+test_filter_plugin_sends_at_the_end(void)
+{
+	Fx fx = { 0 };
+	g_autofree gchar *body = NULL;
+	g_autofree gchar *dir = NULL;
+	g_autofree gchar *prelude = NULL;
+	guint handler;
+	GLogLevelFlags old;
+
+	dir = g_path_get_dirname(TEST_REPLY_PLUGIN);
+	prelude = g_strdup_printf(
+		"plugins:\n"
+		"  enabled: true\n"
+		"  dirs:\n"
+		"    - \"%s\"\n",
+		dir);
+	filter_warns = 0;
+	handler = g_log_set_handler("LibreClaw",
+		G_LOG_LEVEL_WARNING | G_LOG_FLAG_FATAL | G_LOG_FLAG_RECURSION,
+		count_filter_warn, NULL);
+	old = g_log_set_always_fatal(G_LOG_FATAL_MASK);
+	fx_init_ex(&fx, "    reply_parts: live\n", NULL, NULL, prelude,
+	           "true\n", NULL);
+	g_assert_cmpint(filter_warns, ==, 1);
+	body = wait_after_tool(fx.dir);
+	write_script(fx.dir, body);
+	say(&fx, "hello");
+	PUMP_UNTIL(flagged(&fx, "at"));
+	g_assert_cmpuint(fx.sink->sent->len, ==, 0);
+	touch_go(&fx);
+	PUMP_UNTIL(fx.sink->sent->len >= 1);
+	g_assert_cmpuint(fx.sink->sent->len, ==, 1);
+	g_assert_cmpstr(sent_body(&fx, 0), ==, "FILTERED");
+	g_assert_cmpint(filter_warns, ==, 1);
+	g_log_set_always_fatal(old);
+	g_log_remove_handler("LibreClaw", handler);
+	fx_clear(&fx);
+}
+
+/* block_message does not replace the body: the intercept context is
+ * set on the template module, and the instance the rule runs on never
+ * sees it.  That is podomation's, left as it is.  The rule still forces
+ * end, because the engine has the handler. */
+static void
+test_block_message_forces_end(void)
+{
+	Fx fx = { 0 };
+	g_autofree gchar *body = NULL;
+	guint handler;
+	GLogLevelFlags old;
+
+	filter_warns = 0;
+	handler = g_log_set_handler("LibreClaw",
+		G_LOG_LEVEL_WARNING | G_LOG_FLAG_FATAL | G_LOG_FLAG_RECURSION,
+		count_filter_warn, NULL);
+	old = g_log_set_always_fatal(G_LOG_FATAL_MASK);
+	fx_init(&fx, "    reply_parts: live\n",
+	        "podomation:\n"
+	        "  enabled: \"true\"\n"
+	        "  dsl: |\n"
+	        "    pod lc = lc_event->new();\n"
+	        "    lc->on_response => lc_event->block_message(\"no\");\n",
+	        "true\n");
+	g_assert_cmpint(filter_warns, ==, 1);
+	body = wait_after_tool(fx.dir);
+	write_script(fx.dir, body);
+	say(&fx, "hello");
+	PUMP_UNTIL(flagged(&fx, "at"));
+	g_assert_cmpuint(fx.sink->sent->len, ==, 0);
+	touch_go(&fx);
+	PUMP_UNTIL(fx.sink->sent->len >= 2);
+	g_assert_cmpuint(fx.sink->sent->len, ==, 2);
+	g_assert_cmpstr(sent_body(&fx, 0), ==, "Let me look.");
+	g_assert_cmpstr(sent_body(&fx, 1), ==, "Found it.");
+	g_assert_cmpint(filter_warns, ==, 1);
+	g_log_set_always_fatal(old);
+	g_log_remove_handler("LibreClaw", handler);
+	fx_clear(&fx);
+}
+
+/* on_message is not a reply filter.  live stays live, and nothing warns. */
+static void
+test_on_message_does_not_force_end(void)
+{
+	Fx fx = { 0 };
+	g_autofree gchar *body = NULL;
+	guint handler;
+	GLogLevelFlags old;
+
+	filter_warns = 0;
+	handler = g_log_set_handler("LibreClaw",
+		G_LOG_LEVEL_WARNING | G_LOG_FLAG_FATAL | G_LOG_FLAG_RECURSION,
+		count_filter_warn, NULL);
+	old = g_log_set_always_fatal(G_LOG_FATAL_MASK);
+	fx_init(&fx, "    reply_parts: live\n",
+	        "podomation:\n"
+	        "  enabled: \"true\"\n"
+	        "  dsl: |\n"
+	        "    pod lc = lc_event->new();\n"
+	        "    lc->on_message => lc_event->block_message(\"no\");\n",
+	        "true\n");
+	g_assert_cmpint(filter_warns, ==, 0);
+	body = wait_after_tool(fx.dir);
+	write_script(fx.dir, body);
+	say(&fx, "hello");
+	PUMP_UNTIL(fx.sink->sent->len >= 1);
+	g_assert_cmpstr(sent_body(&fx, 0), ==, "Let me look.");
+	/* The tool is still waiting.  Let the run end before the app
+	 * stops, or the cancel is a warning and the test dies on it. */
+	touch_go(&fx);
+	PUMP_UNTIL(fx.sink->sent->len >= 2);
+	g_assert_cmpstr(sent_body(&fx, 1), ==, "Found it.");
+	g_log_set_always_fatal(old);
+	g_log_remove_handler("LibreClaw", handler);
+	fx_clear(&fx);
+}
+
+/* A handler added on the host's engine after start is not in our DSL.
+ * The next turn still waits for the end.  No second warning. */
+static void
+test_shared_engine_handler_forces_end(void)
+{
+	Fx fx = { 0 };
+	g_autoptr(PodEngine) engine = NULL;
+	g_autofree gchar *body = NULL;
+	guint handler;
+	GLogLevelFlags old;
+
+	engine = pod_engine_new();
+	pod_engine_set_main_context(engine, g_main_context_default());
+	pod_config_set_handler_timeout_seconds(pod_engine_get_config(engine), 0);
+	g_assert_true(pod_engine_start_embedded(engine, NULL));
+	filter_warns = 0;
+	handler = g_log_set_handler("LibreClaw",
+		G_LOG_LEVEL_WARNING | G_LOG_FLAG_FATAL | G_LOG_FLAG_RECURSION,
+		count_filter_warn, NULL);
+	old = g_log_set_always_fatal(G_LOG_FATAL_MASK);
+	fx_init_ex(&fx, "    reply_parts: live\n", NULL, NULL,
+	           "podomation:\n"
+	           "  enabled: \"true\"\n",
+	           "true\n", engine);
+	g_assert_cmpint(filter_warns, ==, 0);
+	g_assert_true(pod_engine_parse_dsl(engine,
+		"pod host = lc_event->new();\n"
+		"host->on_response => lc_event->block_message(\"no\");\n",
+		NULL));
+	body = wait_after_tool(fx.dir);
+	write_script(fx.dir, body);
+	say(&fx, "hello");
+	PUMP_UNTIL(flagged(&fx, "at"));
+	g_assert_cmpuint(fx.sink->sent->len, ==, 0);
+	touch_go(&fx);
+	PUMP_UNTIL(fx.sink->sent->len >= 2);
+	g_assert_cmpstr(sent_body(&fx, 0), ==, "Let me look.");
+	g_assert_cmpstr(sent_body(&fx, 1), ==, "Found it.");
+	g_assert_cmpint(filter_warns, ==, 0);
+	g_log_set_always_fatal(old);
+	g_log_remove_handler("LibreClaw", handler);
+	/*
+	 * The app holds the last ref and drops it while its own objects
+	 * are still there.  Stopping the engine after the app is gone
+	 * finalizes the module against signals whose targets are freed.
+	 */
+	g_object_unref(g_steal_pointer(&engine));
+	fx_clear(&fx);
+}
+
+/* A filter loaded after a part went out holds the parts not yet sent. */
+static void
+test_filter_loaded_mid_turn_holds_the_rest(void)
+{
+	Fx fx = { 0 };
+	g_autofree gchar *body = NULL;
+	guint handler;
+	GLogLevelFlags old;
+
+	filter_warns = 0;
+	handler = g_log_set_handler("LibreClaw",
+		G_LOG_LEVEL_WARNING | G_LOG_FLAG_FATAL | G_LOG_FLAG_RECURSION,
+		count_filter_warn, NULL);
+	old = g_log_set_always_fatal(G_LOG_FATAL_MASK);
+	fx_init_ex(&fx, "    reply_parts: live\n", NULL, NULL,
+	           "plugins:\n"
+	           "  enabled: true\n"
+	           "  dirs:\n"
+	           "    - \"/this/directory/is/empty\"\n",
+	           "true\n", NULL);
+	g_assert_cmpint(filter_warns, ==, 0);
+	g_assert_nonnull(lc_app_get_plugin_manager(fx.app));
+	body = g_strdup_printf(
+		"%s"
+		"touch '%s/at'\n"
+		"while [ ! -e '%s/go' ]; do sleep 0.05; done\n"
+		"%s"
+		"touch '%s/at2'\n"
+		"while [ ! -e '%s/go2' ]; do sleep 0.05; done\n"
+		"%s",
+		ASSIST_TOOL("One.", "t1"),
+		fx.dir, fx.dir,
+		ASSIST_TOOL("Two.", "t2"),
+		fx.dir, fx.dir,
+		ASSIST("Three.") RESULT("Three."));
+	write_script(fx.dir, body);
+	say(&fx, "hello");
+	PUMP_UNTIL(flagged(&fx, "at") && fx.sink->sent->len >= 1);
+	g_assert_cmpstr(sent_body(&fx, 0), ==, "One.");
+	g_assert_true(lc_plugin_manager_load_file(
+		lc_app_get_plugin_manager(fx.app), TEST_REPLY_PLUGIN,
+		lc_app_get_config(fx.app)));
+	touch_go(&fx);
+	PUMP_UNTIL(flagged(&fx, "at2"));
+	g_assert_cmpuint(fx.sink->sent->len, ==, 1);
+	{
+		g_autofree gchar *path = g_build_filename(fx.dir, "go2", NULL);
+
+		g_assert_true(g_file_set_contents(path, "", -1, NULL));
+	}
+	PUMP_UNTIL(fx.sink->sent->len >= 2);
+	g_assert_cmpuint(fx.sink->sent->len, ==, 2);
+	g_assert_cmpstr(sent_body(&fx, 1), ==, "FILTERED");
+	g_assert_cmpuint(count_body(&fx, "Two."), ==, 0);
+	g_assert_cmpint(filter_warns, ==, 0);
+	g_log_set_always_fatal(old);
+	g_log_remove_handler("LibreClaw", handler);
+	fx_clear(&fx);
+}
+
+/* E: an early part carries the HTML the end-of-turn part would. */
+static void
+test_early_part_keeps_its_html(void)
+{
+	Fx fx = { 0 };
+	g_autofree gchar *body = NULL;
+
+	fx_init(&fx, "    reply_parts: live\n", NULL, "true\n");
+	body = script_wait(fx.dir,
+		ASSIST_TOOL("**bold**", "t1"),
+		ASSIST("See `code`.") RESULT("See `code`."));
+	write_script(fx.dir, body);
+	say(&fx, "hello");
+	PUMP_UNTIL(fx.sink->sent->len >= 1);
+	g_assert_cmpuint(sent_at(&fx, 0)->index, ==, 0);
+	g_assert_cmpuint(sent_at(&fx, 0)->count, ==, 0);
+	g_assert_nonnull(sent_at(&fx, 0)->html);
+	g_assert_nonnull(strstr(sent_at(&fx, 0)->html, "<strong>"));
+	touch_go(&fx);
+	PUMP_UNTIL(fx.sink->sent->len >= 2);
+	g_assert_nonnull(sent_at(&fx, 1)->html);
+	g_assert_nonnull(strstr(sent_at(&fx, 1)->html, "<code>"));
+	fx_clear(&fx);
+}
+
+/* F: the session goes away while the last part is still waiting.
+ * Typing ends on the channel, which outlives the app. */
+static void
+test_session_gone_stops_typing(void)
+{
+	Fx fx = { 0 };
+	g_autofree gchar *body = NULL;
+	GLogLevelFlags old;
+
+	fx_init(&fx, "    reply_parts: live\n", NULL, "true\n");
+	fx.sink->hold = TRUE;
+	body = g_strdup_printf(
+		"%s"
+		"touch '%s/at'\n"
+		"while [ ! -e '%s/go' ]; do sleep 0.05; done\n"
+		"%s"
+		"touch '%s/done'\n",
+		ASSIST_TOOL("Let me look.", "t1"),
+		fx.dir, fx.dir,
+		ASSIST("Found it.") RESULT("Found it."),
+		fx.dir);
+	write_script(fx.dir, body);
+	say(&fx, "hello");
+	PUMP_UNTIL(flagged(&fx, "at") && fx.sink->sent->len >= 1);
+	g_assert_true(fx.sink->typing);
+	g_assert_cmpuint(fx.sink->sent->len, ==, 1);
+	touch_go(&fx);
+	PUMP_UNTIL(flagged(&fx, "done"));
+	g_assert_cmpuint(fx.sink->sent->len, ==, 1);
+	g_assert_true(fx.sink->typing);
+	old = g_log_set_always_fatal(G_LOG_FATAL_MASK);
+	g_clear_object(&fx.app);
+	g_task_return_boolean(fx.sink->held, TRUE);
+	g_clear_object(&fx.sink->held);
+	while (g_main_context_pending(NULL))
+		g_main_context_iteration(NULL, FALSE);
+	g_log_set_always_fatal(old);
+	g_assert_false(fx.sink->typing);
+	g_clear_object(&fx.sink);
+	{
+		g_autofree gchar *cmd = g_strdup_printf("rm -rf '%s'", fx.dir);
+
+		g_assert_cmpint(system(cmd), ==, 0);
+	}
+	g_free(fx.config_path);
+	g_free(fx.dir);
+}
+
+static void
+mark_last(LcOutboundMessage *msg, gpointer data)
+{
+	LcAttachment *att;
+
+	(void)data;
+	att = lc_attachment_new(LC_ATTACHMENT_KIND_FILE, "note.txt",
+	                        "text/plain", NULL, "/tmp/note.txt", 4);
+	lc_outbound_message_add_attachment(msg, att);
+	lc_attachment_free(att);
+	lc_outbound_message_set_failure(msg, "boom");
+}
+
+/* G: the last message, and only that one, carries the mention,
+ * the attachment and the failure mark. */
+static void
+test_last_message_keeps_mention_attachment_failure(void)
+{
+	Fx fx = { 0 };
+	g_autofree gchar *body = NULL;
+
+	fx_init(&fx, "    reply_parts: live\n", NULL, "true\n");
+	body = script_wait(fx.dir,
+		ASSIST_TOOL("Let me look.", "t1"),
+		ASSIST("Found it. @bob") RESULT("Found it. @bob"));
+	write_script(fx.dir, body);
+	lc_session_test_set_outbound_hook(mark_last, NULL);
+	say(&fx, "hello");
+	PUMP_UNTIL(fx.sink->sent->len >= 1);
+	g_assert_cmpuint(sent_at(&fx, 0)->mentions, ==, 0);
+	g_assert_null(sent_at(&fx, 0)->attachment);
+	g_assert_null(sent_at(&fx, 0)->failure);
+	touch_go(&fx);
+	PUMP_UNTIL(fx.sink->sent->len >= 2);
+	lc_session_test_set_outbound_hook(NULL, NULL);
+	g_assert_cmpuint(fx.sink->sent->len, ==, 2);
+	g_assert_cmpuint(sent_at(&fx, 1)->mentions, ==, 1);
+	g_assert_cmpstr(sent_at(&fx, 1)->attachment, ==, "note.txt");
+	g_assert_nonnull(sent_at(&fx, 1)->failure);
+	fx_clear(&fx);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -810,6 +1549,31 @@ main(int argc, char **argv)
 	g_test_add_func("/reply-parts/failed-send-is-not-lost",
 	                test_failed_send_is_not_lost);
 	g_test_add_func("/reply-parts/config-values", test_config_values);
+	g_test_add_func("/reply-parts/second-run-sends-its-part-once",
+	                test_second_run_sends_its_part_once);
+	g_test_add_func("/reply-parts/error-does-not-prefix-the-next-turn",
+	                test_error_does_not_prefix_the_next_turn);
+	g_test_add_func("/reply-parts/two-rooms-keep-their-parts",
+	                test_two_rooms_keep_their_parts);
+	g_test_add_func("/reply-parts/stop-does-not-drop-the-other-turn",
+	                test_stop_does_not_drop_the_other_turn);
+	g_test_add_func("/reply-parts/filter-plugin-sends-at-the-end",
+	                test_filter_plugin_sends_at_the_end);
+	g_test_add_func("/reply-parts/block-message-forces-end",
+	                test_block_message_forces_end);
+	g_test_add_func("/reply-parts/on-message-does-not-force-end",
+	                test_on_message_does_not_force_end);
+	g_test_add_func("/reply-parts/shared-engine-handler-forces-end",
+	                test_shared_engine_handler_forces_end);
+	g_test_add_func("/reply-parts/filter-loaded-mid-turn-holds-the-rest",
+	                test_filter_loaded_mid_turn_holds_the_rest);
+	g_test_add_func("/reply-parts/early-part-keeps-its-html",
+	                test_early_part_keeps_its_html);
+	g_test_add_func("/reply-parts/session-gone-stops-typing",
+	                test_session_gone_stops_typing);
+	g_test_add_func(
+		"/reply-parts/last-message-keeps-mention-attachment-failure",
+		test_last_message_keeps_mention_attachment_failure);
 
 	return g_test_run();
 }
