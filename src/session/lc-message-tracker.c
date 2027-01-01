@@ -1197,9 +1197,8 @@ lc_message_tracker_mark_started(
 
     if (job->database == NULL && job->persist_dir == NULL) {
         track_job_free(job);
-        g_set_error_literal(error, LC_ERROR, LC_ERROR_CONFIG_INVALID,
-                            "No persist_dir configured");
-        return FALSE;
+        /* Nothing to write.  Refusing the mark would drop the turn. */
+        return TRUE;
     }
 
     /* Always wait, including when this caller owns a main context. */

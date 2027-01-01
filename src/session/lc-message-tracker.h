@@ -118,9 +118,11 @@ lc_message_tracker_add_tracked(
  * function returns. A message already marked started is left as it is.
  * An id that is not in the tracker, and a database that cannot record
  * the flag, return %TRUE and do not insert a row: the turn still runs,
- * and the flag stays unknown. A real write error returns %FALSE and
- * the flag is not set. The tracker's lock protects memory only and is
- * not held across the write.
+ * and the flag stays unknown. A tracker with no database and no
+ * persist directory returns %TRUE as well, and does not change the
+ * flag: there is nothing to write. A real write error returns %FALSE
+ * and the flag is not set. The tracker's lock protects memory only
+ * and is not held across the write.
  *
  * Returns: %TRUE if the turn may run. %FALSE only when a real write
  *   failed.

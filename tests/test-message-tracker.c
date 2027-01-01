@@ -1407,6 +1407,46 @@ test_tracker_mark_after_shutdown(void)
     g_rmdir(dir);
 }
 
+/*
+ * test_tracker_mark_no_backend:
+ *
+ * Nothing to write to: no database and no persist directory.  The
+ * turn still runs.  A save of that tracker is still an error, because
+ * a save is the write itself.
+ */
+static void
+test_tracker_mark_no_backend(void)
+{
+    g_autoptr(LcMessageTracker) tracker = NULL;
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *id = NULL;
+    gboolean marked;
+
+    tracker = lc_message_tracker_new(NULL);
+    id = g_strdup(lc_message_tracker_add(
+        tracker, "key-1", NULL, "local", NULL, "user", "nowhere"));
+    g_assert_nonnull(id);
+
+    marked = lc_message_tracker_mark_started(tracker, id, &error);
+    g_assert_no_error(error);
+    g_assert_true(marked);
+    g_assert_cmpint(lc_message_tracker_get_count(tracker), ==, 1);
+    {
+        GList *list;
+        const LcTrackedMessage *msg;
+
+        list = lc_message_tracker_list(tracker);
+        g_assert_nonnull(list);
+        msg = list->data;
+        g_assert_cmpint(lc_tracked_message_get_turn_started(msg), ==, 0);
+        g_list_free(list);
+    }
+
+    g_assert_false(lc_message_tracker_save(tracker, &error));
+    g_assert_nonnull(error);
+    g_assert_error(error, LC_ERROR, LC_ERROR_CONFIG_INVALID);
+}
+
 /* ========================================================================= */
 /* main                                                                      */
 /* ========================================================================= */
@@ -1482,6 +1522,8 @@ main(int argc, char *argv[])
                     test_tracker_closed_db_remove);
     g_test_add_func("/message-tracker/mark-after-shutdown",
                     test_tracker_mark_after_shutdown);
+    g_test_add_func("/message-tracker/mark-no-backend",
+                    test_tracker_mark_no_backend);
 
     return g_test_run();
 }
