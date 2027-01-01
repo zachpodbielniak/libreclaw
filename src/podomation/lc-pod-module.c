@@ -1215,3 +1215,12 @@ lc_pod_module_track_signal(LcPodModule *self,
 	g_ptr_array_add(self->signal_ids,
 	                signal_connection_new(instance, handler_id));
 }
+
+void
+lc_pod_module_disconnect_signals(LcPodModule *self)
+{
+	g_return_if_fail(LC_IS_POD_MODULE(self));
+
+	/* The array's free func disconnects each one */
+	g_ptr_array_set_size(self->signal_ids, 0);
+}

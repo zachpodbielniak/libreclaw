@@ -734,10 +734,16 @@ lc_podomation_stop(LcPodomation *self)
 
 	self->running = FALSE;
 
-	/* Deactivate the module (disconnects all tracked signals) —
-	 * always, regardless of engine ownership.  This is our module. */
-	if (self->module != NULL)
+	/*
+	 * Our module, whoever owns the engine.  The handlers first and by
+	 * name: on a shared engine the module was registered after start,
+	 * so it is not active and deactivate() leaves them connected, to
+	 * this object and to an app that may go before the engine does.
+	 */
+	if (self->module != NULL) {
+		lc_pod_module_disconnect_signals(self->module);
 		pod_module_deactivate(POD_MODULE(self->module));
+	}
 
 	/* Stop the engine — only if we own it.  A shared engine is the
 	 * host's responsibility to stop. */

@@ -43,4 +43,14 @@ void lc_pod_verdict_close(GVariant *event_data);
  */
 void lc_pod_verdict_set_log_interval(gint64 interval_us);
 
+/*
+ * lc_pod_module_disconnect_signals:
+ * @self: an #LcPodModule
+ *
+ * Drops every handler registered with lc_pod_module_track_signal().
+ * pod_module_deactivate() does that only for an active module, and a
+ * template registered after its engine started never is one.
+ */
+void lc_pod_module_disconnect_signals(LcPodModule *self);
+
 G_END_DECLS

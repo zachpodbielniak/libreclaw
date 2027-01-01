@@ -744,13 +744,9 @@ test_external_engine(void)
 
 	lc_podomation_stop(pod);
 	g_clear_object(&pod);
-	pod_engine_stop(engine);
-	/*
-	 * Before the app: on a shared engine stop() leaves the module
-	 * connected to the app signals, until the engine lets it go.
-	 */
-	g_clear_object(&engine);
 	fx_clear(&fx);
+	pod_engine_stop(engine);
+	g_clear_object(&engine);
 }
 
 /* A rewrite changes the words and nothing else about the sender. */
@@ -1098,13 +1094,58 @@ test_late_verdict(gconstpointer data)
 	g_log_set_always_fatal(fatal);
 	lc_podomation_stop(pod);
 	g_clear_object(&pod);
-	pod_engine_stop(engine);
-	/*
-	 * Before the app: on a shared engine stop() leaves the module
-	 * connected to the app signals, until the engine lets it go.
-	 */
-	g_clear_object(&engine);
 	fx_clear(&fx);
+	pod_engine_stop(engine);
+	g_clear_object(&engine);
+}
+
+/*
+ * On a shared engine the lc_event template is registered after start, so
+ * it is never activated and pod_module_deactivate() does nothing. stop()
+ * still has to drop the handlers it put on the app: they hold the
+ * LcPodomation, which is gone once the caller drops it, and the engine
+ * keeps the module until the engine itself goes.
+ */
+static void
+test_shared_stop_disconnects(void)
+{
+	Fx fx = { NULL, NULL, NULL, NULL };
+	g_autoptr(PodEngine) engine = pod_engine_new();
+	g_autoptr(LcConfig) config = lc_config_new();
+	g_autoptr(LcPodomation) pod = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *path = NULL;
+
+	fx_init(&fx, NULL);
+	path = g_build_filename(fx.dir, "shared.yaml", NULL);
+	g_assert_true(g_file_set_contents(path,
+		"podomation:\n"
+		"  enabled: \"true\"\n"
+		"  dsl: |\n"
+		"    pod lc = lc_event->new();\n"
+		"    lc->on_message => lc_event->block_message(\"no\");\n",
+		-1, NULL));
+	g_assert_true(lc_config_load_from_path(config, path, &error));
+	g_assert_no_error(error);
+	g_assert_true(pod_engine_start_embedded(engine, &error));
+	g_assert_no_error(error);
+
+	pod = lc_podomation_new_with_engine(config, engine);
+	lc_podomation_set_app(pod, fx.app);
+	g_assert_true(lc_podomation_start(pod, &error));
+	g_assert_no_error(error);
+	g_assert_false(pod_module_is_active(
+		POD_MODULE(lc_podomation_get_module(pod))));
+
+	lc_podomation_stop(pod);
+	g_clear_object(&pod);
+
+	/* The app goes while the engine still holds the module. The
+	 * handlers have to be gone already: disconnecting them here, from
+	 * the module's finalize, reads objects the app has freed. */
+	fx_clear(&fx);
+	pod_engine_stop(engine);
+	g_clear_object(&engine);
 }
 
 int
@@ -1143,6 +1184,8 @@ main(int argc, char *argv[])
 	g_test_add_func("/pod-verdict/block-wins-across-pods",
 	                test_block_wins_across_pods);
 	g_test_add_func("/pod-verdict/external-engine", test_external_engine);
+	g_test_add_func("/pod-verdict/shared-stop-disconnects",
+	                test_shared_stop_disconnects);
 	g_test_add_func("/pod-verdict/modify-keeps-inbound-fields",
 	                test_modify_keeps_inbound_fields);
 	g_test_add_func("/pod-verdict/modify-keeps-outbound-fields",
