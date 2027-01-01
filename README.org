@@ -242,6 +242,8 @@ make DEBUG=1 ASAN=1 test        # With AddressSanitizer
 make test-verbose               # Verbose output
 #+end_src
 
+=/message-tracker/postgres= runs the tracker against PostgreSQL when =LIBRECLAW_TEST_DB= is a libpq connection string. Unset, that test is skipped. The database is scratch: the test deletes every row of =messages=.
+
 ** Project Structure
 #+begin_example
 libreclaw/

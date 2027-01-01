@@ -2386,6 +2386,181 @@ test_tracker_resume_yaml(void)
     remove_temp_dir(dir);
 }
 
+static void
+pg_exec_ok(LcDatabase *db, const gchar *sql)
+{
+    g_autoptr(GError) error = NULL;
+
+    g_assert_true(lc_database_exec(db, sql, &error));
+    g_assert_no_error(error);
+}
+
+/**
+ * test_tracker_postgres:
+ *
+ * Migration, mark and save on a real PostgreSQL server.  Set
+ * LIBRECLAW_TEST_DB to a libpq connection string.  Unset, the test
+ * is skipped.  The database is scratch: every messages row is deleted.
+ */
+static void
+test_tracker_postgres(void)
+{
+    const gchar *cs;
+    GError *error = NULL;
+    LcPostgresDatabase *pg;
+    LcDatabase *db;
+    gboolean created;
+    gboolean ret;
+    g_autofree gchar *dir = NULL;
+    g_autofree gchar *yaml = NULL;
+    g_autofree gchar *id = NULL;
+    g_autofree gchar *stamp = NULL;
+    g_autoptr(LcMessageTracker) tracker = NULL;
+    LcMessageTracker *loaded = NULL;
+    const LcTrackedMessage *msg;
+    gint64 received;
+    gint64 now;
+
+    cs = g_getenv("LIBRECLAW_TEST_DB");
+    if (cs == NULL || cs[0] == '\0') {
+        g_test_skip("LIBRECLAW_TEST_DB not set");
+        return;
+    }
+
+    pg = lc_postgres_database_new();
+    db = LC_DATABASE(pg);
+    ret = lc_database_open(db, cs, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+    g_clear_error(&error);
+
+    /* An old messages table has no turn_facts.  The next open adds it. */
+    pg_exec_ok(db, "ALTER TABLE messages DROP COLUMN IF EXISTS turn_facts");
+    lc_database_close(db);
+    g_object_unref(pg);
+
+    pg = lc_postgres_database_new();
+    db = LC_DATABASE(pg);
+    ret = lc_database_open(db, cs, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+    g_clear_error(&error);
+    created = lc_database_was_created(db);
+
+    pg_exec_ok(db, "DELETE FROM messages");
+    pg_exec_ok(db,
+        "DELETE FROM metadata WHERE key = 'messages_yaml_migrated'");
+
+    tracker = lc_message_tracker_new(NULL);
+    lc_message_tracker_set_database(tracker, db);
+    id = lc_message_tracker_add_turn(
+        tracker, "matrix:!room:alice", "ai-sess", "matrix", "!room",
+        "alice", "hello from the room", TRUE,
+        FALSE, "mid-pg", "thr-pg", "task-pg",
+        "/sys/fs/cgroup/task", "/tmp/sess");
+    g_assert_nonnull(id);
+    ret = lc_message_tracker_mark_started(tracker, id, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+    g_clear_error(&error);
+
+    /* The older save does not name the fact columns, so they stay. */
+    ret = lc_database_save_message(
+        db, id, "matrix:!room:alice", "ai-sess", "matrix", "!room",
+        "alice", "hello from the room", 1, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+    g_clear_error(&error);
+
+    g_clear_object(&tracker);
+    loaded = reload_tracked(db);
+    msg = only_tracked(loaded);
+    g_assert_cmpint(lc_tracked_message_get_turn_facts(msg), ==, 1);
+    g_assert_cmpint(lc_tracked_message_get_relayed(msg), ==, 0);
+    g_assert_cmpint(lc_tracked_message_get_turn_started(msg), ==, 1);
+    g_assert_cmpstr(lc_tracked_message_get_message_id(msg), ==, "mid-pg");
+    g_assert_cmpstr(lc_tracked_message_get_thread_id(msg), ==, "thr-pg");
+    g_assert_cmpstr(lc_tracked_message_get_task_id(msg), ==, "task-pg");
+    g_assert_cmpstr(lc_tracked_message_get_task_cgroup(msg), ==,
+                    "/sys/fs/cgroup/task");
+    g_assert_cmpstr(lc_tracked_message_get_session_dir(msg), ==,
+                    "/tmp/sess");
+    received = lc_tracked_message_get_received_at(msg);
+    g_assert_cmpint(
+        lc_message_tracker_resume_disposition(msg, received, TRUE, TRUE),
+        ==, LC_RESUME_RUN);
+    lc_tracked_message_free((LcTrackedMessage *)msg);
+    g_object_unref(loaded);
+    loaded = NULL;
+
+    /* A row the old save wrote has no facts.  It asks, at any age. */
+    pg_exec_ok(db, "DELETE FROM messages");
+    now = g_get_real_time() / G_USEC_PER_SEC;
+    ret = lc_database_save_message(
+        db, "msg-old", "old", "sid", "matrix", "!room", "alice",
+        "old-preview", now, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+    g_clear_error(&error);
+    loaded = reload_tracked(db);
+    msg = only_tracked(loaded);
+    g_assert_cmpint(lc_tracked_message_get_turn_facts(msg), ==, -1);
+    g_assert_cmpint(lc_tracked_message_get_relayed(msg), ==, -1);
+    received = lc_tracked_message_get_received_at(msg);
+    g_assert_cmpint(
+        lc_message_tracker_resume_disposition(msg, received, TRUE, TRUE),
+        ==, LC_RESUME_ASK);
+    lc_tracked_message_free((LcTrackedMessage *)msg);
+    g_object_unref(loaded);
+
+    /*
+     * A database this open created imports the file once.  One that
+     * already had rows does not.  Either way the stamp blocks a second
+     * file, including an adopt that claims the database is new.
+     */
+    pg_exec_ok(db, "DELETE FROM messages");
+    dir = g_dir_make_tmp("lc-test-pg-XXXXXX", NULL);
+    g_assert_nonnull(dir);
+    yaml = g_build_filename(dir, "messages.yaml", NULL);
+    write_plant(dir, "from-yaml");
+    tracker = lc_message_tracker_new(dir);
+    ret = lc_message_tracker_adopt_yaml(tracker, db, created, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+    g_clear_error(&error);
+    if (created) {
+        g_autofree gchar *planted = NULL;
+
+        g_assert_cmpuint(lc_message_tracker_get_count(tracker), ==, 1);
+        planted = first_tracked_body(tracker);
+        g_assert_cmpstr(planted, ==, "from-yaml");
+        g_assert_false(g_file_test(yaml, G_FILE_TEST_EXISTS));
+    } else {
+        g_assert_cmpuint(lc_message_tracker_get_count(tracker), ==, 0);
+        g_assert_true(g_file_test(yaml, G_FILE_TEST_EXISTS));
+    }
+
+    g_clear_object(&tracker);
+    pg_exec_ok(db, "DELETE FROM messages");
+    write_plant(dir, "second-plant");
+    tracker = lc_message_tracker_new(dir);
+    ret = lc_message_tracker_adopt_yaml(tracker, db, TRUE, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+    g_clear_error(&error);
+    g_assert_cmpuint(lc_message_tracker_get_count(tracker), ==, 0);
+    g_assert_true(g_file_test(yaml, G_FILE_TEST_EXISTS));
+    stamp = lc_database_meta_get(db, "messages_yaml_migrated", &error);
+    g_assert_no_error(error);
+    g_assert_cmpstr(stamp, ==, "1");
+
+    pg_exec_ok(db, "DELETE FROM messages");
+    g_unlink(yaml);
+    g_rmdir(dir);
+    lc_database_close(db);
+    g_object_unref(pg);
+}
+
 /**
  * test_tracker_owned_copies:
  *
@@ -2506,6 +2681,8 @@ main(int argc, char *argv[])
                     test_tracker_resume_yaml);
     g_test_add_func("/message-tracker/owned-copies",
                     test_tracker_owned_copies);
+    g_test_add_func("/message-tracker/postgres",
+                    test_tracker_postgres);
     g_test_add_func("/message-tracker/mark-missing",
                     test_tracker_mark_missing);
     g_test_add_func("/message-tracker/mark-monotonic",
