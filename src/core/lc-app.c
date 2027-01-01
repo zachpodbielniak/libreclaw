@@ -9678,16 +9678,18 @@ process_msg_after_stt(SttCtx *ctx, gchar *transcript)
         == NULL) {
         g_object_set_data(G_OBJECT(session), "lc-app-typing-hooked",
                           GINT_TO_POINTER(1));
-        g_signal_connect(session, "turn-started",
-                         G_CALLBACK(on_session_turn_started), self);
-        g_signal_connect(session, "turn-step",
-                         G_CALLBACK(on_session_turn_step), self);
-        g_signal_connect(session, "reply-delta",
-                         G_CALLBACK(on_session_reply_delta), self);
-        g_signal_connect(session, "reply-part",
-                         G_CALLBACK(on_session_reply_part), self);
-        g_signal_connect(session, "message-steered",
-                         G_CALLBACK(on_session_message_steered), self);
+        /* A session may outlive the app for a moment: whoever drains its
+         * steps holds it, and would tell an app that is freed. */
+        g_signal_connect_object(session, "turn-started",
+                                G_CALLBACK(on_session_turn_started), self, 0);
+        g_signal_connect_object(session, "turn-step",
+                                G_CALLBACK(on_session_turn_step), self, 0);
+        g_signal_connect_object(session, "reply-delta",
+                                G_CALLBACK(on_session_reply_delta), self, 0);
+        g_signal_connect_object(session, "reply-part",
+                                G_CALLBACK(on_session_reply_part), self, 0);
+        g_signal_connect_object(session, "message-steered",
+                                G_CALLBACK(on_session_message_steered), self, 0);
     }
 
     /*
