@@ -192,7 +192,7 @@ lc_client_factory_apply_config(
  *
  * Returns: (transfer none) (array zero-terminated=1): the type names
  *
- * Since: 0.51.7
+ * Since: 0.51.8
  */
 const gchar *const *
 lc_client_factory_backend_types(void);
@@ -216,7 +216,7 @@ lc_client_factory_backend_types(void);
  *
  * Returns: %TRUE if the CLI may be given @dir
  *
- * Since: 0.51.7
+ * Since: 0.51.8
  */
 gboolean
 lc_client_factory_check_config_dir(
@@ -240,7 +240,7 @@ lc_client_factory_check_config_dir(
  * first ai.providers entry of that type that names one; a later entry
  * does not replace it.  Either may be absent.
  *
- * Since: 0.51.7
+ * Since: 0.51.8
  */
 void
 lc_client_factory_account_for(
@@ -270,7 +270,7 @@ lc_client_factory_account_for(
  *
  * Returns: %TRUE if @client can be run with these values
  *
- * Since: 0.51.7
+ * Since: 0.51.8
  */
 gboolean
 lc_client_factory_apply_accounts(
