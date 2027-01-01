@@ -44,6 +44,16 @@ void lc_pod_verdict_close(GVariant *event_data);
 void lc_pod_verdict_set_log_interval(gint64 interval_us);
 
 /*
+ * lc_pod_module_get_root:
+ * @self: an #LcPodModule
+ *
+ * Returns: (transfer none) (nullable): the template the pod's instance
+ *   @self was made from, or %NULL for a template.  On a shared engine
+ *   there may be one for each app
+ */
+LcPodModule *lc_pod_module_get_root(LcPodModule *self);
+
+/*
  * lc_pod_module_disconnect_signals:
  * @self: an #LcPodModule
  *

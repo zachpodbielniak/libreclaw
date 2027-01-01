@@ -1272,10 +1272,10 @@ test_block_message_forces_end(void)
 	fx_clear(&fx);
 }
 
-/* A rule on another event forces the end as well: which rules would run
- * on the response cannot be told from outside. */
+/* A rule on another event costs no live part (VENTURE #1144): only one on
+ * the response has to see the whole of it. */
 static void
-test_any_rule_forces_end(void)
+test_other_rule_keeps_live(void)
 {
 	Fx fx = { 0 };
 	g_autofree gchar *body = NULL;
@@ -1294,12 +1294,12 @@ test_any_rule_forces_end(void)
 	        "    pod lc = lc_event->new();\n"
 	        "    lc->on_message => lc_event->dump_providers();\n",
 	        "true\n");
-	g_assert_cmpint(filter_warns, ==, 1);
+	g_assert_cmpint(filter_warns, ==, 0);
 	body = wait_after_tool(fx.dir);
 	write_script(fx.dir, body);
 	say(&fx, "hello");
-	PUMP_UNTIL(flagged(&fx, "at"));
-	g_assert_cmpuint(fx.sink->sent->len, ==, 0);
+	PUMP_UNTIL(flagged(&fx, "at") && fx.sink->sent->len >= 1);
+	g_assert_cmpstr(sent_body(&fx, 0), ==, "Let me look.");
 	touch_go(&fx);
 	PUMP_UNTIL(fx.sink->sent->len >= 2);
 	g_assert_cmpstr(sent_body(&fx, 0), ==, "Let me look.");
@@ -2011,8 +2011,8 @@ main(int argc, char **argv)
 	                test_filter_plugin_sends_at_the_end);
 	g_test_add_func("/reply-parts/block-message-forces-end",
 	                test_block_message_forces_end);
-	g_test_add_func("/reply-parts/any-rule-forces-end",
-	                test_any_rule_forces_end);
+	g_test_add_func("/reply-parts/other-rule-keeps-live",
+	                test_other_rule_keeps_live);
 	g_test_add_func("/reply-parts/shared-engine-handler-forces-end",
 	                test_shared_engine_handler_forces_end);
 	g_test_add_func("/reply-parts/filter-loaded-mid-turn-holds-the-rest",

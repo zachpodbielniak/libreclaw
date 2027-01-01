@@ -1,0 +1,1385 @@
+/* SPDX-License-Identifier: AGPL-3.0-or-later
+ *
+ * test-pod-hold.c - a message waits for its podomation rules
+ *                   (VENTURE #1144)
+ *
+ * Copyright (C) 2026
+ *
+ * A real embedded app on a host's engine with a module of this test's:
+ * park->hold(TEXT) waits until the test answers it, as an http handler does
+ * for its far end; park->fail() fails; park->nest() waits in a main loop of
+ * its own.  The `claude` is a shell script that answers "re WORD" to a
+ * message that holds a word w-..., fails for w-error and writes each word to
+ * the file "turns".
+ */
+
+#include <libreclaw.h>
+#include "core/lc-app-private.h"
+#ifndef HOLD_BASE
+#include "podomation/lc-podomation-private.h"
+#endif
+
+#include <glib/gstdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define NOTICE "Your message was not processed: its filter did not finish."
+
+static gboolean
+on_time(gpointer user_data)
+{
+	*(gboolean *)user_data = TRUE;
+	return G_SOURCE_REMOVE;
+}
+
+/* Blocks in the loop between events; fails after twenty seconds. */
+#define PUMP_UNTIL(done) \
+	do { \
+		gboolean late_ = FALSE; \
+		guint guard_ = g_timeout_add_seconds(20, on_time, &late_); \
+		guint tick_ = g_timeout_add(20, on_tick, NULL); \
+		while (!(done) && !late_) \
+			g_main_context_iteration(NULL, TRUE); \
+		g_source_remove(tick_); \
+		if (!late_) \
+			g_source_remove(guard_); \
+		g_assert_true(done); \
+	} while (0)
+
+static guint ticks;
+static gint64 last_tick;
+static gint64 longest_gap;
+
+static gboolean
+on_tick(gpointer user_data)
+{
+	gint64 now = g_get_monotonic_time();
+
+	(void)user_data;
+	if (last_tick != 0)
+		longest_gap = MAX(longest_gap, now - last_tick);
+	last_tick = now;
+	ticks++;
+	return G_SOURCE_CONTINUE;
+}
+
+/* The loop for @ms, with a timer that has to go on ticking. */
+static void
+pump_for(guint ms)
+{
+	gboolean over = FALSE;
+	guint tick = g_timeout_add(10, on_tick, NULL);
+
+	ticks = 0;
+	last_tick = 0;
+	longest_gap = 0;
+	g_timeout_add(ms, on_time, &over);
+	while (!over)
+		g_main_context_iteration(NULL, TRUE);
+	g_source_remove(tick);
+}
+
+/* ── The module that waits ───────────────────────────────────────── */
+
+#define TEST_TYPE_PARK (test_park_get_type())
+G_DECLARE_FINAL_TYPE(TestPark, test_park, TEST, PARK, PodModule)
+
+struct _TestPark {
+	PodModule parent_instance;
+};
+
+typedef struct {
+	gchar      *text;
+	PodPending *pending;
+} Parked;
+
+static GPtrArray *parked;      /* Parked*: not answered yet, oldest first */
+static GPtrArray *notes;       /* what park->note() was given */
+static guint      cancelled;   /* waits that ended with CANCELLED */
+static gboolean   nest_go;
+static guint      nested;      /* park->nest() calls on the stack */
+static guint      deepest;
+
+static void
+parked_free(gpointer data)
+{
+	Parked *one = data;
+
+	if (one->pending != NULL)
+		pod_pending_complete(one->pending, NULL, NULL);
+	g_free(one->text);
+	g_free(one);
+}
+
+static gboolean
+park_handle_event(
+	PodEventHandler  *handler,
+	const gchar      *name,
+	GVariant         *event_data,
+	GVariant         *params,
+	GVariant        **result
+){
+	g_autoptr(GError) error = NULL;
+	const gchar *text = "";
+	PodPending *pending;
+	Parked *one;
+
+	(void)handler;
+	(void)event_data;
+	if (params != NULL && g_variant_is_of_type(params, G_VARIANT_TYPE_TUPLE)
+	    && g_variant_n_children(params) > 0)
+		g_variant_get_child(params, 0, "&s", &text);
+
+	if (strcmp(name, "fail") == 0)
+		return FALSE;
+	if (strcmp(name, "note") == 0) {
+		g_ptr_array_add(notes, g_strdup(text));
+		return TRUE;
+	}
+	if (strcmp(name, "nest") == 0) {
+		nested++;
+		deepest = MAX(deepest, nested);
+		while (!nest_go)
+			g_main_context_iteration(NULL, TRUE);
+		nested--;
+		return TRUE;
+	}
+
+	pending = pod_pending_begin(0);
+	g_assert_nonnull(pending);
+	one = g_new0(Parked, 1);
+	one->text = g_strdup(text);
+	one->pending = pod_pending_ref(pending);
+	g_ptr_array_add(parked, one);
+	if (pod_pending_wait(pending, result, &error))
+		return TRUE;
+	if (g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
+		cancelled++;
+	return FALSE;
+}
+
+static const gchar *const *
+park_get_supported_handlers(PodEventHandler *handler)
+{
+	static const gchar *const names[] = {
+		"hold", "fail", "note", "nest", NULL
+	};
+
+	(void)handler;
+	return names;
+}
+
+static void
+test_park_handler_iface_init(PodEventHandlerInterface *iface)
+{
+	iface->handle_event           = park_handle_event;
+	iface->get_supported_handlers = park_get_supported_handlers;
+}
+
+G_DEFINE_FINAL_TYPE_WITH_CODE(TestPark, test_park, POD_TYPE_MODULE,
+	G_IMPLEMENT_INTERFACE(POD_TYPE_EVENT_HANDLER,
+	                      test_park_handler_iface_init))
+
+static const gchar *
+park_get_name(PodModule *module)
+{
+	(void)module;
+	return "park";
+}
+
+static gboolean
+park_activate(PodModule *module)
+{
+	(void)module;
+	return TRUE;
+}
+
+static void
+test_park_class_init(TestParkClass *klass)
+{
+	POD_MODULE_CLASS(klass)->get_name = park_get_name;
+	POD_MODULE_CLASS(klass)->activate = park_activate;
+}
+
+static void
+test_park_init(TestPark *self)
+{
+	(void)self;
+}
+
+/* How many wait whose text holds @word. */
+static guint
+waiting(const gchar *word)
+{
+	guint n = 0;
+	guint i;
+
+	for (i = 0; i < parked->len; i++)
+		n += strstr(((Parked *)g_ptr_array_index(parked, i))->text,
+		            word) != NULL;
+	return n;
+}
+
+/* Answers the oldest that waits with @word, as a success or a failure. */
+static void
+answer(const gchar *word, gboolean ok)
+{
+	guint i;
+
+	for (i = 0; i < parked->len; i++) {
+		Parked *one = g_ptr_array_index(parked, i);
+
+		if (strstr(one->text, word) == NULL)
+			continue;
+		pod_pending_complete(g_steal_pointer(&one->pending), NULL,
+			ok ? NULL : g_error_new_literal(G_IO_ERROR,
+				G_IO_ERROR_FAILED, "the far end said no"));
+		g_ptr_array_remove_index(parked, i);
+		return;
+	}
+	g_error("nothing waits with '%s'", word);
+}
+
+/* ── The channel ─────────────────────────────────────────────────── */
+
+#define TEST_TYPE_SINK (test_sink_get_type())
+G_DECLARE_FINAL_TYPE(TestSink, test_sink, TEST, SINK, GObject)
+
+struct _TestSink {
+	GObject    parent_instance;
+	GPtrArray *sent;     /* "ROOM|THREAD|BODY" */
+	GPtrArray *failed;   /* each one's failure, "" for none */
+	gboolean   typing;   /* in room "r" */
+};
+
+static const gchar *
+sink_get_id(LcChannel *channel)
+{
+	(void)channel;
+	return "sink";
+}
+
+static gboolean
+sink_is_connected(LcChannel *channel)
+{
+	(void)channel;
+	return TRUE;
+}
+
+static void
+sink_send_message_async(
+	LcChannel          *channel,
+	LcOutboundMessage  *msg,
+	GCancellable       *cancellable,
+	GAsyncReadyCallback callback,
+	gpointer            user_data
+){
+	TestSink *self = TEST_SINK(channel);
+	g_autoptr(GTask) task = g_task_new(self, cancellable, callback,
+	                                   user_data);
+	const gchar *thread = lc_outbound_message_get_thread_id(msg);
+	const gchar *failure = lc_outbound_message_get_failure(msg);
+
+	g_ptr_array_add(self->sent, g_strdup_printf("%s|%s|%s",
+		lc_outbound_message_get_target_room(msg),
+		thread != NULL ? thread : "",
+		lc_outbound_message_get_body(msg)));
+	g_ptr_array_add(self->failed, g_strdup(failure != NULL ? failure : ""));
+	g_task_return_boolean(task, TRUE);
+}
+
+static void
+sink_set_typing(LcChannel *channel, const gchar *room_id, gboolean typing)
+{
+	if (g_strcmp0(room_id, "r") == 0)
+		TEST_SINK(channel)->typing = typing;
+}
+
+static gboolean
+sink_finish(LcChannel *channel, GAsyncResult *result, GError **error)
+{
+	(void)channel;
+	return g_task_propagate_boolean(G_TASK(result), error);
+}
+
+static void
+sink_connect_async(
+	LcChannel          *channel,
+	GCancellable       *cancellable,
+	GAsyncReadyCallback callback,
+	gpointer            user_data
+){
+	g_autoptr(GTask) task = g_task_new(channel, cancellable, callback,
+	                                   user_data);
+
+	g_task_return_boolean(task, TRUE);
+}
+
+static void
+test_sink_iface_init(LcChannelInterface *iface)
+{
+	iface->get_id              = sink_get_id;
+	iface->get_display_name    = sink_get_id;
+	iface->is_connected        = sink_is_connected;
+	iface->connect_async       = sink_connect_async;
+	iface->connect_finish      = sink_finish;
+	iface->disconnect_async    = sink_connect_async;
+	iface->disconnect_finish   = sink_finish;
+	iface->send_message_async  = sink_send_message_async;
+	iface->send_message_finish = sink_finish;
+	iface->set_typing          = sink_set_typing;
+}
+
+G_DEFINE_FINAL_TYPE_WITH_CODE(TestSink, test_sink, G_TYPE_OBJECT,
+	G_IMPLEMENT_INTERFACE(LC_TYPE_CHANNEL, test_sink_iface_init))
+
+static void
+test_sink_finalize(GObject *object)
+{
+	g_ptr_array_unref(TEST_SINK(object)->sent);
+	g_ptr_array_unref(TEST_SINK(object)->failed);
+	G_OBJECT_CLASS(test_sink_parent_class)->finalize(object);
+}
+
+static void
+test_sink_class_init(TestSinkClass *klass)
+{
+	G_OBJECT_CLASS(klass)->finalize = test_sink_finalize;
+}
+
+static void
+test_sink_init(TestSink *self)
+{
+	self->sent = g_ptr_array_new_with_free_func(g_free);
+	self->failed = g_ptr_array_new_with_free_func(g_free);
+}
+
+/* ── The app ─────────────────────────────────────────────────────── */
+
+typedef struct {
+	gchar     *dir;
+	gchar     *config_path;
+	PodEngine *engine;
+	LcApp     *app;
+	TestSink  *sink;
+} Fx;
+
+/*
+ * @settings: lines for podomation.message_rules, or NULL
+ * @rules: the DSL; a line for each
+ * @extra: more of the file, or NULL
+ */
+static void
+write_config(
+	Fx          *fx,
+	const gchar *settings,
+	const gchar *rules,
+	const gchar *extra
+){
+	g_auto(GStrv) lines = g_strsplit(rules, "\n", -1);
+	g_autofree gchar *dsl = g_strjoinv("\n    ", lines);
+	g_autofree gchar *config = g_strdup_printf(
+		"agent:\n"
+		"  name: hold\n"
+		"  workspace: %s\n"
+		"ai:\n"
+		"  provider: claude-code\n"
+		"  model: opus\n"
+		"  steer: false\n"
+		"session:\n"
+		"  persist_dir: %s/state\n"
+		"  command_allowed_users: [\"someone\"]\n"
+		"channels:\n"
+		"  sink:\n"
+		"    track_messages: \"true\"\n"
+		"podomation:\n"
+		"  enabled: \"true\"\n"
+		"%s%s"
+		"  dsl: |\n"
+		"    pod lc = lc_event->new();\n"
+		"    %s\n"
+		"%s",
+		fx->dir, fx->dir,
+		settings != NULL ? "  message_rules:\n" : "",
+		settings != NULL ? settings : "", dsl,
+		extra != NULL ? extra : "");
+
+	g_assert_true(g_file_set_contents(fx->config_path, config, -1, NULL));
+}
+
+/* A new host engine, and the app on it, over what the last one left. */
+static void
+fx_start(Fx *fx)
+{
+	g_autoptr(GError) error = NULL;
+
+	fx->engine = pod_engine_new();
+	pod_engine_set_main_context(fx->engine, g_main_context_default());
+	pod_config_set_handler_timeout_seconds(
+		pod_engine_get_config(fx->engine), 0);
+	g_assert_true(pod_module_manager_register(
+		pod_engine_get_module_manager(fx->engine),
+		g_object_new(TEST_TYPE_PARK, NULL)));
+	g_assert_true(pod_engine_start_embedded(fx->engine, &error));
+	g_assert_no_error(error);
+
+	fx->sink = g_object_new(TEST_TYPE_SINK, NULL);
+	fx->app = lc_app_new_embedded(fx->config_path, NULL, fx->engine);
+	g_assert_true(lc_app_start_embedded(fx->app, &error));
+	g_assert_no_error(error);
+	g_assert_true(lc_channel_manager_register(
+		lc_app_get_channel_manager(fx->app), LC_CHANNEL(fx->sink)));
+}
+
+static void
+fx_stop(Fx *fx)
+{
+	if (fx->app != NULL) {
+		lc_app_stop_embedded(fx->app);
+		if (lc_app_get_channel_manager(fx->app) != NULL)
+			lc_channel_manager_unregister(
+				lc_app_get_channel_manager(fx->app), "sink");
+		g_clear_object(&fx->app);
+	}
+	g_clear_object(&fx->sink);
+	pod_engine_stop(fx->engine);
+	g_clear_object(&fx->engine);
+}
+
+static void
+fx_init_ex(
+	Fx          *fx,
+	const gchar *settings,
+	const gchar *rules,
+	const gchar *extra
+){
+	g_autofree gchar *path = NULL;
+	g_autofree gchar *script = NULL;
+
+	parked = g_ptr_array_new_with_free_func(parked_free);
+	notes = g_ptr_array_new_with_free_func(g_free);
+	cancelled = 0;
+	nest_go = FALSE;
+	nested = 0;
+	deepest = 0;
+
+	fx->dir = g_dir_make_tmp("lc-hold-XXXXXX", NULL);
+	fx->config_path = g_build_filename(fx->dir, "config.yaml", NULL);
+	path = g_build_filename(fx->dir, "claude", NULL);
+	script = g_strdup_printf(
+		"#!/bin/sh\n"
+		"prompt=$(cat)\n"
+		"word=$(printf '%%s' \"$prompt\" | grep -o 'w-[a-z0-9-]*' "
+		"| tail -1)\n"
+		"echo \"$word\" >> '%s/turns'\n"
+		"case \"$word\" in w-error*) echo broken >&2; exit 1 ;; esac\n"
+		"printf '{\"type\":\"result\",\"subtype\":\"success\","
+		"\"is_error\":false,\"stop_reason\":\"end_turn\","
+		"\"result\":\"re %%s\",\"session_id\":\"sid\","
+		"\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}\\n' "
+		"\"$word\"\n", fx->dir);
+	g_assert_true(g_file_set_contents(path, script, -1, NULL));
+	g_assert_cmpint(g_chmod(path, 0700), ==, 0);
+	g_setenv("CLAUDE_CODE_PATH", path, TRUE);
+
+	write_config(fx, settings, rules, extra);
+	fx_start(fx);
+}
+
+static void
+fx_init(Fx *fx, const gchar *settings, const gchar *rules)
+{
+	fx_init_ex(fx, settings, rules, NULL);
+}
+
+static void
+fx_clear(Fx *fx)
+{
+	g_autofree gchar *cmd = g_strdup_printf("rm -rf '%s'", fx->dir);
+
+	if (fx->engine != NULL)
+		fx_stop(fx);
+	g_assert_cmpint(system(cmd), ==, 0);
+	g_free(fx->config_path);
+	g_free(fx->dir);
+	g_clear_pointer(&parked, g_ptr_array_unref);
+	g_clear_pointer(&notes, g_ptr_array_unref);
+}
+
+static void
+say(Fx *fx, const gchar *room, const gchar *body)
+{
+	LcInboundMessage *msg = lc_inbound_message_new(
+		"sink", "someone", "Someone", room, "th", body, 0);
+
+	g_signal_emit_by_name(fx->sink, "message-received", msg);
+	lc_inbound_message_free(msg);
+}
+
+/* The words the CLI was given, in order: "w-one w-two ". */
+static gchar *
+turns(Fx *fx)
+{
+	g_autofree gchar *path = g_build_filename(fx->dir, "turns", NULL);
+	gchar *text = NULL;
+
+	if (!g_file_get_contents(path, &text, NULL, NULL))
+		return g_strdup("");
+	return g_strdelimit(text, "\n", ' ');
+}
+
+static void
+assert_turns(Fx *fx, const gchar *expected)
+{
+	g_autofree gchar *got = turns(fx);
+
+	g_assert_cmpstr(got, ==, expected);
+}
+
+static const gchar *
+sent(Fx *fx, guint i)
+{
+	g_assert_cmpuint(fx->sink->sent->len, >, i);
+	return g_ptr_array_index(fx->sink->sent, i);
+}
+
+static guint
+count_sent(Fx *fx, const gchar *text)
+{
+	guint n = 0;
+	guint i;
+
+	for (i = 0; i < fx->sink->sent->len; i++)
+		n += strstr(g_ptr_array_index(fx->sink->sent, i), text) != NULL;
+	return n;
+}
+
+static guint
+rows(Fx *fx)
+{
+	return (guint)lc_message_tracker_get_count(
+		lc_app_peek_message_tracker(fx->app));
+}
+
+#define HOLD_IN   "lc->on_message where event->body =~ \"hold\"\n" \
+                  "    => park->hold(\"{event->body}\")"
+#define BLOCK     " | lc_event->block_message(\"no\");\n"
+#define MODIFY    " | lc_event->modify_message(\"now w-changed\");\n"
+#define SHORT     "    deadline_seconds: 1\n"
+#define PASSES    "    on_unfiltered: pass\n"
+
+/* ── A message ───────────────────────────────────────────────────── */
+
+/* No turn while the rule waits, and the loop goes on; then its verdict. */
+static void
+test_message_blocked_after_a_wait(void)
+{
+	Fx fx = { 0 };
+
+	fx_init(&fx, NULL, HOLD_IN BLOCK);
+	say(&fx, "r", "w-hold");
+	PUMP_UNTIL(waiting("w-hold") == 1);
+	pump_for(400);
+	g_assert_cmpuint(ticks, >=, 20);
+	g_assert_cmpint(longest_gap, <, 200 * 1000);
+	assert_turns(&fx, "");
+
+	answer("w-hold", TRUE);
+	pump_for(300);
+	assert_turns(&fx, "");
+	g_assert_cmpuint(fx.sink->sent->len, ==, 0);
+
+	/* The session is free for the next one. */
+	say(&fx, "r", "w-next");
+	PUMP_UNTIL(count_sent(&fx, "re w-next") == 1);
+	fx_clear(&fx);
+}
+
+static void
+test_message_changed_after_a_wait(void)
+{
+	Fx fx = { 0 };
+
+	fx_init(&fx, NULL, HOLD_IN MODIFY);
+	say(&fx, "r", "w-hold");
+	PUMP_UNTIL(waiting("w-hold") == 1);
+	answer("w-hold", TRUE);
+	PUMP_UNTIL(fx.sink->sent->len == 1);
+	g_assert_cmpstr(sent(&fx, 0), ==, "r|th|re w-changed");
+	assert_turns(&fx, "w-changed ");
+	fx_clear(&fx);
+}
+
+/*
+ * Rules start as messages come, and messages of one session go on in that
+ * order, also one that had nothing to wait for.  Another session's do not
+ * wait for them.
+ */
+static void
+test_message_order(void)
+{
+	Fx fx = { 0 };
+
+	fx_init(&fx, NULL,
+	        "lc->on_message => park->note(\"{event->body}\");\n"
+	        HOLD_IN ";\n");
+	say(&fx, "r", "w-hold-1");
+	say(&fx, "r", "w-hold-2");
+	say(&fx, "r", "w-plain");
+	say(&fx, "other", "w-other");
+	PUMP_UNTIL(waiting("w-hold") == 2);
+	g_assert_cmpuint(notes->len, ==, 4);
+	g_assert_cmpstr(g_ptr_array_index(notes, 0), ==, "w-hold-1");
+	g_assert_cmpstr(g_ptr_array_index(notes, 1), ==, "w-hold-2");
+	g_assert_cmpstr(g_ptr_array_index(notes, 2), ==, "w-plain");
+
+	PUMP_UNTIL(count_sent(&fx, "re w-other") == 1);
+	pump_for(200);
+	assert_turns(&fx, "w-other ");
+
+	answer("w-hold-2", TRUE);
+	pump_for(200);
+	assert_turns(&fx, "w-other ");
+	answer("w-hold-1", TRUE);
+	PUMP_UNTIL(fx.sink->sent->len == 4);
+	assert_turns(&fx, "w-other w-hold-1 w-hold-2 w-plain ");
+	fx_clear(&fx);
+}
+
+/* ── Every outcome, both settings ────────────────────────────────── */
+
+typedef enum {
+	END_RAN,
+	END_FAILED,
+	END_FAR_END_FAILED,
+	END_DEADLINE,
+	END_STOPPED_BEFORE,
+	END_STOPPED_MEANWHILE,
+	END_ONE_POD_LATE,
+	END_BLOCK_THEN_LATE,
+	N_ENDS
+} End;
+
+static const gchar *const end_names[N_ENDS] = {
+	"ran", "failed", "far-end-failed", "deadline", "engine-stopped",
+	"engine-stopped-meanwhile", "one-pod-late", "block-then-late"
+};
+
+#define CASE_PASS (1 << 9)
+
+static void
+test_outcome(gconstpointer data)
+{
+	gint what = GPOINTER_TO_INT(data);
+	End end = what & 0xff;
+	gboolean pass = (what & CASE_PASS) != 0;
+	const gchar *on = "on_message";
+	g_autofree gchar *rules = NULL;
+	Fx fx = { 0 };
+	gboolean goes = end == END_RAN || (pass && end != END_BLOCK_THEN_LATE);
+
+	switch (end) {
+	case END_FAILED:
+		rules = g_strdup_printf("lc->%s => park->fail();\n", on);
+		break;
+	case END_STOPPED_BEFORE:
+		rules = g_strdup_printf("lc->%s => park->note(\"x\");\n", on);
+		break;
+	case END_ONE_POD_LATE:
+		rules = g_strdup_printf(
+			"lc->%s => park->hold(\"in time\");\n"
+			"pod two = lc_event->new();\n"
+			"two->%s => park->hold(\"late\");\n", on, on);
+		break;
+	case END_BLOCK_THEN_LATE:
+		rules = g_strdup_printf(
+			"lc->%s => park->hold(\"late\");\n"
+			"pod two = lc_event->new();\n"
+			"two->%s => lc_event->block_message(\"no\");\n", on, on);
+		break;
+	default:
+		rules = g_strdup_printf("lc->%s => park->hold(\"x\");\n", on);
+		break;
+	}
+	fx_init(&fx, pass ? SHORT PASSES : SHORT, rules);
+
+	if (end == END_STOPPED_BEFORE)
+		pod_engine_stop(fx.engine);
+	say(&fx, "r", "w-a");
+	if (end == END_RAN || end == END_FAR_END_FAILED) {
+		PUMP_UNTIL(waiting("x") == 1);
+		answer("x", end == END_RAN);
+	}
+	if (end == END_STOPPED_MEANWHILE) {
+		PUMP_UNTIL(waiting("x") == 1);
+		pod_engine_stop(fx.engine);
+	}
+	if (end == END_ONE_POD_LATE) {
+		PUMP_UNTIL(waiting("late") == 1 && waiting("in time") == 1);
+		answer("in time", TRUE);
+	}
+
+	if (end == END_BLOCK_THEN_LATE) {
+		/* A block that was recorded holds, and nobody is told. */
+		PUMP_UNTIL(waiting("late") == 1);
+		pump_for(1500);
+		g_assert_cmpuint(cancelled, ==, 1);
+		g_assert_cmpuint(fx.sink->sent->len, ==, 0);
+		assert_turns(&fx, "");
+	} else {
+		PUMP_UNTIL(fx.sink->sent->len == 1);
+		pump_for(100);
+		g_assert_cmpuint(fx.sink->sent->len, ==, 1);
+		g_assert_cmpstr(sent(&fx, 0), ==, goes ? "r|th|re w-a"
+			: "r|th|" NOTICE);
+		assert_turns(&fx, goes ? "w-a " : "");
+		/* One of ours is no answer. */
+		g_assert_cmpint(*(gchar *)g_ptr_array_index(fx.sink->failed, 0)
+			== '\0', ==, goes);
+	}
+	PUMP_UNTIL(!fx.sink->typing);
+	g_assert_cmpuint(rows(&fx), ==, 0);
+	fx_clear(&fx);
+}
+
+/* ── The notice ──────────────────────────────────────────────────── */
+
+/*
+ * Once a minute for a room, whatever number there is, and never what the
+ * message said.  No rule sees it or hears that it was delivered.
+ */
+static void
+test_notice(void)
+{
+	Fx fx = { 0 };
+	guint i;
+
+	fx_init(&fx, NULL,
+	        "lc->on_message => park->fail();\n"
+	        "pod see = lc_event->new();\n"
+	        "see->on_response => park->note(\"response\");\n"
+	        "see->on_message_* => park->note(\"delivered\");\n");
+	for (i = 0; i < 4; i++)
+		say(&fx, "r", "w-secret");
+	say(&fx, "other", "w-secret");
+	PUMP_UNTIL(fx.sink->sent->len == 2);
+	pump_for(300);
+	g_assert_cmpuint(fx.sink->sent->len, ==, 2);
+	g_assert_cmpuint(count_sent(&fx, NOTICE), ==, 2);
+	g_assert_cmpuint(count_sent(&fx, "secret"), ==, 0);
+	g_assert_cmpstr(sent(&fx, 0), ==, "r|th|" NOTICE);
+	g_assert_cmpstr(sent(&fx, 1), ==, "other|th|" NOTICE);
+	g_assert_cmpuint(notes->len, ==, 0);
+	fx_clear(&fx);
+}
+
+/* ── !stop ───────────────────────────────────────────────────────── */
+
+/* Never held itself; what was held is gone, whatever its rules say then. */
+static void
+test_stop_drops_held_messages(void)
+{
+	Fx fx = { 0 };
+
+	fx_init(&fx, NULL, HOLD_IN ";\n");
+	say(&fx, "other", "w-hold-other");
+	say(&fx, "r", "w-hold");
+	say(&fx, "r", "w-behind");
+	PUMP_UNTIL(waiting("w-hold") == 2);
+	say(&fx, "r", "!stop");
+	PUMP_UNTIL(fx.sink->sent->len == 1);
+	g_assert_cmpstr(sent(&fx, 0), ==, "r|th|Stopped.");
+	g_assert_cmpuint(cancelled, ==, 1);
+	pump_for(300);
+	assert_turns(&fx, "");
+
+	say(&fx, "r", "!stop");
+	PUMP_UNTIL(fx.sink->sent->len == 2);
+	g_assert_cmpstr(sent(&fx, 1), ==, "r|th|No active task to stop.");
+
+	/* Another session's is still there. */
+	answer("w-hold-other", TRUE);
+	PUMP_UNTIL(count_sent(&fx, "re w-hold-other") == 1);
+	fx_clear(&fx);
+}
+
+/* ── A handler that waits in a loop, as with a handler timeout ───── */
+
+typedef struct {
+	Fx       *fx;
+	gboolean  stop;
+} More;
+
+/* From the loop in there: three more, and a stop. */
+static gboolean
+on_more(gpointer user_data)
+{
+	More *more = user_data;
+
+	say(more->fx, "r", "w-1");
+	say(more->fx, "r", "w-2");
+	say(more->fx, "r", "w-3");
+	if (more->stop)
+		say(more->fx, "r", "!stop");
+	return G_SOURCE_REMOVE;
+}
+
+/*
+ * What comes while the engine is waited for is not filtered on top of that,
+ * and !stop takes away the message whose rule is underneath.
+ */
+static void
+test_loop_in_the_engine(gconstpointer data)
+{
+	gboolean stop = GPOINTER_TO_INT(data);
+	Fx fx = { 0 };
+	More more;
+	guint i;
+
+	fx_init(&fx, NULL,
+	        "lc->on_message where event->body =~ \"w-\"\n"
+	        "    => park->nest();\n");
+	more.fx = &fx;
+	more.stop = stop;
+	g_timeout_add(100, on_more, &more);
+	g_timeout_add(300, on_time, &nest_go);
+	say(&fx, "r", "w-0");
+	g_assert_true(nest_go);
+	g_assert_cmpuint(deepest, ==, 1);
+	if (stop) {
+		PUMP_UNTIL(count_sent(&fx, "Stopped.") == 1);
+		pump_for(300);
+		assert_turns(&fx, "");
+	} else {
+		PUMP_UNTIL(count_sent(&fx, "re w-") == 4);
+		for (i = 0; i < 4; i++) {
+			g_autofree gchar *word = g_strdup_printf(
+				"r|th|re w-%u", i);
+
+			g_assert_cmpstr(sent(&fx, i), ==, word);
+		}
+	}
+	g_assert_cmpuint(deepest, ==, 1);
+	fx_clear(&fx);
+}
+
+/* ── A host's engine ─────────────────────────────────────────────── */
+
+/* A rule of the host's that calls lc_event once the app is gone. */
+static void
+test_host_rule_after_the_app(void)
+{
+	Fx fx = { 0 };
+	PodModule *module;
+	g_autoptr(GVariant) none = g_variant_ref_sink(
+		g_variant_new_tuple(NULL, 0));
+	GVariant *result = NULL;
+	guint i;
+
+	fx_init(&fx, NULL, HOLD_IN ";\n");
+	module = NULL;
+	for (i = 0; i < pod_engine_get_pods(fx.engine)->len; i++)
+		module = pod_pod_get_source(g_ptr_array_index(
+			pod_engine_get_pods(fx.engine), i));
+	g_assert_true(LC_IS_POD_MODULE(module));
+	g_object_ref(module);
+	say(&fx, "r", "w-hold");
+	PUMP_UNTIL(waiting("w-hold") == 1);
+	lc_app_stop_embedded(fx.app);
+	lc_channel_manager_unregister(lc_app_get_channel_manager(fx.app),
+	                              "sink");
+	g_clear_object(&fx.app);
+
+	g_assert_false(pod_event_handler_handle_event(
+		POD_EVENT_HANDLER(module), LC_POD_HANDLER_DUMP_SESSIONS, NULL,
+		none, &result));
+	g_assert_null(result);
+	g_object_unref(module);
+	fx_clear(&fx);
+}
+
+/*
+ * A host that reads its configuration again puts its rules in the place of
+ * all there are, and ours go: a message is not let through for that.  The
+ * instances it frees are not called any more.
+ */
+static void
+test_host_reload(void)
+{
+	Fx fx = { 0 };
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *path = NULL;
+
+	fx_init(&fx, NULL,
+	        "lc->on_message where event->body =~ \"bad\"\n"
+	        "    => lc_event->block_message(\"no\");\n");
+	path = g_build_filename(fx.dir, "host.yaml", NULL);
+	g_assert_true(g_file_set_contents(path,
+		"engine:\n  log_level: info\n"
+		"pods: |\n"
+		"  pod host = lc_event->new();\n"
+		"  host->on_cron_fired => park->note(\"host\");\n", -1, NULL));
+	g_assert_true(pod_config_load_from_file(
+		pod_engine_get_config(fx.engine), path, &error));
+	g_assert_no_error(error);
+	say(&fx, "r", "w-a");
+	PUMP_UNTIL(count_sent(&fx, "re w-a") == 1);
+
+	g_assert_true(pod_engine_reload_config(fx.engine, &error));
+	g_assert_no_error(error);
+	say(&fx, "r", "w-bad");
+	PUMP_UNTIL(fx.sink->sent->len == 2);
+	g_assert_cmpstr(sent(&fx, 1), ==, "r|th|" NOTICE);
+	assert_turns(&fx, "w-a ");
+	fx_clear(&fx);
+}
+
+/* ── Settings ────────────────────────────────────────────────────── */
+
+static void
+test_config(void)
+{
+	static const struct {
+		const gchar *text;
+		gboolean     valid;
+		gboolean     pass;
+		guint        deadline;
+	} cases[] = {
+		{ "podomation: { enabled: \"true\" }\n", TRUE, FALSE, 30 },
+		{ "podomation:\n  message_rules: { on_unfiltered: block }\n",
+		  TRUE, FALSE, 30 },
+		{ "podomation:\n  message_rules: { on_unfiltered: pass,"
+		  " deadline_seconds: 5 }\n", TRUE, TRUE, 5 },
+		{ "podomation:\n  message_rules: { on_unfiltered: allow }\n",
+		  FALSE, FALSE, 0 },
+		{ "podomation:\n  message_rules: { on_unfiltered: Pass }\n",
+		  FALSE, FALSE, 0 },
+		{ "podomation:\n  message_rules: { on_unfiltered: }\n",
+		  FALSE, FALSE, 0 },
+		{ "podomation:\n  message_rules: { deadline_seconds: 0 }\n",
+		  FALSE, FALSE, 0 },
+		{ "podomation:\n  message_rules: { deadline_seconds: 601 }\n",
+		  FALSE, FALSE, 0 },
+		{ "podomation:\n  message_rules: { deadline_seconds: -1 }\n",
+		  FALSE, FALSE, 0 },
+		{ "podomation:\n  message_rules: { deadline_seconds: soon }\n",
+		  FALSE, FALSE, 0 },
+		{ "podomation:\n  message_rules: { on_unfilterd: pass }\n",
+		  FALSE, FALSE, 0 },
+		{ "podomation:\n  message_rules: pass\n", FALSE, FALSE, 0 },
+	};
+	g_autofree gchar *dir = g_dir_make_tmp("lc-hold-XXXXXX", NULL);
+	g_autofree gchar *path = g_build_filename(dir, "c.yaml", NULL);
+	guint i;
+
+	for (i = 0; i < G_N_ELEMENTS(cases); i++) {
+		g_autoptr(LcConfig) config = lc_config_new();
+		g_autoptr(GError) error = NULL;
+
+		g_test_message("%s", cases[i].text);
+		g_assert_true(g_file_set_contents(path, cases[i].text, -1,
+		                                  NULL));
+		g_assert_cmpint(lc_config_load_from_path(config, path, &error),
+		                ==, cases[i].valid);
+#ifndef HOLD_BASE
+		if (!cases[i].valid) {
+			g_assert_error(error, LC_ERROR, LC_ERROR_CONFIG_INVALID);
+			continue;
+		}
+		g_assert_cmpint(lc_config_get_podomation_unfiltered_passes(
+			config), ==, cases[i].pass);
+		g_assert_cmpuint(lc_config_get_podomation_deadline(config), ==,
+		                 cases[i].deadline);
+#endif
+	}
+	g_unlink(path);
+	g_rmdir(dir);
+}
+
+/* From the next message on, and a mistake changes nothing. */
+static void
+test_hot_reload(void)
+{
+	Fx fx = { 0 };
+	g_autoptr(GError) error = NULL;
+
+	fx_init(&fx, NULL, "lc->on_message => park->fail();\n");
+	say(&fx, "r", "w-a");
+	PUMP_UNTIL(count_sent(&fx, NOTICE) == 1);
+
+	write_config(&fx, PASSES, "lc->on_message => park->fail();\n", NULL);
+	g_assert_true(lc_config_reload(lc_app_get_config(fx.app), &error));
+	g_assert_no_error(error);
+	say(&fx, "r", "w-b");
+	PUMP_UNTIL(count_sent(&fx, "re w-b") == 1);
+
+	write_config(&fx, "    on_unfiltered: perhaps\n",
+	             "lc->on_message => park->fail();\n", NULL);
+	g_assert_false(lc_config_reload(lc_app_get_config(fx.app), &error));
+	g_assert_nonnull(error);
+	say(&fx, "r", "w-c");
+	PUMP_UNTIL(count_sent(&fx, "re w-c") == 1);
+	fx_clear(&fx);
+}
+
+/* Rules with a mistake in them do not run: that is no reason to pass. */
+static void
+test_rules_that_do_not_start(gconstpointer data)
+{
+	gboolean pass = GPOINTER_TO_INT(data);
+	Fx fx = { 0 };
+
+	fx_init(&fx, pass ? PASSES : NULL,
+	        "lc->on_message => nobody->here(;\n");
+	say(&fx, "r", "w-a");
+	PUMP_UNTIL(fx.sink->sent->len == 1);
+	g_assert_cmpstr(sent(&fx, 0), ==,
+	                pass ? "r|th|re w-a" : "r|th|" NOTICE);
+	fx_clear(&fx);
+}
+
+/* ── Places, the queue behind them, and a dead rule ──────────────── */
+
+/*
+ * Three of a session's messages are asked about at a time.  Thirty-two more
+ * wait, and those past that are not filtered.
+ */
+static void
+test_places(void)
+{
+	Fx fx = { 0 };
+	guint i;
+
+	fx_init(&fx, NULL, HOLD_IN ";\n");
+	for (i = 0; i < 36; i++) {
+		g_autofree gchar *body = g_strdup_printf("w-hold-%u", i);
+
+		say(&fx, "r", body);
+	}
+	pump_for(100);
+	g_assert_cmpuint(waiting("w-hold"), ==, 3);
+	g_assert_cmpuint(count_sent(&fx, NOTICE), ==, 1);
+
+	/* Another session has places of its own. */
+	say(&fx, "other", "w-hold-other");
+	PUMP_UNTIL(waiting("w-hold-other") == 1);
+
+	/* In the order they came. */
+	for (i = 0; i < 35; i++) {
+		g_autofree gchar *body = g_strdup_printf("w-hold-%u", i);
+
+		PUMP_UNTIL(parked->len > 0 && waiting(body) > 0);
+		g_assert_cmpuint(waiting("w-hold-"), <=, 4);
+		answer(body, TRUE);
+	}
+	answer("w-hold-other", TRUE);
+	PUMP_UNTIL(waiting("w-hold") == 0);
+	fx_clear(&fx);
+}
+
+#ifndef HOLD_BASE
+
+typedef struct {
+	gboolean           told;
+	LcPodFilterVerdict verdict;
+} Told;
+
+static void
+on_told(LcPodFilterVerdict verdict, const gchar *body, gpointer user_data)
+{
+	Told *told = user_data;
+
+	(void)body;
+	g_assert_false(told->told);
+	told->told = TRUE;
+	told->verdict = verdict;
+}
+
+static gboolean
+begin(
+	LcPodomation *pod,
+	const gchar  *session,
+	const gchar  *body,
+	LcPodFilter **request,
+	Told         *told
+){
+	LcInboundMessage *msg = lc_inbound_message_new("c", "s", "S", session,
+	                                               NULL, body, 0);
+	g_autofree gchar *changed = NULL;
+
+	memset(told, 0, sizeof *told);
+	if (lc_podomation_filter_begin_inbound(pod, msg, session, request,
+	                                       &told->verdict, &changed,
+	                                       on_told, told)) {
+		told->told = TRUE;
+		g_assert_null(*request);
+	}
+	lc_inbound_message_free(msg);
+	return told->told;
+}
+
+/* An LcPodomation of its own beside the app, on an engine of its own. */
+static LcPodomation *
+own_pod(Fx *fx, PodEngine *engine, const gchar *rules)
+{
+	g_autoptr(LcConfig) config = lc_config_new();
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *path = g_build_filename(fx->dir, "own.yaml", NULL);
+	g_auto(GStrv) lines = g_strsplit(rules, "\n", -1);
+	g_autofree gchar *dsl = g_strjoinv("\n    ", lines);
+	g_autofree gchar *yaml = g_strdup_printf(
+		"podomation:\n"
+		"  enabled: \"true\"\n"
+		"  dsl: |\n"
+		"    pod lc = lc_event->new();\n"
+		"    %s\n", dsl);
+	LcPodomation *pod;
+
+	g_assert_true(g_file_set_contents(path, yaml, -1, NULL));
+	g_assert_true(lc_config_load_from_path(config, path, &error));
+	g_assert_no_error(error);
+	pod_config_set_handler_timeout_seconds(pod_engine_get_config(engine),
+	                                       0);
+	g_assert_true(pod_module_manager_register(
+		pod_engine_get_module_manager(engine),
+		g_object_new(TEST_TYPE_PARK, NULL)));
+	g_assert_true(pod_engine_start_embedded(engine, &error));
+	g_assert_no_error(error);
+	pod = lc_podomation_new_with_engine(config, engine);
+	lc_podomation_set_app(pod, fx->app);
+	g_assert_true(lc_podomation_start(pod, &error));
+	g_assert_no_error(error);
+	return pod;
+}
+
+/*
+ * After three deadlines in a row a message whose rule waits is given up at
+ * once, one whose rules end by themselves passes as ever, and after the
+ * pause one is waited for again.  An answer in between starts the count anew.
+ */
+static void
+test_dead_rule(void)
+{
+	Fx fx = { 0 };
+	g_autoptr(PodEngine) engine = pod_engine_new();
+	g_autoptr(LcPodomation) pod = NULL;
+	LcPodFilter *request = NULL;
+	Told told;
+	guint i;
+
+	fx_init(&fx, NULL, "");
+	pod = own_pod(&fx, engine, HOLD_IN ";\n"
+	              "lc->on_message where event->body == \"bad\"\n"
+	              "    => lc_event->block_message(\"no\");\n");
+	lc_podomation_set_filter_times(pod, 50, 400 * 1000);
+
+	for (i = 0; i < 2; i++) {
+		g_assert_false(begin(pod, "s", "hold", &request, &told));
+		PUMP_UNTIL(told.told);
+		g_assert_cmpint(told.verdict, ==, LC_POD_FILTER_UNDECIDED);
+	}
+	g_ptr_array_set_size(parked, 0);
+	g_assert_false(begin(pod, "s", "hold", &request, &told));
+	answer("hold", TRUE);
+	PUMP_UNTIL(told.told);
+	g_assert_cmpint(told.verdict, ==, LC_POD_FILTER_PASS);
+
+	for (i = 0; i < 3; i++) {
+		g_assert_false(begin(pod, "s", "hold", &request, &told));
+		PUMP_UNTIL(told.told);
+	}
+	/* Now it does not wait, for any session. */
+	g_assert_true(begin(pod, "t", "hold", &request, &told));
+	g_assert_cmpint(told.verdict, ==, LC_POD_FILTER_UNDECIDED);
+	g_assert_true(begin(pod, "s", "hello", &request, &told));
+	g_assert_cmpint(told.verdict, ==, LC_POD_FILTER_PASS);
+	g_assert_true(begin(pod, "s", "bad", &request, &told));
+	g_assert_cmpint(told.verdict, ==, LC_POD_FILTER_BLOCK);
+
+	pump_for(500);
+	g_ptr_array_set_size(parked, 0);
+	{
+		LcPodFilter *second = NULL;
+		Told other;
+
+		/* One is tried, and only one. */
+		g_assert_false(begin(pod, "s", "hold", &request, &told));
+		g_assert_true(begin(pod, "t", "hold-2", &second, &other));
+		g_assert_cmpint(other.verdict, ==, LC_POD_FILTER_UNDECIDED);
+		answer("hold", TRUE);
+		PUMP_UNTIL(told.told);
+		g_assert_cmpint(told.verdict, ==, LC_POD_FILTER_PASS);
+		g_ptr_array_set_size(parked, 0);
+		g_assert_false(begin(pod, "t", "hold-3", &second, &other));
+		answer("hold-3", TRUE);
+		PUMP_UNTIL(other.told);
+		g_assert_cmpint(other.verdict, ==, LC_POD_FILTER_PASS);
+	}
+
+	lc_podomation_stop(pod);
+	g_clear_object(&pod);
+	pod_engine_stop(engine);
+	fx_clear(&fx);
+}
+
+/* Cancelled: nobody is told, and an answer that comes then does nothing. */
+static void
+test_cancel(void)
+{
+	Fx fx = { 0 };
+	g_autoptr(PodEngine) engine = pod_engine_new();
+	g_autoptr(LcPodomation) pod = NULL;
+	LcPodFilter *request = NULL;
+	LcPodFilterVerdict verdict;
+	Told told[5];
+	LcPodFilter *requests[5];
+	guint i;
+
+	fx_init(&fx, NULL, "");
+	pod = own_pod(&fx, engine, HOLD_IN BLOCK);
+	g_assert_false(begin(pod, "s", "hold", &request, &told[0]));
+	lc_pod_filter_cancel(request, &verdict, NULL);
+	g_assert_cmpint(verdict, ==, LC_POD_FILTER_UNDECIDED);
+	g_assert_cmpuint(cancelled, ==, 1);
+	answer("hold", TRUE);
+	pump_for(100);
+	g_assert_false(told[0].told);
+
+	/* Running, waiting for a place, and done but not told yet */
+	for (i = 0; i < 5; i++)
+		g_assert_false(begin(pod, "s", "hold", &requests[i], &told[i]));
+	g_assert_cmpuint(parked->len, ==, 3);
+	lc_pod_filter_cancel(requests[4], NULL, NULL);
+	answer("hold", TRUE);
+	lc_pod_filter_cancel(requests[1], NULL, NULL);
+	PUMP_UNTIL(told[0].told);
+	g_assert_cmpint(told[0].verdict, ==, LC_POD_FILTER_BLOCK);
+
+	/* The rest with the stop: told of, from the loop and not from in there */
+	lc_podomation_stop(pod);
+	g_assert_false(told[2].told);
+	PUMP_UNTIL(told[2].told && told[3].told);
+	g_assert_cmpint(told[2].verdict, ==, LC_POD_FILTER_UNDECIDED);
+	g_assert_cmpint(told[3].verdict, ==, LC_POD_FILTER_UNDECIDED);
+	g_assert_false(told[1].told);
+	g_assert_false(told[4].told);
+	g_assert_true(begin(pod, "s", "anything", &request, &told[0]));
+	g_assert_cmpint(told[0].verdict, ==, LC_POD_FILTER_UNDECIDED);
+
+	g_clear_object(&pod);
+	pod_engine_stop(engine);
+	fx_clear(&fx);
+}
+
+static guint try_warnings;
+
+static void
+count_try(
+	const gchar    *domain,
+	GLogLevelFlags  level,
+	const gchar    *message,
+	gpointer        user_data
+){
+	(void)domain;
+	(void)level;
+	(void)user_data;
+	if (strstr(message, "inside a try") != NULL)
+		try_warnings++;
+}
+
+static void
+test_block_in_try(void)
+{
+	static const struct {
+		const gchar *rules;
+		guint        warnings;
+	} cases[] = {
+		{ "try { lc->on_message => lc_event->block_message(\"no\"); } "
+		  "on_error { };", 1 },
+		{ "try { lc->on_message => park->hold(\"x\")" BLOCK
+		  "} on_error { };", 1 },
+		{ "try { lc->on_message => park->note(\"x\"); } on_error { "
+		  "lc->on_message => lc_event->block_message(\"no\"); };", 0 },
+		{ HOLD_IN BLOCK, 0 },
+	};
+	guint i;
+
+	for (i = 0; i < G_N_ELEMENTS(cases); i++) {
+		Fx fx = { 0 };
+		guint handler;
+
+		try_warnings = 0;
+		handler = g_log_set_handler("LibreClaw", G_LOG_LEVEL_WARNING,
+		                            count_try, NULL);
+		fx_init(&fx, NULL, cases[i].rules);
+		g_test_message("%s", cases[i].rules);
+		g_assert_cmpuint(try_warnings, ==, cases[i].warnings);
+		g_log_remove_handler("LibreClaw", handler);
+		fx_clear(&fx);
+	}
+}
+
+#endif /* HOLD_BASE */
+
+int
+main(int argc, char *argv[])
+{
+	g_autofree gchar *home = g_dir_make_tmp("lc-hold-home-XXXXXX", NULL);
+	g_autofree gchar *cmd = g_strdup_printf("rm -rf '%s'", home);
+	guint end;
+	guint i;
+	gint rc;
+
+	g_setenv("HOME", home, TRUE);
+	g_setenv("XDG_CONFIG_HOME", home, TRUE);
+	g_setenv("XDG_DATA_HOME", home, TRUE);
+	g_setenv("XDG_STATE_HOME", home, TRUE);
+	g_setenv("XDG_CACHE_HOME", home, TRUE);
+	g_test_init(&argc, &argv, NULL);
+	/* What these tests are about is said in warnings. */
+	g_log_set_always_fatal(G_LOG_FATAL_MASK | G_LOG_LEVEL_CRITICAL);
+
+	g_test_add_func("/pod-hold/message/block",
+	                test_message_blocked_after_a_wait);
+	g_test_add_func("/pod-hold/message/modify",
+	                test_message_changed_after_a_wait);
+	g_test_add_func("/pod-hold/message/order", test_message_order);
+	for (end = 0; end < N_ENDS; end++) {
+		for (i = 0; i < 2; i++) {
+			g_autofree gchar *path = g_strdup_printf(
+				"/pod-hold/outcome/%s/message/%s", end_names[end],
+				i == 1 ? "pass" : "block");
+
+			g_test_add_data_func(path, GINT_TO_POINTER(end |
+				(i == 1 ? CASE_PASS : 0)), test_outcome);
+		}
+	}
+	g_test_add_func("/pod-hold/notice", test_notice);
+	g_test_add_func("/pod-hold/stop/message", test_stop_drops_held_messages);
+	g_test_add_data_func("/pod-hold/loop-in-the-engine/queues",
+	                     GINT_TO_POINTER(FALSE), test_loop_in_the_engine);
+	g_test_add_data_func("/pod-hold/loop-in-the-engine/stop",
+	                     GINT_TO_POINTER(TRUE), test_loop_in_the_engine);
+	g_test_add_func("/pod-hold/host/rule-after-the-app",
+	                test_host_rule_after_the_app);
+	g_test_add_func("/pod-hold/host/reload", test_host_reload);
+	g_test_add_func("/pod-hold/config/values", test_config);
+	g_test_add_func("/pod-hold/config/hot-reload", test_hot_reload);
+	g_test_add_data_func("/pod-hold/rules-do-not-start/block",
+	                     GINT_TO_POINTER(FALSE),
+	                     test_rules_that_do_not_start);
+	g_test_add_data_func("/pod-hold/rules-do-not-start/pass",
+	                     GINT_TO_POINTER(TRUE),
+	                     test_rules_that_do_not_start);
+	g_test_add_func("/pod-hold/places", test_places);
+#ifndef HOLD_BASE
+	g_test_add_func("/pod-hold/dead-rule", test_dead_rule);
+	g_test_add_func("/pod-hold/cancel", test_cancel);
+	g_test_add_func("/pod-hold/block-in-try", test_block_in_try);
+#endif
+
+	rc = g_test_run();
+	if (system(cmd) != 0)
+		g_printerr("could not remove %s\n", home);
+	return rc;
+}

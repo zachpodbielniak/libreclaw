@@ -31,7 +31,8 @@ typedef struct {
 struct _LcPodModule {
 	PodModule          parent_instance;
 
-	gpointer           app;            /* borrowed LcApp* — no ref */
+	gpointer           app;            /* borrowed LcApp*, the template's:
+	                                    * see module_app() */
 	LcPodInterceptCtx *intercept_ctx;  /* borrowed; direct callers only */
 	guint              warned;         /* calls with no message, logged */
 	LcPodModule       *root;           /* (owned): the template, or NULL */
@@ -41,6 +42,17 @@ struct _LcPodModule {
 	/* Signal handler IDs for cleanup on deactivate */
 	GPtrArray         *signal_ids;     /* element-type: SignalConnection* */
 };
+
+/*
+ * The app, or NULL once it is gone.  Kept on the template alone: a pod's
+ * instance lives as long as its engine, which may be the host's, and had
+ * a pointer of its own to an app that was freed.
+ */
+static gpointer
+module_app(LcPodModule *self)
+{
+	return self->root != NULL ? self->root->app : self->app;
+}
 
 /* ------------------------------------------------------------------ */
 /* Verdicts in flight                                                   */
@@ -203,9 +215,10 @@ verdict_missed(LcPodModule *self,
 		g_variant_lookup(event_data, "channel", "&s", &channel);
 		g_variant_lookup(event_data, "room", "&s", &room);
 		g_warning("LcPodModule: %s came too late for a message on %s "
-		          "(channel '%s', room '%s'): it was NOT %s and has gone "
-		          "through. The engine was busy with another handler, or "
-		          "the rule waited before asking. %u more like this not "
+		          "(channel '%s', room '%s'): it was NOT %s. What was to "
+		          "become of it had been decided without this rule, which "
+		          "was given up or went on after its handler had returned "
+		          "(podomation.message_rules). %u more like this not "
 		          "logged since the last line.",
 		          call, kind == 0 ? "on_message" : "on_response",
 		          channel, room, done, left_out);
@@ -358,9 +371,11 @@ lc_pod_module_get_help(PodModule *base)
 		"\n"
 		"  on_message         Inbound message received (before AI processing)\n"
 		"    Data: sender, channel, room, body, thread_id, origin\n"
+		"    (origin is always empty)\n"
 		"\n"
 		"  on_response        AI response generated (before delivery)\n"
-		"    Data: session_key, body, html_body, model, channel, room\n"
+		"    Data: session_key, body, html_body, model, channel, room,\n"
+		"    thread_id\n"
 		"\n"
 		"  on_message_delivered  Message successfully delivered to channel\n"
 		"    Data: channel, room, body\n"
@@ -488,10 +503,12 @@ lc_pod_module_get_help(PodModule *base)
 		"  - A pod declaration is required before binding events.\n"
 		"  - block_message and modify_message only work in rules on\n"
 		"    on_message and on_response (since 0.52.0; before, they had\n"
-		"    no effect). A rule that runs late, because the engine is\n"
-		"    waiting on another handler or the rule itself waits first,\n"
-		"    is too late: the message has gone through, and the log says\n"
+		"    no effect). The message waits for its rules, up to\n"
+		"    podomation.message_rules.deadline_seconds. When they do not\n"
+		"    all run to their end in that time, on_unfiltered decides;\n"
+		"    a verdict that comes later changes nothing, and the log says\n"
 		"    so, at most once a minute for each event and call.\n"
+		"  - Block on a positive match, outside try, in a pod of its own.\n"
 		"  - Event data is accessible via {event->field} interpolation.\n"
 		"  - This module is registered automatically by libreclaw and\n"
 		"    does not need to be loaded as an external .so.\n";
@@ -502,7 +519,7 @@ lc_pod_module_activate(PodModule *base)
 {
 	LcPodModule *self = LC_POD_MODULE(base);
 
-	if (self->app == NULL) {
+	if (module_app(self) == NULL) {
 		g_warning("LcPodModule: cannot activate without an LcApp reference");
 		return FALSE;
 	}
@@ -545,7 +562,7 @@ lc_pod_module_source_start(PodEventSource *iface,
 	(void)context;
 	(void)error;
 
-	if (self->app == NULL) {
+	if (module_app(self) == NULL) {
 		g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_FAILED,
 		                    "LcPodModule: app not set — call "
 		                    "lc_pod_module_set_app() before start");
@@ -703,7 +720,7 @@ handler_send_message(LcPodModule *self,
 		return FALSE;
 	}
 
-	chan_mgr = lc_app_get_channel_manager(self->app);
+	chan_mgr = lc_app_get_channel_manager(module_app(self));
 	if (chan_mgr == NULL)
 		return FALSE;
 
@@ -744,7 +761,7 @@ handler_send_notice(LcPodModule *self,
 		return FALSE;
 	}
 
-	chan_mgr = lc_app_get_channel_manager(self->app);
+	chan_mgr = lc_app_get_channel_manager(module_app(self));
 	if (chan_mgr == NULL)
 		return FALSE;
 
@@ -783,7 +800,7 @@ handler_set_model(LcPodModule *self,
 		return FALSE;
 	}
 
-	sm = lc_app_get_session_manager(self->app);
+	sm = lc_app_get_session_manager(module_app(self));
 	if (sm == NULL)
 		return FALSE;
 
@@ -817,7 +834,7 @@ handler_session_reset(LcPodModule *self,
 		return FALSE;
 	}
 
-	sm = lc_app_get_session_manager(self->app);
+	sm = lc_app_get_session_manager(module_app(self));
 	if (sm == NULL)
 		return FALSE;
 
@@ -835,13 +852,13 @@ handler_reload_config(LcPodModule *self,
 	(void)params;
 	(void)result;
 
-	config = lc_app_get_config(self->app);
+	config = lc_app_get_config(module_app(self));
 	if (config == NULL)
 		return FALSE;
 
 	/* Not here: the event this handles was raised by code that is still
 	 * using what a reload replaces */
-	lc_app_reload_config_soon(self->app);
+	lc_app_reload_config_soon(module_app(self));
 	return TRUE;
 }
 
@@ -860,7 +877,7 @@ handler_get_budget(LcPodModule *self,
 	channel = tuple_get_string(params, 0);
 	room    = tuple_get_string(params, 1);
 
-	budget = lc_app_get_cost_budget(self->app);
+	budget = lc_app_get_cost_budget(module_app(self));
 	if (budget == NULL) {
 		if (result != NULL)
 			*result = g_variant_new("(xxi)", (gint64)0, G_MAXINT64, 0);
@@ -912,7 +929,7 @@ handler_dump_sessions(LcPodModule *self,
 
 	(void)params;
 
-	sm = lc_app_get_session_manager(self->app);
+	sm = lc_app_get_session_manager(module_app(self));
 	if (sm == NULL)
 		return FALSE;
 
@@ -932,7 +949,7 @@ handler_dump_providers(LcPodModule *self,
 
 	(void)params;
 
-	health = lc_app_get_provider_health(self->app);
+	health = lc_app_get_provider_health(module_app(self));
 	if (health == NULL) {
 		if (result != NULL)
 			*result = g_variant_new_string("{}");
@@ -966,7 +983,7 @@ handler_reset_provider(LcPodModule *self,
 		return FALSE;
 	}
 
-	health = lc_app_get_provider_health(self->app);
+	health = lc_app_get_provider_health(module_app(self));
 	if (health == NULL)
 		return FALSE;
 
@@ -1010,7 +1027,7 @@ lc_pod_module_handle_event(PodEventHandler  *iface,
 	LcPodModule *self = LC_POD_MODULE(iface);
 	const HandlerEntry *entry;
 
-	if (self->app == NULL) {
+	if (module_app(self) == NULL) {
 		g_warning("LcPodModule: handler '%s' called without app", event_name);
 		return FALSE;
 	}
@@ -1092,8 +1109,8 @@ forward_event_to_instance(PodEventSource *source,
 }
 
 /*
- * create_instance override: propagate the app reference to per-pod
- * instances created by the DSL's lc_event->new() constructor and
+ * create_instance override: names the template to per-pod instances
+ * created by the DSL's lc_event->new() constructor, and
  * set up event forwarding from template to instance.
  */
 static PodModule *
@@ -1108,17 +1125,18 @@ lc_pod_module_create_instance(PodModule   *base,
 	(void)constructor_args;
 
 	instance = lc_pod_module_new();
-	instance->app = self->app;
 	/* One log limit for all the pods made from this template */
 	instance->root = g_object_ref(self);
 
 	/*
 	 * Forward events from template to this instance.
 	 * The engine listens on per-pod instances; libreclaw emits
-	 * on the template.  This bridges the two.
+	 * on the template.  This bridges the two, for as long as the
+	 * instance is there: a reload of the engine frees it.
 	 */
-	g_signal_connect(base, "event-fired",
-	                 G_CALLBACK(forward_event_to_instance), instance);
+	g_signal_connect_object(base, "event-fired",
+	                        G_CALLBACK(forward_event_to_instance),
+	                        instance, 0);
 
 	return POD_MODULE(instance);
 }
@@ -1179,6 +1197,14 @@ lc_pod_module_emit_event(LcPodModule *self,
 		return;
 
 	g_signal_emit_by_name(self, "event-fired", event_name, event_data);
+}
+
+LcPodModule *
+lc_pod_module_get_root(LcPodModule *self)
+{
+	g_return_val_if_fail(LC_IS_POD_MODULE(self), NULL);
+
+	return self->root;
 }
 
 LcPodInterceptCtx *

@@ -851,8 +851,9 @@ test_rule_on_other_events(void)
 
 /*
  * Every form in which a rule may run on the response holds a live reply
- * back, also those no list of bindings shows.  Without a pod of ours
- * nothing does.
+ * back, also those no list of bindings shows; a rule on something else does
+ * not (VENTURE #1144).  Rules that were stopped do as well: nobody runs
+ * them, and the reply is not filtered.
  */
 static void
 test_rules_hold_reply_parts(void)
@@ -863,8 +864,15 @@ test_rules_hold_reply_parts(void)
 		POD "lc->*response => lc_event->block_message(\"no\");",
 		POD "retry(2) {\n"
 		"  lc->on_* => lc_event->block_message(\"no\");\n};",
-		POD "lc->on_message => lc_event->dump_providers();",
+		POD "try {\n"
+		"  lc->on_response => lc_event->dump_providers();\n"
+		"} on_error { };",
+	};
+	static const gchar *const others[] = {
+		POD "lc->on_message => lc_event->block_message(\"no\");",
+		POD "lc->on_config* => lc_event->dump_providers();",
 		POD,
+		"",
 	};
 	guint i;
 
@@ -875,14 +883,15 @@ test_rules_hold_reply_parts(void)
 		g_test_message("%s", rules[i]);
 		g_assert_true(lc_podomation_blocks_reply_parts(fx.pod));
 		lc_podomation_stop(fx.pod);
-		g_assert_false(lc_podomation_blocks_reply_parts(fx.pod));
+		g_assert_true(lc_podomation_blocks_reply_parts(fx.pod));
 		fx_clear(&fx);
 	}
 
-	{
+	for (i = 0; i < G_N_ELEMENTS(others); i++) {
 		Fx fx = { NULL, NULL, NULL, NULL };
 
-		fx_init(&fx, "");
+		fx_init(&fx, others[i]);
+		g_test_message("%s", others[i]);
 		g_assert_false(lc_podomation_blocks_reply_parts(fx.pod));
 		fx_clear(&fx);
 	}
@@ -903,6 +912,7 @@ struct _TestSlow
 };
 
 static PodPending *slow_pending; /* the completer's reference */
+static GVariant   *slow_event;   /* what the last one was called for */
 
 static gboolean
 slow_handle_event(
@@ -916,8 +926,9 @@ slow_handle_event(
 
 	(void)handler;
 	(void)name;
-	(void)event_data;
 	(void)params;
+	g_clear_pointer(&slow_event, g_variant_unref);
+	slow_event = g_variant_ref(event_data);
 	g_assert_nonnull(pending);
 	g_assert_null(slow_pending);
 	slow_pending = pod_pending_ref(pending);
@@ -991,49 +1002,21 @@ count_unapplied(
 	g_log_default_handler(domain, level, message, user_data);
 }
 
-/* Filters "spam" once and answers every handler it left waiting. */
-static void
-one_late_message(LcPodomation *pod)
-{
-	LcInboundMessage *out = filter_in(pod, "spam");
-
-	g_assert_nonnull(out);
-	lc_inbound_message_free(out);
-	while (slow_pending != NULL) {
-		pod_pending_complete(g_steal_pointer(&slow_pending), NULL, NULL);
-		pump_for(100);
-	}
-}
-
-/*
- * A verdict that comes after the filter has returned: the rule waited
- * first, or the engine was busy with another handler that waits.  The
- * message has gone through (the filter cannot wait).  The late rule must
- * reach no message's context, its own being gone and the next one's not
- * its business, and the log says so once.
- */
-static void
-test_late_verdict(gconstpointer data)
-{
-	const gchar *rules = data;
-	Fx fx = { NULL, NULL, NULL, NULL };
-	g_autoptr(PodEngine) engine = pod_engine_new();
+/* An engine of a host's with the slow module, and our rules on it. */
+static LcPodomation *
+shared_pod(
+	Fx          *fx,
+	PodEngine   *engine,
+	const gchar *rest
+){
 	g_autoptr(LcConfig) config = lc_config_new();
-	g_autoptr(LcPodomation) pod = NULL;
 	g_autoptr(GError) error = NULL;
-	g_autofree gchar *path = NULL;
-	g_autofree gchar *yaml = NULL;
-	GLogLevelFlags fatal;
-	guint handler;
-	guint i;
+	g_autofree gchar *path = g_build_filename(fx->dir, "late.yaml", NULL);
+	g_autofree gchar *yaml = g_strconcat("podomation:\n"
+	                                     "  enabled: \"true\"\n",
+	                                     rest, NULL);
+	LcPodomation *pod;
 
-	fx_init(&fx, NULL);
-	path = g_build_filename(fx.dir, "late.yaml", NULL);
-	yaml = g_strconcat("podomation:\n"
-	                   "  enabled: \"true\"\n"
-	                   "  dsl: |\n"
-	                   "    pod lc = lc_event->new();\n",
-	                   rules, NULL);
 	g_assert_true(g_file_set_contents(path, yaml, -1, NULL));
 	g_assert_true(lc_config_load_from_path(config, path, &error));
 	pod_config_set_handler_timeout_seconds(pod_engine_get_config(engine),
@@ -1044,50 +1027,124 @@ test_late_verdict(gconstpointer data)
 	g_assert_true(pod_engine_start_embedded(engine, &error));
 	g_assert_no_error(error);
 	pod = lc_podomation_new_with_engine(config, engine);
-	lc_podomation_set_app(pod, fx.app);
+	lc_podomation_set_app(pod, fx->app);
 	lc_podomation_start(pod, &error);
 	g_assert_no_error(error);
+	return pod;
+}
+
+/*
+ * A caller that cannot wait: a rule that does is given up, and the message
+ * was not filtered.  Held back then, or let through where the configuration
+ * says so.  The rule's pod is not turned off for it, and a rule of another
+ * pod is not kept from its verdict.
+ */
+static void
+test_caller_that_cannot_wait(gconstpointer data)
+{
+	gboolean pass = GPOINTER_TO_INT(data);
+	Fx fx = { NULL, NULL, NULL, NULL };
+	g_autoptr(PodEngine) engine = pod_engine_new();
+	g_autoptr(LcPodomation) pod = NULL;
+	g_autofree gchar *rules = NULL;
+	GLogLevelFlags fatal;
+	guint i;
+
+	fx_init(&fx, NULL);
+	rules = g_strconcat(pass
+		? "  message_rules: { on_unfiltered: pass }\n" : "",
+		"  dsl: |\n"
+		"    pod lc = lc_event->new();\n"
+		"    lc->on_message where event->body =~ \"spam\"\n"
+		"        => slow->hang() | lc_event->block_message(\"no\");\n"
+		"    lc->on_message where event->body == \"bad\"\n"
+		"        => lc_event->block_message(\"no\");\n"
+		"    pod other = lc_event->new();\n"
+		"    other->on_message where event->body == \"spam, bad\"\n"
+		"        => lc_event->block_message(\"no\");\n", NULL);
+	pod = shared_pod(&fx, engine, rules);
+	fatal = g_log_set_always_fatal(G_LOG_FATAL_MASK);
+
+	for (i = 0; i < 6; i++) {
+		LcInboundMessage *out = filter_in(pod, "spam");
+
+		g_assert_cmpint(out != NULL, ==, pass);
+		g_clear_pointer(&out, lc_inbound_message_free);
+		g_assert_nonnull(slow_pending);
+		pod_pending_complete(g_steal_pointer(&slow_pending), NULL, NULL);
+		out = filter_in(pod, "spam, bad");
+		g_assert_null(out);
+		pod_pending_complete(g_steal_pointer(&slow_pending), NULL, NULL);
+		out = filter_in(pod, "hello");
+		g_assert_nonnull(out);
+		lc_inbound_message_free(out);
+	}
+	g_assert_null(filter_in(pod, "bad"));
+
+	g_log_set_always_fatal(fatal);
+	lc_podomation_stop(pod);
+	g_clear_object(&pod);
+	fx_clear(&fx);
+	pod_engine_stop(engine);
+}
+
+/*
+ * A handler that goes on after its message was decided and calls
+ * block_message then: nothing is blocked, neither that message nor the one
+ * of the moment, and the log says so once a minute, without its text.
+ */
+static void
+test_late_verdict(void)
+{
+	Fx fx = { NULL, NULL, NULL, NULL };
+	g_autoptr(PodEngine) engine = pod_engine_new();
+	g_autoptr(LcPodomation) pod = NULL;
+	g_autoptr(GVariant) params =
+		g_variant_ref_sink(g_variant_new("(s)", "no"));
+	GLogLevelFlags fatal;
+	guint handler;
+	guint i;
+
+	fx_init(&fx, NULL);
+	pod = shared_pod(&fx, engine,
+		"  message_rules: { on_unfiltered: pass }\n"
+		"  dsl: |\n"
+		"    pod lc = lc_event->new();\n"
+		"    lc->on_message where event->body == \"spam\"\n"
+		"        => slow->hang();\n"
+		"    lc->on_message where event->body == \"bad\"\n"
+		"        => lc_event->block_message(\"no\");\n");
 
 	unapplied = 0;
-	/* The warnings are the point here, ours and the engine's. */
 	fatal = g_log_set_always_fatal(G_LOG_FATAL_MASK);
 	handler = g_log_set_handler("LibreClaw", G_LOG_LEVEL_WARNING,
 	                            count_unapplied, NULL);
+	{
+		LcInboundMessage *out = filter_in(pod, "spam");
 
-	for (i = 0; i < 6; i++) {
-		LcInboundMessage *first = filter_in(pod, "spam");
-		LcInboundMessage *second;
-
-		g_assert_nonnull(first);
-		g_assert_nonnull(slow_pending);
-		/* Another message while the first one's rule is parked */
-		second = filter_in(pod, "hello");
-		g_assert_nonnull(second);
-		g_assert_cmpstr(lc_inbound_message_get_body(second), ==, "hello");
-
-		pod_pending_complete(g_steal_pointer(&slow_pending), NULL, NULL);
-		pump_for(100);
-		/* The queued message may have parked in turn. */
-		if (slow_pending != NULL) {
-			pod_pending_complete(g_steal_pointer(&slow_pending),
-			                     NULL, NULL);
-			pump_for(100);
-		}
-		g_assert_cmpstr(lc_inbound_message_get_body(second), ==, "hello");
-		lc_inbound_message_free(first);
-		lc_inbound_message_free(second);
+		g_assert_nonnull(out);
+		lc_inbound_message_free(out);
 	}
-	/* Every miss counts; one line a minute says so. */
-	g_assert_cmpuint(unapplied, ==, 1);
-	g_assert_nonnull(strstr(last_unapplied, "(channel 'c', room 'r')"));
-	g_assert_null(strstr(last_unapplied, "spam"));
-	lc_pod_verdict_set_log_interval(0);
-	one_late_message(pod);
+	for (i = 0; i < 7; i++) {
+		if (i == 6)
+			lc_pod_verdict_set_log_interval(0);
+		g_assert_true(pod_event_handler_handle_event(
+			POD_EVENT_HANDLER(lc_podomation_get_module(pod)),
+			LC_POD_HANDLER_BLOCK_MESSAGE, slow_event, params, NULL));
+		if (i == 0) {
+			g_assert_cmpuint(unapplied, ==, 1);
+			g_assert_nonnull(strstr(last_unapplied,
+			                        "(channel 'c', room 'r')"));
+			g_assert_null(strstr(last_unapplied, "spam"));
+			g_assert_null(strstr(last_unapplied, "has gone through"));
+		}
+	}
 	lc_pod_verdict_set_log_interval(60 * G_USEC_PER_SEC);
 	g_assert_cmpuint(unapplied, ==, 2);
 	g_assert_nonnull(strstr(last_unapplied, " 5 more like this"));
 	g_clear_pointer(&last_unapplied, g_free);
-	/* Six late verdicts have not switched the pod off. */
+	g_clear_pointer(&slow_event, g_variant_unref);
+	pod_pending_complete(g_steal_pointer(&slow_pending), NULL, NULL);
 	g_assert_null(filter_in(pod, "bad"));
 
 	g_log_remove_handler("LibreClaw", handler);
@@ -1096,7 +1153,6 @@ test_late_verdict(gconstpointer data)
 	g_clear_object(&pod);
 	fx_clear(&fx);
 	pod_engine_stop(engine);
-	g_clear_object(&engine);
 }
 
 /*
@@ -1193,21 +1249,13 @@ main(int argc, char *argv[])
 	g_test_add_func("/pod-verdict/other-events", test_rule_on_other_events);
 	g_test_add_func("/pod-verdict/rules-hold-reply-parts",
 	                test_rules_hold_reply_parts);
-	g_test_add_data_func("/pod-verdict/late/rule-waits-first",
-		"    lc->on_message where event->body == \"spam\"\n"
-		"        => slow->hang() | lc_event->block_message(\"no\");\n"
-		"    lc->on_message where event->body == \"bad\"\n"
-		"        => lc_event->block_message(\"no\");\n",
-		test_late_verdict);
-	g_test_add_data_func("/pod-verdict/late/engine-busy",
-		"    lc->on_message where event->body == \"spam\"\n"
-		"        => slow->hang();\n"
-		"    pod other = lc_event->new();\n"
-		"    other->on_message where event->body == \"spam\"\n"
-		"        => lc_event->block_message(\"no\");\n"
-		"    other->on_message where event->body == \"bad\"\n"
-		"        => lc_event->block_message(\"no\");\n",
-		test_late_verdict);
+	g_test_add_data_func("/pod-verdict/cannot-wait/block",
+	                     GINT_TO_POINTER(FALSE),
+	                     test_caller_that_cannot_wait);
+	g_test_add_data_func("/pod-verdict/cannot-wait/pass",
+	                     GINT_TO_POINTER(TRUE),
+	                     test_caller_that_cannot_wait);
+	g_test_add_func("/pod-verdict/late", test_late_verdict);
 
 	rc = g_test_run();
 	remove_tree(dir);

@@ -240,6 +240,7 @@ LIB_SOURCES = \
 	$(SRCDIR)/plugin/lc-plugin.c \
 	$(SRCDIR)/plugin/lc-plugin-manager.c \
 	$(SRCDIR)/podomation/lc-pod-event-types.c \
+	$(SRCDIR)/podomation/lc-pod-filter.c \
 	$(SRCDIR)/podomation/lc-pod-module.c \
 	$(SRCDIR)/podomation/lc-podomation.c \
 	$(SRCDIR)/hatch/lc-hatch.c \

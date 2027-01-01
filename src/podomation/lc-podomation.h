@@ -148,13 +148,18 @@ lc_podomation_is_running(LcPodomation *self);
  * @self: an #LcPodomation
  * @msg: the inbound message to filter
  *
- * Runs podomation's on_message event synchronously. If any DSL
- * handler calls block_message(), returns %NULL. If any handler
+ * Runs podomation's on_message event for a caller that cannot wait.
+ * If any DSL handler calls block_message(), returns %NULL. If any handler
  * calls modify_message(), returns a new message with the modified
  * body. Otherwise returns a copy of the original message.
  *
+ * A rule that waits for an answer is given up (Since 0.54.0): the message
+ * was not filtered then, as when a rule fails or cannot be run, and
+ * podomation.message_rules.on_unfiltered decides. Messages of the app's
+ * channels do not come through here; they wait for their rules.
+ *
  * Returns: (transfer full) (nullable): the filtered message,
- *   or %NULL if blocked
+ *   or %NULL if blocked, or not filtered with on_unfiltered "block"
  */
 LcInboundMessage *
 lc_podomation_filter_inbound(LcPodomation         *self,
@@ -169,7 +174,7 @@ lc_podomation_filter_inbound(LcPodomation         *self,
  * semantics as filter_inbound but for outbound messages.
  *
  * Returns: (transfer full) (nullable): the filtered message,
- *   or %NULL if blocked
+ *   or %NULL if blocked, or not filtered with on_unfiltered "block"
  */
 LcOutboundMessage *
 lc_podomation_filter_outbound(LcPodomation          *self,

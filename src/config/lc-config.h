@@ -1955,6 +1955,36 @@ gchar *lc_config_get_podomation_config_yaml(LcConfig *self);
  */
 const gchar *lc_config_get_podomation_dsl(LcConfig *self);
 
+/**
+ * lc_config_get_podomation_unfiltered_passes:
+ * @self: an #LcConfig
+ *
+ * podomation.message_rules.on_unfiltered: what becomes of a message or a
+ * reply whose rules did not all run to their end -- one failed, could not be
+ * run or was not done in time, or the engine was stopped or reloaded.
+ * "block" holds it back and is the default, "pass" lets it through.  Any
+ * other value is refused when the file is read.
+ *
+ * Returns: %TRUE for "pass"
+ *
+ * Since: 0.54.0
+ */
+gboolean lc_config_get_podomation_unfiltered_passes(LcConfig *self);
+
+/**
+ * lc_config_get_podomation_deadline:
+ * @self: an #LcConfig
+ *
+ * podomation.message_rules.deadline_seconds: how long a message or a reply
+ * waits for its rules, 1 to 600 seconds and 30 by default.  Any other value
+ * is refused when the file is read.
+ *
+ * Returns: the seconds
+ *
+ * Since: 0.54.0
+ */
+guint lc_config_get_podomation_deadline(LcConfig *self);
+
 /* ---- MCP session provisioning (Since 0.25.0) ---- */
 
 /**

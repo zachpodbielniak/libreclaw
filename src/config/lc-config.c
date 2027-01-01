@@ -443,6 +443,10 @@ lc_config_new(void)
     return (LcConfig *)g_object_new(LC_TYPE_CONFIG, NULL);
 }
 
+static gboolean message_rules_valid(YamlMapping  *root,
+                                    const gchar  *path,
+                                    GError      **error);
+
 /*
  * lc_config_load_from_path:
  * @self: an #LcConfig
@@ -506,6 +510,8 @@ lc_config_load_from_path(
      * failed (VENTURE #1001).
      */
     mapping = yaml_node_get_mapping(root_node);
+    if (!message_rules_valid(mapping, path, error))
+        return FALSE;
     path_copy = g_strdup(path);
     config_clear(self);
     self->root = yaml_mapping_ref(mapping);
@@ -6157,6 +6163,108 @@ lc_config_get_podomation_dsl(LcConfig *self)
         return NULL;
 
     return yaml_mapping_get_string_member(pod, "dsl");
+}
+
+/* A scalar of podomation.message_rules, or NULL. */
+static const gchar *
+message_rule(YamlMapping *root, const gchar *key)
+{
+    YamlMapping *pod = root != NULL
+        ? yaml_mapping_get_mapping_member(root, "podomation") : NULL;
+    YamlMapping *rules = pod != NULL
+        ? yaml_mapping_get_mapping_member(pod, "message_rules") : NULL;
+
+    return rules != NULL ? yaml_mapping_get_string_member(rules, key) : NULL;
+}
+
+#define DEADLINE_DEFAULT (30)
+#define DEADLINE_MAX     (600)
+
+/*
+ * Whether podomation.message_rules says something that can be done.  A
+ * mistake in here is refused and not passed over: what it is about is
+ * whether a message goes by the rules that were to hold it back.
+ */
+static gboolean
+message_rules_valid(YamlMapping *root, const gchar *path, GError **error)
+{
+    static const gchar *const known[] = {
+        "on_unfiltered", "deadline_seconds", NULL
+    };
+    YamlMapping *pod = yaml_mapping_get_mapping_member(root, "podomation");
+    YamlMapping *rules;
+    const gchar *value;
+    guint64 seconds;
+    guint i;
+
+    if (pod == NULL || yaml_mapping_get_member(pod, "message_rules") == NULL)
+        return TRUE;
+
+    rules = yaml_mapping_get_mapping_member(pod, "message_rules");
+    if (rules == NULL) {
+        g_set_error(error, LC_ERROR, LC_ERROR_CONFIG_INVALID,
+                    "podomation.message_rules in '%s' is not a mapping",
+                    path);
+        return FALSE;
+    }
+
+    for (i = 0; i < yaml_mapping_get_size(rules); i++) {
+        const gchar *key = yaml_mapping_get_key(rules, i);
+
+        if (key == NULL || !g_strv_contains(known, key)) {
+            g_set_error(error, LC_ERROR, LC_ERROR_CONFIG_INVALID,
+                        "podomation.message_rules in '%s' has the unknown "
+                        "key '%s'", path, key != NULL ? key : "");
+            return FALSE;
+        }
+    }
+
+    value = yaml_mapping_get_string_member(rules, "on_unfiltered");
+    if (yaml_mapping_get_member(rules, "on_unfiltered") != NULL &&
+        g_strcmp0(value, "block") != 0 && g_strcmp0(value, "pass") != 0) {
+        g_set_error(error, LC_ERROR, LC_ERROR_CONFIG_INVALID,
+                    "podomation.message_rules.on_unfiltered in '%s' is "
+                    "'%s'; it has to be 'block' or 'pass'", path,
+                    value != NULL ? value : "");
+        return FALSE;
+    }
+
+    value = yaml_mapping_get_string_member(rules, "deadline_seconds");
+    if (yaml_mapping_get_member(rules, "deadline_seconds") != NULL &&
+        (value == NULL ||
+         !g_ascii_string_to_unsigned(value, 10, 1, DEADLINE_MAX, &seconds,
+                                     NULL))) {
+        g_set_error(error, LC_ERROR, LC_ERROR_CONFIG_INVALID,
+                    "podomation.message_rules.deadline_seconds in '%s' is "
+                    "'%s'; it has to be a number from 1 to %d", path,
+                    value != NULL ? value : "", DEADLINE_MAX);
+        return FALSE;
+    }
+
+    return TRUE;
+}
+
+gboolean
+lc_config_get_podomation_unfiltered_passes(LcConfig *self)
+{
+    g_return_val_if_fail(LC_IS_CONFIG(self), FALSE);
+
+    return g_strcmp0(message_rule(self->root, "on_unfiltered"), "pass") == 0;
+}
+
+guint
+lc_config_get_podomation_deadline(LcConfig *self)
+{
+    const gchar *value;
+    guint64 seconds = DEADLINE_DEFAULT;
+
+    g_return_val_if_fail(LC_IS_CONFIG(self), DEADLINE_DEFAULT);
+
+    value = message_rule(self->root, "deadline_seconds");
+    if (value != NULL)
+        (void)g_ascii_string_to_unsigned(value, 10, 1, DEADLINE_MAX,
+                                         &seconds, NULL);
+    return (guint)seconds;
 }
 
 /* ---- OTel section ---- */

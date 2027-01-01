@@ -15,6 +15,7 @@
 #include "channel/lc-email-channel-private.h"
 #include "session/lc-session-manager-private.h"
 #include "session/lc-session-private.h"
+#include "podomation/lc-podomation-private.h"
 #include "session/lc-message-tracker-private.h"
 #include "core/lc-message-private.h"
 #include "core/lc-app-private.h"
@@ -119,6 +120,11 @@ lc_active_provider_free(LcActiveProvider *ap)
  * judged by the guardian, on a worker again: a context with @place set
  * is put back at the head meanwhile (receive_hold()).
  *
+ * The podomation rules come before the post_receive hooks, in the same
+ * queue (VENTURE #1144): a context is put in it, its rules run
+ * (receive_filter()), and then its hooks.  A rule may wait for an answer,
+ * and what has come after it waits behind it like behind a hook.
+ *
  * The app is a weak reference (VENTURE #342): the hooks run on a worker
  * for as long as they take, and the app can be disposed meanwhile -- a
  * shutdown, or a reload that rebuilds it.  A queued context is owned by its
@@ -137,7 +143,20 @@ typedef struct {
     gchar            *output;        /* the hooks' stdout, or NULL */
     gboolean          running;       /* hooks on a worker */
     gboolean          ready;         /* hooks done, or none to run */
+    gboolean          filtering;     /* its podomation rules are not done */
+    gboolean          dropped;       /* goes no further */
+    gboolean          starting;      /* receive_filter() is on the stack with
+                                      * it, and frees it when it is @gone */
+    gboolean          gone;
+    LcPodFilter      *filter;        /* borrowed: on its way, see
+                                      * lc_pod_filters_begin() */
 } PostRecvCtx;
+
+/* When a room was last told that a message was not processed. */
+typedef struct {
+    gint64 at;
+    guint  left_out;
+} FilterNotice;
 
 /*
  * SttCtx:
@@ -413,6 +432,7 @@ struct _LcApp {
     gchar           **guarded_roots;       /* app_guard_agent_dirs() */
     LcGuardianManager *guardian_manager;   /* nullable: guardian middleware */
     LcPodomation     *podomation;         /* nullable: podomation integration */
+    GHashTable       *filter_notices;     /* "channel\nroom" -> FilterNotice */
     LcCostBudget     *cost_budget;        /* nullable: cost tracking */
     LcModelPriceTable *price_table;      /* nullable: token -> USD pricing */
     LcProviderHealth *provider_health;    /* nullable: provider health tracking */
@@ -528,6 +548,10 @@ static void receive_release(LcApp         *self,
                             const gchar   *key,
                             gconstpointer  place);
 
+static guint receive_drop_held(LcApp       *self,
+                               const gchar *session_key,
+                               const gchar *room,
+                               const gchar *message_id);
 static void receive_enqueue(LcApp            *self,
                             gboolean          pre,
                             LcChannel        *channel,
@@ -2553,6 +2577,10 @@ on_clawtilla_turn_cancel(
         }
     }
 
+    /* One that waits for its rules */
+    if (receive_drop_held(self, NULL, room_id, message_id) > 0)
+        return LC_CLAWTILLA_CANCEL_DROPPED;
+
     return LC_CLAWTILLA_CANCEL_ABSENT;
 }
 
@@ -3595,6 +3623,7 @@ lc_app_save_sessions_for_shutdown(LcApp *self)
 }
 
 static void app_send_unspoken(LcApp *self);
+static void app_stop_filters(LcApp *self);
 
 /*
  * app_answer_held_turns:
@@ -3611,12 +3640,12 @@ static void
 app_answer_held_turns(LcApp *self)
 {
     self->stopping = TRUE;
-    if (self->session_manager == NULL)
-        return;
 
     g_main_context_push_thread_default(self->main_context);
+    app_stop_filters(self);
     app_send_unspoken(self);
-    lc_session_manager_close(self->session_manager);
+    if (self->session_manager != NULL)
+        lc_session_manager_close(self->session_manager);
     g_main_context_pop_thread_default(self->main_context);
 }
 
@@ -3711,6 +3740,9 @@ lc_app_dispose(GObject *object)
 
     /* Messages still waiting on post_receive hooks are dropped with the
      * app; one whose hooks are still running is freed by its callback. */
+    self->stopping = TRUE;
+    app_stop_filters(self);
+    g_clear_pointer(&self->filter_notices, g_hash_table_unref);
     g_clear_pointer(&self->post_receive_queues, g_hash_table_unref);
 
     lc_source_remove(self->config_reload_timer);
@@ -9876,6 +9908,8 @@ process_msg_after_stt(SttCtx *ctx, gchar *transcript)
 static void
 post_recv_ctx_free(PostRecvCtx *ctx)
 {
+    if (ctx->filter != NULL)
+        lc_pod_filter_cancel(g_steal_pointer(&ctx->filter), NULL, NULL);
     g_weak_ref_clear(&ctx->app);
     g_clear_object(&ctx->channel);
     g_clear_pointer(&ctx->msg, lc_inbound_message_free);
@@ -9883,6 +9917,20 @@ post_recv_ctx_free(PostRecvCtx *ctx)
     g_free(ctx->key);
     g_free(ctx->output);
     g_slice_free(PostRecvCtx, ctx);
+}
+
+/* Lets go of a context that is in no queue any more: whoever is at work on
+ * it frees it then. */
+static void
+post_recv_ctx_discard(PostRecvCtx *ctx)
+{
+    if (ctx->starting) {
+        ctx->gone = TRUE;
+        if (ctx->filter != NULL)
+            lc_pod_filter_cancel(g_steal_pointer(&ctx->filter), NULL, NULL);
+    } else if (!ctx->running) {
+        post_recv_ctx_free(ctx);
+    }
 }
 
 /* A queue goes with the app.  A context whose hooks still run is left
@@ -9893,10 +9941,8 @@ post_receive_queue_free(gpointer data)
     GQueue      *queue = (GQueue *)data;
     PostRecvCtx *ctx;
 
-    while ((ctx = (PostRecvCtx *)g_queue_pop_head(queue)) != NULL) {
-        if (!ctx->running)
-            post_recv_ctx_free(ctx);
-    }
+    while ((ctx = (PostRecvCtx *)g_queue_pop_head(queue)) != NULL)
+        post_recv_ctx_discard(ctx);
     g_queue_free(queue);
 }
 
@@ -9936,7 +9982,9 @@ post_receive_drain(
         if (head == NULL)
             return;
 
-        if (head->pre)
+        if (head->dropped)
+            ;
+        else if (head->pre)
             process_msg_after_hooks(self, head->channel, head->msg,
                                     head->output);
         else if (!head->place)
@@ -10064,6 +10112,76 @@ receive_release(LcApp *self, const gchar *key, gconstpointer place)
     post_receive_drain(self, key);
 }
 
+/* Whether @now has hooks to run before it goes on. */
+static gboolean
+receive_has_hooks(LcApp *self, gboolean pre, const LcInboundMessage *now)
+{
+    LcHooks *hooks = lc_config_get_hooks(self->config);
+
+    return hooks != NULL &&
+           lc_hooks_has_commands_for_channel(hooks,
+               lc_inbound_message_get_channel_id(now),
+               pre ? LC_HOOK_PRE_RECEIVE : LC_HOOK_POST_RECEIVE);
+}
+
+/* Starts the hooks of @ctx, which is in its queue, or lets it go on. */
+static void
+receive_run_hooks(LcApp *self, PostRecvCtx *ctx)
+{
+    LcInboundMessage *now = ctx->pre ? ctx->msg : ctx->filtered_msg;
+
+    if (!receive_has_hooks(self, ctx->pre, now)) {
+        g_autofree gchar *key = g_strdup(ctx->key);
+
+        ctx->ready = TRUE;
+        post_receive_drain(self, key);
+        return;
+    }
+
+    ctx->running = TRUE;
+    lc_hooks_run_async(
+        lc_config_get_hooks(self->config),
+        ctx->pre ? LC_HOOK_PRE_RECEIVE : LC_HOOK_POST_RECEIVE,
+        lc_inbound_message_get_channel_id(now),
+        lc_inbound_message_get_room_id(now),
+        lc_inbound_message_get_sender_id(now),
+        NULL,  /* no session key yet */
+        lc_inbound_message_get_body(now),
+        NULL, NULL, NULL, NULL,
+        self->receive_stop,
+        on_post_receive_done,
+        ctx);
+}
+
+/* Puts a message at the end of the queue called @key. */
+static PostRecvCtx *
+receive_push(
+    LcApp            *self,
+    const gchar      *key,
+    gboolean          pre,
+    LcChannel        *channel,
+    LcInboundMessage *msg,
+    LcInboundMessage *filtered_msg
+){
+    PostRecvCtx *ctx = g_slice_new0(PostRecvCtx);
+    GQueue      *queue = g_hash_table_lookup(self->post_receive_queues, key);
+
+    g_weak_ref_init(&ctx->app, self);
+    ctx->channel      = g_object_ref(channel);
+    ctx->msg          = lc_inbound_message_copy(msg);
+    ctx->filtered_msg = filtered_msg;
+    ctx->key          = g_strdup(key);
+    ctx->pre          = pre;
+
+    if (queue == NULL) {
+        queue = g_queue_new();
+        g_hash_table_insert(self->post_receive_queues, g_strdup(key),
+                            queue);
+    }
+    g_queue_push_tail(queue, ctx);
+    return ctx;
+}
+
 /*
  * receive_enqueue:
  * @pre: the pre_receive hooks, or else the post_receive ones
@@ -10085,24 +10203,11 @@ receive_enqueue(
 ){
     /* What the hooks are shown: the message as it is now */
     LcInboundMessage *now = pre ? msg : filtered_msg;
-    LcHookPoint       point = pre ? LC_HOOK_PRE_RECEIVE
-                                  : LC_HOOK_POST_RECEIVE;
-    LcHooks          *hooks;
-    gboolean          run_hooks;
     g_autofree gchar *key = receive_queue_key(self, pre, now);
-    GQueue           *queue = NULL;
-    PostRecvCtx      *ctx;
 
-    hooks = lc_config_get_hooks(self->config);
-    run_hooks = (hooks != NULL &&
-                 lc_hooks_has_commands_for_channel(hooks,
-                     lc_inbound_message_get_channel_id(now), point));
-
-    if (key != NULL)
-        queue = (GQueue *)g_hash_table_lookup(self->post_receive_queues,
-                                              key);
-
-    if (key == NULL || (!run_hooks && queue == NULL)) {
+    if (key == NULL ||
+        (!receive_has_hooks(self, pre, now) &&
+         !g_hash_table_contains(self->post_receive_queues, key))) {
         if (pre)
             process_msg_after_hooks(self, channel, msg, NULL);
         else
@@ -10111,40 +10216,275 @@ receive_enqueue(
         return;
     }
 
-    ctx = g_slice_new0(PostRecvCtx);
-    g_weak_ref_init(&ctx->app, self);
-    ctx->channel      = g_object_ref(channel);
-    ctx->msg          = lc_inbound_message_copy(msg);
-    ctx->filtered_msg = filtered_msg;
-    ctx->key          = g_strdup(key);
-    ctx->pre          = pre;
+    receive_run_hooks(self, receive_push(self, key, pre, channel, msg,
+                                         filtered_msg));
+}
 
-    if (queue == NULL) {
-        queue = g_queue_new();
-        g_hash_table_insert(self->post_receive_queues, g_strdup(key),
-                            queue);
+/* ------------------------------------------------------------------ */
+/* Podomation rules: the message waits for them (VENTURE #1144)        */
+/* ------------------------------------------------------------------ */
+
+#define FILTER_NOTICE_US (60 * G_USEC_PER_SEC)
+
+/*
+ * Tells @msg's room that it was not processed, at most once a minute, and
+ * then how many more there were.  Fixed words: not the message's, nor what
+ * rule it was or what went wrong.  Sent unreported, so that no rule on
+ * on_message_delivered answers it, and marked as a failure, so that it is
+ * not taken for the answer.
+ */
+static void
+receive_tell_unfiltered(
+    LcApp                  *self,
+    LcChannel              *channel,
+    const LcInboundMessage *msg
+){
+    g_autofree gchar *room = g_strconcat(
+        lc_inbound_message_get_channel_id(msg), "\n",
+        lc_inbound_message_get_room_id(msg), NULL);
+    g_autoptr(LcOutboundMessage) notice = NULL;
+    g_autofree gchar *text = NULL;
+    FilterNotice *last;
+    gint64 now = g_get_monotonic_time();
+
+    if (self->filter_notices == NULL)
+        self->filter_notices = g_hash_table_new_full(
+            g_str_hash, g_str_equal, g_free, g_free);
+
+    last = g_hash_table_lookup(self->filter_notices, room);
+    if (last != NULL && now - last->at < FILTER_NOTICE_US) {
+        last->left_out++;
+        return;
     }
-    g_queue_push_tail(queue, ctx);
+    if (last == NULL) {
+        /* A minute old says nothing any more: whoever can open rooms
+         * does not make this grow. */
+        if (g_hash_table_size(self->filter_notices) >= 256) {
+            GHashTableIter iter;
+            gpointer value;
 
-    if (!run_hooks) {
+            g_hash_table_iter_init(&iter, self->filter_notices);
+            while (g_hash_table_iter_next(&iter, NULL, &value))
+                if (now - ((FilterNotice *)value)->at >= FILTER_NOTICE_US)
+                    g_hash_table_iter_remove(&iter);
+        }
+        last = g_new0(FilterNotice, 1);
+        g_hash_table_insert(self->filter_notices, g_steal_pointer(&room),
+                            last);
+    }
+
+    text = last->left_out > 0
+        ? g_strdup_printf("Your message was not processed: its filter did "
+                          "not finish. So it was with %u before it.",
+                          last->left_out)
+        : g_strdup("Your message was not processed: its filter did not "
+                   "finish.");
+    last->at = now;
+    last->left_out = 0;
+
+    notice = lc_outbound_message_new(
+        lc_inbound_message_get_channel_id(msg),
+        lc_inbound_message_get_room_id(msg), NULL, text, NULL,
+        lc_inbound_message_get_thread_id(msg));
+    lc_outbound_message_set_failure(notice,
+                                    "the message's filter did not finish");
+    lc_channel_send_message_unreported(channel, notice);
+}
+
+/* The rules are done with @ctx, which is in its queue: on to its hooks, or
+ * no further. */
+static void
+receive_filtered(
+    LcApp              *self,
+    PostRecvCtx        *ctx,
+    LcPodFilterVerdict  verdict,
+    const gchar        *body
+){
+    ctx->filtering = FALSE;
+
+    if (self->stopping || verdict != LC_POD_FILTER_PASS) {
+        g_autofree gchar *key = g_strdup(ctx->key);
+
+        if (self->stopping)
+            g_message("Dropping message from '%s': the app is stopping",
+                      lc_inbound_message_get_sender_id(ctx->msg));
+        else if (verdict == LC_POD_FILTER_UNDECIDED)
+            receive_tell_unfiltered(self, ctx->channel, ctx->filtered_msg);
+        else
+            g_info("Message dropped by podomation filter");
+        ctx->dropped = TRUE;
         ctx->ready = TRUE;
         post_receive_drain(self, key);
         return;
     }
 
-    ctx->running = TRUE;
-    lc_hooks_run_async(
-        hooks,
-        point,
-        lc_inbound_message_get_channel_id(now),
-        lc_inbound_message_get_room_id(now),
-        lc_inbound_message_get_sender_id(now),
-        NULL,  /* no session key yet */
-        lc_inbound_message_get_body(now),
-        NULL, NULL, NULL, NULL,
-        self->receive_stop,
-        on_post_receive_done,
-        ctx);
+    /* Derived, never rebuilt: see lc_podomation_filter_inbound() (#711) */
+    if (body != NULL) {
+        LcInboundMessage *rewritten = lc_inbound_message_with_body(
+            ctx->filtered_msg, body);
+
+        lc_inbound_message_free(ctx->filtered_msg);
+        ctx->filtered_msg = rewritten;
+    }
+    receive_run_hooks(self, ctx);
+}
+
+static void
+on_receive_filtered(
+    LcPodFilterVerdict  verdict,
+    const gchar        *body,
+    gpointer            user_data
+){
+    PostRecvCtx      *ctx = user_data;
+    g_autoptr(LcApp)  self = g_weak_ref_get(&ctx->app);
+
+    /* Its queue is there, or this would have been cancelled with it. */
+    ctx->filter = NULL;
+    g_return_if_fail(self != NULL);
+    receive_filtered(self, ctx, verdict, body);
+}
+
+/*
+ * The first step of every way down: nothing waits for its rules any more,
+ * and a message that did goes no further, for no turn starts.
+ */
+static void
+app_stop_filters(LcApp *self)
+{
+    guint messages = receive_drop_held(self, NULL, NULL, NULL);
+
+    if (messages > 0)
+        g_message("Stopping: %u message(s) were still waiting for their "
+                  "rules", messages);
+}
+
+/*
+ * receive_filter:
+ * @filtered_msg: (transfer full): the message after the plugins' filters
+ *
+ * Step 2b: the podomation rules, and then receive_enqueue().  With no rule
+ * on on_message it goes straight there.  Otherwise it is put in the queue
+ * before its rules run: a rule may wait in a loop in there, and what comes
+ * meanwhile has to be behind it.
+ */
+static void
+receive_filter(
+    LcApp            *self,
+    LcChannel        *channel,
+    LcInboundMessage *msg,
+    LcInboundMessage *filtered_msg
+){
+    g_autoptr(LcApp)   alive = g_object_ref(self);
+    g_autofree gchar  *key = NULL;
+    g_autofree gchar  *body = NULL;
+    LcPodFilterVerdict verdict;
+    PostRecvCtx       *ctx;
+    gboolean           decided;
+
+    if (self->podomation == NULL ||
+        !lc_podomation_filter_needed(self->podomation,
+                                     LC_POD_FILTER_INBOUND)) {
+        receive_enqueue(self, FALSE, channel, msg, filtered_msg);
+        return;
+    }
+
+    key = receive_queue_key(self, FALSE, filtered_msg);
+    if (key == NULL || self->stopping) {
+        /* On its way down: there is nowhere to wait, and no turn to have. */
+        g_message("Dropping message from '%s': the app is stopping",
+                  lc_inbound_message_get_sender_id(filtered_msg));
+        lc_inbound_message_free(filtered_msg);
+        return;
+    }
+
+    ctx = receive_push(self, key, FALSE, channel, msg, filtered_msg);
+    ctx->filtering = TRUE;
+    ctx->starting = TRUE;
+    decided = lc_podomation_filter_begin_inbound(
+        self->podomation, ctx->filtered_msg, key, &ctx->filter, &verdict,
+        &body, on_receive_filtered, ctx);
+    ctx->starting = FALSE;
+
+    if (ctx->gone) {
+        /* Stopped or dropped from a loop in there */
+        post_recv_ctx_free(ctx);
+        return;
+    }
+    if (decided)
+        receive_filtered(self, ctx, verdict, body);
+}
+
+/*
+ * Drops the messages of one session, or of any, that wait for their rules,
+ * and those behind them.  With @room only the clawtilla channel's for that
+ * room, and with @message_id only that one.
+ *
+ * Returns: how many
+ */
+static guint
+receive_drop_held(
+    LcApp       *self,
+    const gchar *session_key,
+    const gchar *room,
+    const gchar *message_id
+){
+    g_autoptr(GPtrArray) keys = g_ptr_array_new_with_free_func(g_free);
+    GHashTableIter iter;
+    gpointer name;
+    guint n = 0;
+    guint i;
+
+    if (self->post_receive_queues == NULL)
+        return 0;
+
+    /* A drain at the end starts turns, and may change the table. */
+    g_hash_table_iter_init(&iter, self->post_receive_queues);
+    while (g_hash_table_iter_next(&iter, &name, NULL)) {
+        if (!g_str_has_prefix(name, "post "))
+            continue;
+        if (session_key == NULL ||
+            g_strcmp0((const gchar *)name + strlen("post "),
+                      session_key) == 0)
+            g_ptr_array_add(keys, g_strdup(name));
+    }
+
+    for (i = 0; i < keys->len; i++) {
+        GQueue *queue = g_hash_table_lookup(self->post_receive_queues,
+                                            g_ptr_array_index(keys, i));
+        gboolean held = FALSE;
+        GList *l;
+        GList *next;
+
+        for (l = queue != NULL ? queue->head : NULL; l != NULL; l = next) {
+            PostRecvCtx *ctx = l->data;
+
+            next = l->next;
+            held = held || ctx->filtering;
+            if (!held || ctx->place || ctx->dropped)
+                continue;
+            if (room != NULL &&
+                (g_strcmp0(lc_inbound_message_get_channel_id(ctx->msg),
+                           "clawtilla") != 0 ||
+                 g_strcmp0(lc_inbound_message_get_room_id(ctx->msg),
+                           room) != 0))
+                continue;
+            if (message_id != NULL &&
+                g_strcmp0(lc_inbound_message_get_message_id(ctx->msg),
+                          message_id) != 0)
+                continue;
+
+            n++;
+            if (ctx->running) {
+                /* Its hooks end first; on_post_receive_done() drains. */
+                ctx->dropped = TRUE;
+                continue;
+            }
+            g_queue_delete_link(queue, l);
+            post_recv_ctx_discard(ctx);
+        }
+        post_receive_drain(self, g_ptr_array_index(keys, i));
+    }
+    return n;
 }
 
 /**
@@ -10593,9 +10933,16 @@ process_msg_after_hooks(
                     GCancellable      *pending;
                     LcOutboundMessage *response;
                     const gchar       *reply_text;
+                    guint              held;
 
                     s_key   = lc_router_resolve_session_key(self->router,
                                   (LcInboundMessage *)check_msg);
+
+                    /* What waits for its rules, before the turn ends and
+                     * lets the next of it go. */
+                    held = receive_drop_held(self, s_key, NULL, NULL);
+
+                    /* Looked up now: a drop may have let a turn go. */
                     pending = session_cancellable_running(self, s_key);
 
                     if (pending != NULL) {
@@ -10603,6 +10950,8 @@ process_msg_after_hooks(
                         g_object_set_data(G_OBJECT(pending), USER_STOP_KEY,
                                           GINT_TO_POINTER(1));
                         g_cancellable_cancel(pending);
+                        reply_text = "Stopped.";
+                    } else if (held > 0) {
                         reply_text = "Stopped.";
                     } else {
                         reply_text = "No active task to stop.";
@@ -11595,25 +11944,9 @@ process_msg_after_hooks(
     if (filtered_msg == NULL)
         filtered_msg = lc_inbound_message_copy(msg);
 
-    /* ---- 2b. Podomation inbound filter ---- */
-    if (self->podomation != NULL &&
-        lc_podomation_is_running(self->podomation))
-    {
-        LcInboundMessage *pod_result;
-
-        pod_result = lc_podomation_filter_inbound(self->podomation,
-                                                   filtered_msg);
-        lc_inbound_message_free(filtered_msg);
-        filtered_msg = pod_result;
-
-        if (filtered_msg == NULL) {
-            g_info("Message dropped by podomation filter");
-            return;
-        }
-    }
-
-    /* ---- 3. post_receive hooks: on a worker, released in order ---- */
-    receive_enqueue(self, FALSE, channel, msg, filtered_msg);
+    /* ---- 2b. Podomation rules, waited for, and then
+     * ---- 3. post_receive hooks on a worker; released in order ---- */
+    receive_filter(self, channel, msg, filtered_msg);
 }
 
 /*

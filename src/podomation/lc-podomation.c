@@ -8,12 +8,12 @@
  *
  * LcPodomation owns a PodEngine and the LcPodModule (lc_event).
  * It wires libreclaw signals to podomation events via the module,
- * and provides synchronous in-flight message filtering through the
- * intercept context pattern.
+ * and puts messages and replies through its rules (lc-pod-filter.c).
  */
 
 #include "libreclaw.h"
 #include "podomation/lc-pod-module-private.h"
+#include "podomation/lc-podomation-private.h"
 
 /* ------------------------------------------------------------------ */
 /* Private structure                                                    */
@@ -33,6 +33,14 @@ struct _LcPodomation {
 	gchar        *config_yaml;   /* serialized podomation config YAML */
 	gchar        *dsl_text;      /* inline DSL from libreclaw config */
 	gboolean      enabled;       /* master enable switch */
+
+	/* Message filters */
+	LcConfig     *config;        /* owned: read for each message, so that a
+	                              * hot reload counts from the next one */
+	LcPodFilters *filters;       /* owned while running */
+	gboolean      rules_lost;    /* there are rules, and when not running
+	                              * nobody runs them */
+	guint         deadline_ms;   /* a test's, or 0 */
 };
 
 G_DEFINE_FINAL_TYPE(LcPodomation, lc_podomation, G_TYPE_OBJECT)
@@ -86,9 +94,9 @@ build_event_dict(const gchar *first_key, ...)
 
 /*
  * on_channel_message_received removed: on_message events are now
- * emitted exclusively by lc_podomation_filter_inbound(), which
- * provides the intercept context needed for block_message / modify_message.
- * This avoids double-emission and ensures handlers can filter messages.
+ * dispatched by the message filters alone (lc-pod-filter.c), which wait
+ * for their rules and know which message a verdict is for.  The signal
+ * "event-fired" is not emitted for them.
  */
 
 static void
@@ -364,7 +372,7 @@ wire_signals(LcPodomation *self)
 		return;
 
 	/* Channel manager — channel-registered (message-received is
-	 * handled via lc_podomation_filter_inbound in the pipeline) */
+	 * handled by the message filters in the pipeline) */
 	chan_mgr = lc_app_get_channel_manager(self->app);
 	if (chan_mgr != NULL) {
 		id = g_signal_connect(chan_mgr, "channel-registered",
@@ -429,6 +437,7 @@ lc_podomation_finalize(GObject *object)
 
 	g_clear_object(&self->engine);
 	g_clear_object(&self->module);
+	g_clear_object(&self->config);
 	g_free(self->config_yaml);
 	g_free(self->dsl_text);
 
@@ -470,6 +479,7 @@ lc_podomation_new(gpointer config)
 
 	/* Read podomation settings from libreclaw config */
 	if (lc_config != NULL) {
+		self->config = g_object_ref(lc_config);
 		self->enabled = lc_config_get_podomation_enabled(lc_config);
 		self->config_yaml =
 			lc_config_get_podomation_config_yaml(lc_config);
@@ -512,12 +522,160 @@ lc_podomation_set_app(LcPodomation *self, gpointer app)
 	self->app = app;
 }
 
+/* ------------------------------------------------------------------ */
+/* Block rules that may fail without a word                             */
+/* ------------------------------------------------------------------ */
+
+static gboolean statements_block_in_try(GPtrArray *statements,
+                                        gboolean   caught);
+
+static gboolean
+binding_blocks(const PodDslBinding *binding)
+{
+	guint i;
+
+	if (g_strcmp0(binding->handler_name, LC_POD_HANDLER_BLOCK_MESSAGE) == 0)
+		return TRUE;
+	for (i = 0; binding->pipe_stages != NULL &&
+	     i < binding->pipe_stages->len; i++) {
+		const PodDslHandlerRef *stage =
+			g_ptr_array_index(binding->pipe_stages, i);
+
+		if (g_strcmp0(stage->handler_name,
+		              LC_POD_HANDLER_BLOCK_MESSAGE) == 0)
+			return TRUE;
+	}
+	return FALSE;
+}
+
+/* @caught: whether a failure of @statement is caught further out. */
+static gboolean
+statement_blocks_in_try(
+	const PodDslStatement *statement,
+	gboolean               caught
+){
+	guint i;
+
+	switch (statement->kind) {
+	case POD_DSL_STMT_BINDING:
+		return (caught && binding_blocks(statement->binding)) ||
+		       (statement->binding->handler_sync != NULL &&
+		        statements_block_in_try(
+		            statement->binding->handler_sync->body_stmts,
+		            caught));
+	case POD_DSL_STMT_TRY:
+		return statements_block_in_try(
+			statement->try_block->body_stmts, TRUE) ||
+		       statements_block_in_try(
+			statement->try_block->error_stmts, caught);
+	case POD_DSL_STMT_CONDITIONAL:
+		for (i = 0; statement->conditional->elif_branches != NULL &&
+		     i < statement->conditional->elif_branches->len; i++) {
+			const PodDslElifBranch *branch = g_ptr_array_index(
+				statement->conditional->elif_branches, i);
+
+			if (statements_block_in_try(branch->stmts, caught))
+				return TRUE;
+		}
+		return statements_block_in_try(
+			statement->conditional->then_stmts, caught) ||
+		       statements_block_in_try(
+			statement->conditional->else_stmts, caught);
+	case POD_DSL_STMT_SYNC:
+		return statements_block_in_try(
+			statement->sync_block->body_stmts, caught);
+	case POD_DSL_STMT_SEQUENTIAL:
+		return statements_block_in_try(
+			statement->sequential_block->body_stmts, caught);
+	case POD_DSL_STMT_RETRY:
+		return statements_block_in_try(
+			statement->retry_block->body_stmts, caught);
+	case POD_DSL_STMT_FOREACH:
+		return statements_block_in_try(
+			statement->foreach_block->body_stmts, caught);
+	case POD_DSL_STMT_FUNC_DECL:
+		return statements_block_in_try(
+			statement->func_decl->body_stmts, caught);
+	default:
+		return FALSE;
+	}
+}
+
+static gboolean
+statements_block_in_try(
+	GPtrArray *statements,
+	gboolean   caught
+){
+	guint i;
+
+	for (i = 0; statements != NULL && i < statements->len; i++)
+		if (statement_blocks_in_try(g_ptr_array_index(statements, i),
+		                            caught))
+			return TRUE;
+	return FALSE;
+}
+
+/*
+ * Says so, once, when @dsl has a block rule inside a `try`.  A failure that
+ * is caught counts as if the rule had run, so the message passes when the
+ * rule could not tell.  What an `include` brings is not looked into, nor are
+ * a function that is called inside a `try`, or the host's own rules.
+ */
+static void
+warn_block_in_try(const gchar *dsl)
+{
+	g_autoptr(PodDslParser) parser = pod_dsl_parser_new();
+	PodDslProgram *program = pod_dsl_parser_parse(parser, dsl, NULL);
+
+	if (program == NULL)
+		return;
+	if (statements_block_in_try(program->statements, FALSE))
+		g_warning("Podomation: a rule calls block_message inside a try. "
+		          "A failure in there is caught, and a message whose rule "
+		          "has failed then passes. Move the rule out of the try.");
+	pod_dsl_program_free(program);
+}
+
+static gboolean start_engine(LcPodomation *self, GError **error);
+
 gboolean
 lc_podomation_start(LcPodomation *self, GError **error)
 {
-	PodModuleManager *mgr;
-
 	g_return_val_if_fail(LC_IS_PODOMATION(self), FALSE);
+
+	if (!start_engine(self, error)) {
+		/*
+		 * The app goes on without them, but not as if there were no
+		 * rules: what they were to hold back is not let through for a
+		 * mistake in the configuration.
+		 */
+		if (!self->running && self->enabled)
+			self->rules_lost =
+				(self->dsl_text != NULL &&
+				 self->dsl_text[0] != '\0') ||
+				(self->config_yaml != NULL &&
+				 strstr(self->config_yaml, "pods") != NULL);
+		return FALSE;
+	}
+	if (!self->running)
+		return TRUE;    /* disabled */
+
+	self->rules_lost = TRUE;
+	self->filters = lc_pod_filters_new(self->engine, self->module,
+		g_main_context_get_thread_default());
+	if (self->dsl_text != NULL)
+		warn_block_in_try(self->dsl_text);
+	if (self->engine_owned &&
+	    pod_config_get_pods_dsl(pod_engine_get_config(self->engine)) != NULL)
+		warn_block_in_try(pod_config_get_pods_dsl(
+			pod_engine_get_config(self->engine)));
+	return TRUE;
+}
+
+static gboolean
+start_engine(LcPodomation *self, GError **error)
+{
+	PodModuleManager *mgr;
 
 	if (self->running) {
 		g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_FAILED,
@@ -735,6 +893,19 @@ lc_podomation_stop(LcPodomation *self)
 	self->running = FALSE;
 
 	/*
+	 * First of all what is still on its way through the rules, while the
+	 * engine is there to be told: on a shared one it would go on, and the
+	 * rules with it, for messages of an app that is gone.
+	 */
+	if (self->filters != NULL) {
+		guint n = lc_pod_filters_stop(g_steal_pointer(&self->filters));
+
+		if (n > 0)
+			g_message("Podomation: stopped with %u message(s) still "
+			          "waiting for their rules", n);
+	}
+
+	/*
 	 * Our module, whoever owns the engine.  The handlers first and by
 	 * name: on a shared engine the module was registered after start,
 	 * so it is not active and deactivate() leaves them connected, to
@@ -743,6 +914,9 @@ lc_podomation_stop(LcPodomation *self)
 	if (self->module != NULL) {
 		lc_pod_module_disconnect_signals(self->module);
 		pod_module_deactivate(POD_MODULE(self->module));
+		/* A host's rule may call lc_event for as long as the engine is
+		 * there, and the app may go now. */
+		lc_pod_module_set_app(self->module, NULL);
 	}
 
 	/* Stop the engine — only if we own it.  A shared engine is the
@@ -762,74 +936,186 @@ lc_podomation_is_running(LcPodomation *self)
 	return self->running;
 }
 
+/* ------------------------------------------------------------------ */
+/* Message filters                                                      */
+/* ------------------------------------------------------------------ */
+
+/*
+ * Whether there are message rules that nobody is running: they were stopped,
+ * or never started for a mistake in them.  Nothing was filtered then, and a
+ * message does not pass for that (VENTURE #1144).
+ */
+static gboolean
+rules_are_lost(LcPodomation *self)
+{
+	return !self->running && self->rules_lost;
+}
+
+static void
+read_rules(
+	LcPodomation     *self,
+	LcPodFilterRules *rules
+){
+	rules->pass = self->config != NULL &&
+		lc_config_get_podomation_unfiltered_passes(self->config);
+	rules->deadline_ms = self->deadline_ms != 0 ? self->deadline_ms
+		: 1000 * (self->config != NULL
+			? lc_config_get_podomation_deadline(self->config) : 30);
+}
+
+/* @text as a rule can see it: a variant's string has to be UTF-8. */
+static GVariant *
+field(const gchar *text)
+{
+	if (text == NULL)
+		return g_variant_new_string("");
+	if (g_utf8_validate(text, -1, NULL))
+		return g_variant_new_string(text);
+	return g_variant_new_take_string(g_utf8_make_valid(text, -1));
+}
+
+/*
+ * Every field is there, an empty string when there is nothing: a rule's
+ * condition on one that is missing is false and would let the message by.
+ */
+static GVariant *
+inbound_fields(const LcInboundMessage *msg)
+{
+	return build_event_dict(
+		"sender",    field(lc_inbound_message_get_sender_id(msg)),
+		"channel",   field(lc_inbound_message_get_channel_id(msg)),
+		"room",      field(lc_inbound_message_get_room_id(msg)),
+		"body",      field(lc_inbound_message_get_body(msg)),
+		"thread_id", field(lc_inbound_message_get_thread_id(msg)),
+		"origin",    field(NULL),
+		NULL);
+}
+
+static GVariant *
+outbound_fields(
+	const LcOutboundMessage *msg,
+	const gchar             *session,
+	const gchar             *model
+){
+	return build_event_dict(
+		"channel",     field(lc_outbound_message_get_channel_id(msg)),
+		"room",        field(lc_outbound_message_get_target_room(msg)),
+		"body",        field(lc_outbound_message_get_body(msg)),
+		"html_body",   field(lc_outbound_message_get_html_body(msg)),
+		"thread_id",   field(lc_outbound_message_get_thread_id(msg)),
+		"session_key", field(session),
+		"model",       field(model),
+		NULL);
+}
+
+static gboolean
+filter_begin(
+	LcPodomation        *self,
+	LcPodFilterKind      kind,
+	const gchar         *session,
+	GVariant            *fields,
+	LcPodFilter        **request,
+	LcPodFilterVerdict  *verdict,
+	gchar              **body,
+	LcPodFilterDone      done,
+	gpointer             user_data
+){
+	g_autoptr(GVariant) sunk = g_variant_ref_sink(fields);
+	LcPodFilterRules rules;
+
+	read_rules(self, &rules);
+	if (self->running)
+		return lc_pod_filters_begin(self->filters, kind, session, sunk,
+		                            &rules, request, verdict, body, done,
+		                            user_data);
+
+	if (request != NULL)
+		*request = NULL;
+	*body = NULL;
+	*verdict = rules_are_lost(self) && !rules.pass
+		? LC_POD_FILTER_UNDECIDED : LC_POD_FILTER_PASS;
+	return TRUE;
+}
+
+gboolean
+lc_podomation_filter_needed(
+	LcPodomation    *self,
+	LcPodFilterKind  kind
+){
+	g_return_val_if_fail(LC_IS_PODOMATION(self), TRUE);
+
+	return self->running ? lc_pod_filters_needed(self->filters, kind)
+	                     : rules_are_lost(self);
+}
+
+gboolean
+lc_podomation_filter_begin_inbound(
+	LcPodomation            *self,
+	const LcInboundMessage  *msg,
+	const gchar             *session,
+	LcPodFilter            **request,
+	LcPodFilterVerdict      *verdict,
+	gchar                  **body,
+	LcPodFilterDone          done,
+	gpointer                 user_data
+){
+	return filter_begin(self, LC_POD_FILTER_INBOUND, session,
+	                    inbound_fields(msg), request, verdict, body, done,
+	                    user_data);
+}
+
+gboolean
+lc_podomation_filter_begin_outbound(
+	LcPodomation             *self,
+	const LcOutboundMessage  *msg,
+	const gchar              *session,
+	const gchar              *model,
+	LcPodFilter             **request,
+	LcPodFilterVerdict       *verdict,
+	gchar                   **body,
+	LcPodFilterDone           done,
+	gpointer                  user_data
+){
+	return filter_begin(self, LC_POD_FILTER_OUTBOUND, session,
+	                    outbound_fields(msg, session, model), request,
+	                    verdict, body, done, user_data);
+}
+
+void
+lc_podomation_set_filter_times(
+	LcPodomation *self,
+	guint         deadline_ms,
+	gint64        pause_us
+){
+	self->deadline_ms = deadline_ms;
+	if (self->filters != NULL)
+		lc_pod_filters_set_pause(self->filters, pause_us);
+}
+
 LcInboundMessage *
 lc_podomation_filter_inbound(LcPodomation           *self,
                              const LcInboundMessage *msg)
 {
-	LcPodInterceptCtx *ctx;
-	GVariant *data;
-	LcInboundMessage *result;
+	LcPodFilterVerdict verdict;
+	g_autofree gchar *body = NULL;
 
 	g_return_val_if_fail(LC_IS_PODOMATION(self), NULL);
 	g_return_val_if_fail(msg != NULL, NULL);
 
-	if (!self->running || self->module == NULL)
-		return lc_inbound_message_copy(msg);
-
-	/* Set up intercept context */
-	ctx = lc_pod_intercept_ctx_new();
-
-	/* Build event data and emit synchronously */
-	data = build_event_dict(
-		"sender",    g_variant_new_string(S(lc_inbound_message_get_sender_id(msg))),
-		"channel",   g_variant_new_string(S(lc_inbound_message_get_channel_id(msg))),
-		"room",      g_variant_new_string(S(lc_inbound_message_get_room_id(msg))),
-		"body",      g_variant_new_string(S(lc_inbound_message_get_body(msg))),
-		"thread_id", g_variant_new_string(S(lc_inbound_message_get_thread_id(msg))),
-		NULL);
+	lc_podomation_filter_begin_inbound(self, msg, NULL, NULL, &verdict,
+	                                   &body, NULL, NULL);
+	if (verdict != LC_POD_FILTER_PASS)
+		return NULL;
 
 	/*
-	 * The verdict is tied to this event's data, not to a module: see
-	 * lc_pod_verdict_open().  Our reference keeps the address ours until
-	 * the context is closed.
+	 * Derived, never rebuilt: a new message would be trusted, allow
+	 * $OVERRIDE and state no reply quote.  with_body() keeps the
+	 * sender's trust, overrides_allowed, attachments and session
+	 * fields, and never widens what counts as the sender's own text
+	 * (VENTURE #711).
 	 */
-	g_variant_ref_sink(data);
-	lc_pod_verdict_open(data, ctx);
-	lc_pod_module_emit_event(self->module,
-	                         LC_POD_EVENT_MESSAGE_RECEIVED, data);
-	lc_pod_verdict_close(data);
-	g_variant_unref(data);
-
-	/* Evaluate verdict */
-	switch (ctx->verdict) {
-	case LC_POD_VERDICT_BLOCK:
-		g_info("Podomation blocked inbound message: %s",
-		       ctx->block_reason ? ctx->block_reason : "(no reason)");
-		result = NULL;
-		break;
-
-	case LC_POD_VERDICT_MODIFY:
-		g_info("Podomation modified inbound message body");
-		/*
-		 * Derived, never rebuilt: a new message would be trusted, allow
-		 * $OVERRIDE and state no reply quote.  with_body() keeps the
-		 * sender's trust, overrides_allowed, attachments and session
-		 * fields, and never widens what counts as the sender's own text
-		 * (VENTURE #711).
-		 */
-		result = lc_inbound_message_with_body(
-			msg, ctx->modified_body != NULL ? ctx->modified_body : "");
-		break;
-
-	case LC_POD_VERDICT_ALLOW:
-	default:
-		result = lc_inbound_message_copy(msg);
-		break;
-	}
-
-	lc_pod_intercept_ctx_free(ctx);
-
-	return result;
+	return body != NULL ? lc_inbound_message_with_body(msg, body)
+	                    : lc_inbound_message_copy(msg);
 }
 
 /*
@@ -839,9 +1125,9 @@ lc_podomation_filter_inbound(LcPodomation           *self,
  * stays marked as failed, in fixed words: its failure text is the first
  * line of the reply being replaced.
  */
-static LcOutboundMessage *
-outbound_with_body(const LcOutboundMessage *msg,
-                   const gchar             *body)
+LcOutboundMessage *
+lc_podomation_outbound_with_body(const LcOutboundMessage *msg,
+                                 const gchar             *body)
 {
 	LcOutboundMessage *derived;
 	GPtrArray *mentions;
@@ -877,62 +1163,19 @@ LcOutboundMessage *
 lc_podomation_filter_outbound(LcPodomation            *self,
                               const LcOutboundMessage *msg)
 {
-	LcPodInterceptCtx *ctx;
-	GVariant *data;
-	LcOutboundMessage *result;
+	LcPodFilterVerdict verdict;
+	g_autofree gchar *body = NULL;
 
 	g_return_val_if_fail(LC_IS_PODOMATION(self), NULL);
 	g_return_val_if_fail(msg != NULL, NULL);
 
-	if (!self->running || self->module == NULL)
-		return lc_outbound_message_copy(msg);
+	lc_podomation_filter_begin_outbound(self, msg, NULL, NULL, NULL,
+	                                    &verdict, &body, NULL, NULL);
+	if (verdict != LC_POD_FILTER_PASS)
+		return NULL;
 
-	/* Set up intercept context */
-	ctx = lc_pod_intercept_ctx_new();
-
-	/* Build event data and emit synchronously */
-	data = build_event_dict(
-		"channel",   g_variant_new_string(S(lc_outbound_message_get_channel_id(msg))),
-		"room",      g_variant_new_string(S(lc_outbound_message_get_target_room(msg))),
-		"body",      g_variant_new_string(S(lc_outbound_message_get_body(msg))),
-		"html_body", g_variant_new_string(S(lc_outbound_message_get_html_body(msg))),
-		"thread_id", g_variant_new_string(S(lc_outbound_message_get_thread_id(msg))),
-		NULL);
-
-	/*
-	 * The verdict is tied to this event's data, not to a module: see
-	 * lc_pod_verdict_open().  Our reference keeps the address ours until
-	 * the context is closed.
-	 */
-	g_variant_ref_sink(data);
-	lc_pod_verdict_open(data, ctx);
-	lc_pod_module_emit_event(self->module,
-	                         LC_POD_EVENT_RESPONSE_GENERATED, data);
-	lc_pod_verdict_close(data);
-	g_variant_unref(data);
-
-	/* Evaluate verdict */
-	switch (ctx->verdict) {
-	case LC_POD_VERDICT_BLOCK:
-		g_info("Podomation blocked outbound message: %s",
-		       ctx->block_reason ? ctx->block_reason : "(no reason)");
-		result = NULL;
-		break;
-
-	case LC_POD_VERDICT_MODIFY:
-		g_info("Podomation modified outbound message body");
-		result = outbound_with_body(msg, ctx->modified_body);
-		break;
-
-	case LC_POD_VERDICT_ALLOW:
-	default:
-		result = lc_outbound_message_copy(msg);
-		break;
-	}
-
-	lc_pod_intercept_ctx_free(ctx);
-
-	return result;
+	return body != NULL ? lc_podomation_outbound_with_body(msg, body)
+	                    : lc_outbound_message_copy(msg);
 }
 
 LcPodModule *
@@ -948,14 +1191,13 @@ lc_podomation_get_module(LcPodomation *self)
  * @self: an #LcPodomation
  *
  * Whether a live reply must wait until the turn ends because a rule may
- * see it.  Any pod made from lc_event counts, whatever its rules are on:
- * an event name may be a glob or a regular expression, and a rule in a
- * block, in a function or in inline code is in no list of bindings, so
- * which rules would run on the response cannot be read off the engine.
- * Without such a pod no event of libreclaw reaches the engine at all.
- * Not running is not a block (a filter plugin is a separate question).
- * A running engine that cannot be asked is one: the safe side is to send
- * the reply whole.
+ * see it: a rule on `on_response` in a pod made from lc_event, by whatever
+ * pattern and wherever in the program (pod_engine_has_rules_for()).  Rules
+ * on other events do not count (Since 0.54.0).
+ *
+ * In any doubt it is %TRUE, and the reply is sent whole: an `include`, a
+ * direct call that would run for every event, a pod that has lost its
+ * source, rules that are in the configuration and are not running.
  *
  * Returns: %TRUE when live and last must fall back to end
  *
@@ -964,24 +1206,7 @@ lc_podomation_get_module(LcPodomation *self)
 gboolean
 lc_podomation_blocks_reply_parts(LcPodomation *self)
 {
-	GPtrArray *pods;
-	guint i;
+	g_return_val_if_fail(LC_IS_PODOMATION(self), TRUE);
 
-	g_return_val_if_fail(LC_IS_PODOMATION(self), FALSE);
-
-	if (!self->running)
-		return FALSE;
-
-	pods = self->engine != NULL ? pod_engine_get_pods(self->engine) : NULL;
-	if (pods == NULL)
-		return TRUE;
-
-	for (i = 0; i < pods->len; i++) {
-		PodModule *source = pod_pod_get_source(g_ptr_array_index(pods, i));
-
-		if (source == NULL || LC_IS_POD_MODULE(source))
-			return TRUE;
-	}
-
-	return FALSE;
+	return lc_podomation_filter_needed(self, LC_POD_FILTER_OUTBOUND);
 }

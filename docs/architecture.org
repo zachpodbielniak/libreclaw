@@ -356,11 +356,11 @@ Signals: ="plugin-loaded"=, ="plugin-activated"=, ="plugin-deactivated"=, ="plug
 See [[file:plugins.org][Plugin Development]] for a full guide.
 
 *** Podomation Integration (=src/podomation/=)
-*LcPodomation* -- Embeds a =PodEngine= into the application, bridging libreclaw's GObject signals into podomation's DSL-driven event pipeline. When enabled, creates a PodEngine from the embedded config, registers the =lc_event= module, connects to component signals, and starts the engine alongside the application lifecycle. Provides synchronous in-flight message filtering (block or modify messages before processing).
+*LcPodomation* -- Embeds a =PodEngine= into the application, bridging libreclaw's GObject signals into podomation's DSL-driven event pipeline. When enabled, creates a PodEngine from the embedded config, registers the =lc_event= module, connects to component signals, and starts the engine alongside the application lifecycle. Puts messages and replies through the rules before they go on (=lc-pod-filter.c=): each waits for its own, in its conversation's order and up to a deadline.
 
 *LcPodModule* -- The =lc_event= module implementation. Implements both =PodEventSource= and =PodEventHandler= interfaces. Emits 20 event types (messages, provider health, sessions, channels, cron, etc.) and handles 12 actions (send messages, block/modify in-flight messages, set models, reset sessions, etc.).
 
-*LcPodInterceptCtx* -- Mutable context for synchronous in-flight message interception. Shared between the message filter and the podomation handler during event dispatch. Carries the verdict (ALLOW, BLOCK, MODIFY) and any modified body or block reason.
+*LcPodInterceptCtx* -- Mutable context of one message on its way through the rules. Shared between the message filter and the podomation handlers. Carries the verdict (ALLOW, BLOCK, MODIFY) and any modified body or block reason.
 
 See [[file:podomation.org][Podomation Integration]] for configuration and DSL usage.
 

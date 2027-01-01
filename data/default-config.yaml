@@ -1799,6 +1799,13 @@ session:
 # podomation:
 #   enabled: true
 #
+#   # A message or reply whose rules did not all run to their end -- one
+#   # failed, was not done in time, or the engine was stopped -- is held
+#   # back ("block") or goes on ("pass").
+#   message_rules:
+#     on_unfiltered: block
+#     deadline_seconds: 30      # 1 to 600
+#
 #   # The pods: section contains DSL rules. The lc_event module
 #   # is automatically registered; declare a pod to bind to it:
 #   #

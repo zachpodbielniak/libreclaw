@@ -2356,9 +2356,13 @@ Integrates the [[https://github.com/example/podomation][podomation]] DSL-driven 
 See [[file:podomation.org][Podomation Integration]] for a full guide.
 
 *** Top-Level Keys
-| Key       | Type    | Default | Description                  |
-|-----------+---------+---------+------------------------------|
-| =enabled= | boolean | =false= | Enable the podomation engine |
+| Key                              | Type    | Default | Description                                                                 |
+|----------------------------------+---------+---------+-----------------------------------------------------------------------------|
+| =enabled=                        | boolean | =false= | Enable the podomation engine                                                |
+| =message_rules.on_unfiltered=    | string  | =block= | (Since 0.54.0) What becomes of a message or reply whose rules did not all run to their end: =block= holds it back, =pass= lets it through. See [[file:podomation.org#message-rules][Messages that wait for their rules]] |
+| =message_rules.deadline_seconds= | integer | =30=    | (Since 0.54.0) How long a message or reply waits for its rules, 1 to 600    |
+
+Any other value, or another key in =message_rules=, is an error: the agent does not start with it, and a hot reload keeps what it has. Both settings count from the next message after a reload. Before 0.54.0 a message whose rules failed or were late went through; =on_unfiltered: pass= keeps that, except that it is now waited for.
 
 *** Embedded Config (=podomation.config=)
 The =config= sub-key holds a standard podomation engine configuration, embedded directly in libreclaw's config file. This is the same structure as podomation's standalone =config.yaml=.

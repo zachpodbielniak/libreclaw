@@ -1001,34 +1001,6 @@ test_reply_quote_command_hook(void)
 }
 
 /*
- * Answers a message-received event with a MODIFY on the lc_event module
- * itself, while lc_podomation_filter_inbound() holds its interception
- * context ("rewritten " + the body), which it finds by the event's data.
- */
-static void
-on_pod_event_modify(
-	LcPodModule *module,
-	const gchar *event_name,
-	GVariant    *event_data,
-	gpointer     user_data
-){
-	g_autofree gchar *body = NULL;
-	g_autofree gchar *rewritten = NULL;
-	GVariant *params;
-
-	(void)user_data;
-	if (g_strcmp0(event_name, LC_POD_EVENT_MESSAGE_RECEIVED) != 0)
-		return;
-	g_assert_true(g_variant_lookup(event_data, "body", "s", &body));
-	rewritten = g_strconcat("rewritten ", body, NULL);
-	params = g_variant_ref_sink(g_variant_new("(s)", rewritten));
-	g_assert_true(pod_event_handler_handle_event(
-		POD_EVENT_HANDLER(module), LC_POD_HANDLER_MODIFY_MESSAGE,
-		event_data, params, NULL));
-	g_variant_unref(params);
-}
-
-/*
  * The rule itself, on lc_podomation_filter_inbound(): a MODIFY derives
  * the message, never rebuilds it (VENTURE #711).  An untrusted sender
  * stays untrusted, a message whose $OVERRIDE the channel refused stays
@@ -1057,7 +1029,9 @@ test_podomation_modify_derives(void)
 		"podomation:\n"
 		"  enabled: \"true\"\n"
 		"  dsl: |\n"
-		"    pod lc = lc_event->new();\n",
+		"    pod lc = lc_event->new();\n"
+		"    lc->on_message\n"
+		"        => lc_event->modify_message(\"rewritten {event->body}\");\n",
 		-1, NULL));
 	g_assert_true(lc_config_load_from_path(config, path, &error));
 	g_assert_no_error(error);
@@ -1067,8 +1041,6 @@ test_podomation_modify_derives(void)
 	g_assert_true(lc_podomation_start(pod, &error));
 	g_assert_no_error(error);
 	g_assert_true(lc_podomation_is_running(pod));
-	g_signal_connect(lc_podomation_get_module(pod), "event-fired",
-	                 G_CALLBACK(on_pod_event_modify), NULL);
 
 	msg = lc_inbound_message_new("matrix", OWNER, "Zach", "!r:x", NULL, body,
 	                             0);

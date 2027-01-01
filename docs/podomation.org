@@ -4,9 +4,9 @@ LibreClaw embeds the [[../deps/podomation/][podomation]] DSL-driven event pipeli
 ** Overview
 The integration consists of three components in =src/podomation/=:
 
-- *LcPodomation* -- Owns the =PodEngine=, manages lifecycle (start/stop), loads embedded config from =podomation.config= in libreclaw's YAML, and provides in-flight message filtering.
+- *LcPodomation* -- Owns the =PodEngine=, manages lifecycle (start/stop), loads embedded config from =podomation.config= in libreclaw's YAML, and puts messages and replies through the rules (=lc-pod-filter.c=).
 - *LcPodModule* -- The =lc_event= module. Implements both =PodEventSource= (emits events when libreclaw signals fire) and =PodEventHandler= (executes actions when DSL rules trigger).
-- *LcPodInterceptCtx* -- Shared context for synchronous in-flight message interception (block/modify before AI processing or delivery).
+- *LcPodInterceptCtx* -- What the rules decided about one message (block/modify before AI processing or delivery).
 
 ** Quick Start
 Add a =podomation:= section to your =config.yaml=:
@@ -128,7 +128,7 @@ These events are emitted by the =lc_event= module when the corresponding librecl
 | Event                  | Payload                                                        | Description                                     |
 |------------------------+----------------------------------------------------------------+-------------------------------------------------|
 | =on_message=           | =sender=, =channel=, =room=, =body=, =thread_id=, =origin=     | Inbound message received (before AI processing) |
-| =on_response=          | =session_key=, =body=, =html_body=, =model=, =channel=, =room= | AI response generated (before delivery)         |
+| =on_response=          | =session_key=, =body=, =html_body=, =model=, =channel=, =room=, =thread_id= | AI response generated (before delivery) |
 | =on_message_delivered= | =channel=, =room=, =body=                                      | Message successfully delivered to channel       |
 | =on_message_failed=    | =channel=, =room=, =body=, =error=                             | Message delivery failed                         |
 
@@ -197,26 +197,79 @@ Both =lc_event->block_message()= and =<pod>->block_message()= work, from any num
 
 A modified inbound message keeps the sender's trust, attachments and session fields. A modified reply keeps its room, thread, mentions and attachments; its HTML body and its split into parts are dropped, since both are the old text. The reply of a turn that ended in an error stays marked as failed, with the fixed reason "the turn ended in an error" in place of the first line of the old text.
 
-*The verdict has to be given before the filter returns.* It is not, and the message goes through unfiltered, when:
-
-- the engine is busy: a handler of any rule is waiting for an answer, so the event is queued and its rules run later
-- the rule itself waits for such an answer before it calls =block_message= or =modify_message=
-
-No module that comes with podomation waits in this way today (=pod_pending_wait()=); a host application's or a third party's may, and so does any handler on a shared engine whose =handler_timeout_seconds= is not 0 while it runs.
-
-The log then says that the message was NOT blocked or modified, with its channel and room and never its text: at most one line a minute for each event and call, and the next line gives the number left out. Do not rely on these rules for access control in a configuration that also has rules that wait; use the channel's own sender allow list for that.
+*A message waits for its rules* (since 0.54.0). Before, a rule that waited for an answer, or ran while the engine was busy with another, gave its verdict after the message had gone through. What holds now is in [[#message-rules][Messages that wait for their rules]].
 
 Only the reply as a whole is filtered. Text a channel has already streamed while the turn ran is not taken back, and command answers, cron output and error notices do not pass through =on_response=.
 
 Other limits:
 
-- A pipe stage after =block_message= or =modify_message= runs even when the verdict came too late, so a =| lc_event->send_notice(...)= that reports a block may be untrue. The log line is what counts.
-- A rule that fails stops the later rules of the same pod for that event. Other pods still run theirs. After five failures in a row a pod is off for 60 seconds, and one more failure then turns it off again (the engine's defaults). So put block rules first, and in a pod of their own.
+- A rule that fails stops the later rules of the same pod for that event. Other pods still run theirs. After five failures in a row a pod is off for 60 seconds, and one more failure then turns it off again (the engine's defaults). A message is not filtered then, and =on_unfiltered= decides what becomes of it, for all of those 60 seconds.
 - =!= commands and plugin commands are handled before =on_message=. The API's inject endpoint and the dashboard's chat run neither =on_message= nor =on_response=.
-- Events the engine drops (a full queue, a stop, a reload) never run their rules. libreclaw logs nothing about them.
+- Other events the engine drops (a full queue, a stop, a reload) never run their rules. libreclaw logs nothing about them.
 - A blocked or changed reply stays in the model's own session as the model wrote it, so a later turn may repeat it, and the dashboard's history, read from that transcript, shows it.
 - =pre_receive= hooks, and the audit log when it records message text, see the original inbound text.
 - A changed reply has no HTML, so a Matrix room shows its markdown as written.
+
+*** Messages that wait for their rules
+:PROPERTIES:
+:CUSTOM_ID: message-rules
+:END:
+(Since 0.54.0, VENTURE #1144.) A message, and a reply, goes on when every rule that may be on it has run to its end and none has blocked it. Only a message whose own rule waits is held, and nothing else: the agent goes on with its other conversations, its timers and its channels. With no rule on =on_message= or =on_response= nothing is dispatched at all.
+
+**** When the rules do not finish
+A message was /not filtered/ when a rule failed or could not be run, when its rules were not done in time, or when the engine was stopped, reloaded or never started for a mistake in the rules. =podomation.message_rules.on_unfiltered= says what becomes of it:
+
+#+begin_src yaml
+podomation:
+  enabled: true
+  message_rules:
+    on_unfiltered: block     # or "pass"
+    deadline_seconds: 30     # 1 to 600
+#+end_src
+
+| What happened                                                    | =block= (the default) | =pass=               |
+|------------------------------------------------------------------+-----------------------+----------------------|
+| every rule ran to its end                                        | goes on               | goes on              |
+| a rule called =block_message=, whatever came after that          | blocked               | blocked              |
+| a rule failed, and no =try= caught it                            | held back             | goes on              |
+| a rule's pod is off after failures, or its circuit breaker open  | held back             | goes on              |
+| the deadline passed                                              | held back             | goes on              |
+| the engine was stopped or reloaded meanwhile                     | held back             | goes on              |
+| the engine does not run, or a host's reload has removed the rules | held back             | goes on              |
+| too many of the conversation's messages wait already             | held back             | goes on              |
+
+A =modify_message= that was recorded before that is kept with =pass=: a redaction is not undone because a later rule was slow.
+
+The room is told of a message that was held back, in its thread: "Your message was not processed: its filter did not finish." At most once a minute for each room; the next one gives the number that was left out. In the place of a reply goes "The reply was not sent: its filter did not finish." Neither says what the message was, which rule it was or what went wrong, no rule sees them, and =on_message_delivered= is not raised for them. The log says why, at most once a minute. A message or reply that a rule blocked is dropped without a word, as before.
+
+A mistake in =message_rules= is refused: the agent does not start, and a hot reload keeps the configuration it has. A change counts from the next message on.
+
+**** Time
+The deadline runs from the moment the message comes, also while it waits for others of its conversation to be asked about.
+
+After three deadlines in a row nobody waits for a slow rule for a minute, or a far end that is gone would cost every message its 30 seconds. A message whose rules end by themselves still passes or is blocked in that time; one whose rule would wait is given up at once. Then one message is waited for again, and its answer ends the pause. This is counted for the agent as a whole.
+
+On a host's engine whose =handler_timeout_seconds= is not 0 (cmacs), every handler is waited for inside the engine. Messages that come meanwhile are queued and not put on top of that. A deadline that passes there counts, but takes effect when the handler ends or reaches the engine's own timeout.
+
+**** Order
+Rules start in the order in which messages come. Messages of one conversation go on strictly in that order: one that had nothing to wait for waits behind one that has. Replies do the same, and so does the line that says why a turn failed. Conversations do not wait for each other.
+
+Of one conversation three messages are asked about at a time, and its reply besides, so that whoever writes to a room cannot keep the agent from answering. Each pod with a rule on the event takes one of these places. Thirty-two more messages wait, and one past that is not filtered. All conversations together have 48 of the engine's 64 places.
+
+=!stop= is never held. It gives up the conversation's held messages, those behind them and its held replies, and answers "Stopped.". So does =chat.cancel= from clawtilla for one message. Other commands are not held either, and so overtake a held message: after =!close_session= it lands in the new conversation.
+
+**** Writing a rule that blocks
+- Block on a positive match: =where event->body =~ "..."=. With =!~= a field that is not there, or a name you mistyped, decides the other way.
+- Not inside =try=: a failure that is caught counts as if the rule had run, and the message passes. libreclaw warns about such a rule when it starts. It looks at =podomation.dsl= and =config.pods=, not into an =include=, a function that is called inside a =try=, or a host's own rules. The =on_failure= of a =retry= catches failures too.
+- Not behind =modify_message= or another step that may end its pipe (=... | lc_event->block_message()=): the steps after that do not run, and the event still counts as having run. Behind a handler that gives the answer, such as an =http= call, it is in its place.
+- In a pod of its own, so that no other rule's failures turn it off or keep it from running, and above anything that may =break= or =return= at the top of the program.
+- Take a rule for a pod that does not exist as a mistake: it can never run, and every message it may have been on is not filtered. podomation warns about it when the first such message comes.
+
+Every field in the tables above is always there for =on_message= and =on_response=, as an empty string when there is nothing to say. =thread_id= is in both, and =origin= is always empty.
+
+Nobody who calls =lc_podomation_filter_inbound()= or =_outbound()= in C can wait: a rule that does is given up there, and =on_unfiltered= decides. libreclaw itself does not call them any more.
+
+Rules see the engine as it is when the message comes, before events that are queued behind another rule. The ="event-fired"= signal of the =lc_event= template is no longer emitted for these two events.
 
 *** Session Control
 | Handler                | Arguments              | Description                                |
@@ -320,10 +373,10 @@ if (!lc_podomation_start(pod, &error)) {
     g_error_free(error);
 }
 
-/* In-flight filtering (called by LcApp message pipeline) */
+/* In-flight filtering, for a caller that cannot wait */
 LcInboundMessage *filtered = lc_podomation_filter_inbound(pod, msg);
 if (filtered == NULL) {
-    /* Message was blocked by a DSL rule */
+    /* Blocked by a DSL rule, or not filtered and held back */
 }
 
 /* Direct access to the lc_event module */
