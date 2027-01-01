@@ -296,7 +296,7 @@ With this configuration, rooms or cron jobs can reference providers by name in t
 - The path is absolute, or begins with =~/=, which is the home directory of the user libreclaw runs as (the same in =ai.providers= and =ai.fallbacks=; before 0.48.0 only =ai.fallbacks= read it so, and elsewhere the CLI was given the =~= and used a directory of that name in the workspace). Any other path is refused: every turn on that login fails and says so.
 - With =ai.confine_tools= a directory in the workspace is refused as well, whichever links lead there: what is in it, hooks included, is run by the CLI on this host. Move it out of the workspace and change =config_dir=. A login that was kept in =<workspace>/~= is moved or made again the same way.
 - The directory is not created. Log in once with the variable set, e.g. =CLAUDE_CONFIG_DIR=~/.claude-work claude= or =CODEX_HOME=~/.codex-work codex login=.
-- Accounts are per CLI type within one instance: a session swapped from claude to codex lands on codex's account, never on Claude's directory. Two =ai.providers= entries of the same CLI type with different directories cannot both apply; the first listed wins.
+- Accounts are per CLI type within one instance: a session swapped from claude to codex lands on codex's account, never on Claude's directory. Two =ai.providers= entries of the same CLI type with different directories cannot both apply; the first listed that names a =config_dir= wins, and a later one does not replace it. A reload that no longer names a =config_dir= or a =command= for a CLI type takes that value off sessions already open. The =command= follows the same first-listed rule.
 - Every client a session builds gets it, including the ones per-room overrides and smart routing build per message.
 
 #+begin_src yaml
@@ -345,7 +345,7 @@ channels:
 #+end_src
 
 *** Claude settings (=ai.claude.settings_path=) (Since 0.27.0)
-Extra Claude settings for claude-code and claude-code-tmux sessions, as a file path (=~/= is expanded) or a JSON string: hooks, usually. claude-code passes them as =--settings=; claude-code-tmux already writes =--settings= for its readiness hooks and merges these in, appending hook arrays per event. A host that gates tool calls with a =PreToolUse= hook names its settings file here. Every session is given this path, its account directory and its configured command when the session is created, and again at the start of a turn that has a prepare step. A configuration reload pushes the three onto sessions that are already open.
+Extra Claude settings for claude-code and claude-code-tmux sessions, as a file path (=~/= is expanded) or a JSON string: hooks, usually. claude-code passes them as =--settings=; claude-code-tmux already writes =--settings= for its readiness hooks and merges these in, appending hook arrays per event. A host that gates tool calls with a =PreToolUse= hook names its settings file here. Every session is given this path, its account directory and its configured command when the session is created, and again at the start of a turn that has a prepare step. A configuration reload pushes the three onto sessions that are already open. A key the new configuration does not name is taken off. Prompt jobs (=libreclaw subagent-run=, and =hatch= / =skill new=) are given the same three when they start, and a job whose =config_dir= the CLI cannot take does not run.
 
 #+begin_src yaml
 ai:

@@ -1119,15 +1119,16 @@ session_apply_steerable(LcSession *self)
 static void
 session_apply_cli_command(LcSession *self)
 {
-    const gchar *command;
+    const gchar *command = NULL;
 
-    if (self->ai_client == NULL || !AI_IS_ACP_CLIENT(self->ai_client) ||
-        self->cli_commands == NULL)
+    if (self->ai_client == NULL || !AI_IS_ACP_CLIENT(self->ai_client))
         return;
 
-    command = g_hash_table_lookup(self->cli_commands, "acp");
-    if (command != NULL)
-        ai_acp_client_set_command(AI_ACP_CLIENT(self->ai_client), command);
+    if (self->cli_commands != NULL)
+        command = g_hash_table_lookup(self->cli_commands, "acp");
+
+    /* NULL takes off a command the configuration no longer names. */
+    ai_acp_client_set_command(AI_ACP_CLIENT(self->ai_client), command);
 }
 
 static void

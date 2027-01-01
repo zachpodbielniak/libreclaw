@@ -2449,6 +2449,235 @@ test_every_session_gets_the_account(void)
 	fx_clear(&restored);
 }
 
+static void
+write_account_claude(Fx *fx)
+{
+	g_autofree gchar *body = g_strdup_printf(
+		"#!/bin/sh\n"
+		"{\n"
+		"printf 'account:%%s\\n' \"$CLAUDE_CONFIG_DIR\"\n"
+		"printf 'done\\n'\n"
+		"} >> '%s/args'\n"
+		"cat >/dev/null\n"
+		"if [ -e '%s/limited' ]; then\n"
+		"  echo 'API Error: Claude usage limit reached' >&2\n"
+		"  exit 1\n"
+		"fi\n"
+		"printf '%%s\\n' '{"
+		"\"type\":\"result\",\"subtype\":\"success\","
+		"\"is_error\":false,\"result\":\"answer\","
+		"\"session_id\":\"sid\","
+		"\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}'\n",
+		fx->dir, fx->dir);
+
+	write_script(fx->dir, "claude", "CLAUDE_CODE_PATH", body);
+}
+
+static void
+write_account_codex(Fx *fx)
+{
+	g_autofree gchar *body = g_strdup_printf(
+		"#!/bin/sh\n"
+		"printf 'codex:%%s\\n' \"$CODEX_HOME\" >> '%s/args'\n"
+		"cat >/dev/null\n"
+		"echo '{\"type\":\"thread.started\",\"thread_id\":\"thr\"}'\n"
+		"echo '{\"type\":\"turn.started\"}'\n"
+		"echo '{\"type\":\"item.completed\",\"item\":{\"id\":\"i\","
+		"\"type\":\"agent_message\",\"text\":\"from-codex\"}}'\n"
+		"echo '{\"type\":\"turn.completed\",\"usage\":{"
+		"\"input_tokens\":1,\"output_tokens\":1}}'\n",
+		fx->dir);
+
+	write_script(fx->dir, "codex", "CODEX_PATH", body);
+}
+
+/* The last line of @text that starts with @prefix. */
+static const gchar *
+last_prefixed(const gchar *text, const gchar *prefix)
+{
+	const gchar *p = text;
+	const gchar *last = NULL;
+	gsize n = strlen(prefix);
+
+	if (text == NULL)
+		return NULL;
+	while ((p = strstr(p, prefix)) != NULL) {
+		last = p;
+		p += n;
+	}
+	return last;
+}
+
+/*
+ * Two claude-code directories: the first wins.  A codex provider's
+ * directory does not replace the fallback's own.
+ */
+static void
+test_first_config_dir_wins(void)
+{
+	Fx fx = { 0 };
+	g_autofree gchar *first = NULL;
+	g_autofree gchar *second = NULL;
+	g_autofree gchar *table = NULL;
+	g_autofree gchar *own = NULL;
+	g_autofree gchar *rest = NULL;
+	g_autofree gchar *text = NULL;
+	g_autofree gchar *limited = NULL;
+	const gchar *line;
+
+	fx.dir = g_dir_make_tmp("lc-turns-XXXXXX", NULL);
+	fx.config_path = g_build_filename(fx.dir, "config.yaml", NULL);
+	first = g_build_filename(fx.dir, "first", NULL);
+	second = g_build_filename(fx.dir, "second", NULL);
+	table = g_build_filename(fx.dir, "table", NULL);
+	own = g_build_filename(fx.dir, "own", NULL);
+	g_assert_cmpint(g_mkdir_with_parents(first, 0700), ==, 0);
+	g_assert_cmpint(g_mkdir_with_parents(second, 0700), ==, 0);
+	g_assert_cmpint(g_mkdir_with_parents(table, 0700), ==, 0);
+	g_assert_cmpint(g_mkdir_with_parents(own, 0700), ==, 0);
+	write_account_claude(&fx);
+	write_account_codex(&fx);
+	rest = g_strdup_printf(
+		"ai:\n"
+		"  default: main\n"
+		"  providers:\n"
+		"    - name: main\n"
+		"      provider: claude-code\n"
+		"      model: opus\n"
+		"      config_dir: %s\n"
+		"    - name: later\n"
+		"      provider: claude-code\n"
+		"      model: sonnet\n"
+		"      config_dir: %s\n"
+		"    - name: spare\n"
+		"      provider: codex-cli\n"
+		"      model: gpt\n"
+		"      config_dir: %s\n"
+		"  fallbacks:\n"
+		"    - provider: codex-cli\n"
+		"      model: gpt\n"
+		"      config_dir: %s\n",
+		first, second, table, own);
+	write_config(&fx, rest);
+	fx.sink = g_object_new(TEST_TYPE_SINK_CHANNEL, NULL);
+	fx_start(&fx);
+
+	g_assert_cmpstr(ask(&fx, "room", "one"), ==, "answer");
+	text = recorded_text(&fx);
+	line = last_prefixed(text, "account:");
+	g_assert_nonnull(line);
+	g_assert_true(g_str_has_prefix(line, "account:"));
+	g_assert_true(g_str_has_prefix(line + 8, first));
+	g_assert_false(g_str_has_prefix(line + 8, second));
+
+	limited = g_build_filename(fx.dir, "limited", NULL);
+	g_assert_true(g_file_set_contents(limited, "", -1, NULL));
+	g_assert_cmpstr(ask(&fx, "room", "two"), ==, "from-codex");
+	g_free(text);
+	text = recorded_text(&fx);
+	line = last_prefixed(text, "codex:");
+	g_assert_nonnull(line);
+	g_assert_true(g_str_has_prefix(line + 6, own));
+	g_assert_false(g_str_has_prefix(line + 6, table));
+	fx_clear(&fx);
+}
+
+/* A reload that drops config_dir leaves the next turn on the default. */
+static void
+test_reload_drops_config_dir(void)
+{
+	Fx fx = { 0 };
+	g_autofree gchar *account = NULL;
+	g_autofree gchar *with_dir = NULL;
+	g_autofree gchar *text = NULL;
+	g_autoptr(GError) error = NULL;
+	const gchar *line;
+	const gchar *without =
+		"ai:\n"
+		"  default: main\n"
+		"  providers:\n"
+		"    - name: main\n"
+		"      provider: claude-code\n"
+		"      model: opus\n";
+
+	fx.dir = g_dir_make_tmp("lc-turns-XXXXXX", NULL);
+	fx.config_path = g_build_filename(fx.dir, "config.yaml", NULL);
+	account = g_build_filename(fx.dir, "account", NULL);
+	g_assert_cmpint(g_mkdir_with_parents(account, 0700), ==, 0);
+	write_account_claude(&fx);
+	with_dir = g_strdup_printf(
+		"ai:\n"
+		"  default: main\n"
+		"  providers:\n"
+		"    - name: main\n"
+		"      provider: claude-code\n"
+		"      model: opus\n"
+		"      config_dir: %s\n",
+		account);
+	write_config(&fx, with_dir);
+	fx.sink = g_object_new(TEST_TYPE_SINK_CHANNEL, NULL);
+	fx_start(&fx);
+
+	g_assert_cmpstr(ask(&fx, "room", "one"), ==, "answer");
+	text = recorded_text(&fx);
+	line = last_prefixed(text, "account:");
+	g_assert_nonnull(line);
+	g_assert_true(g_str_has_prefix(line + 8, account));
+
+	write_config(&fx, without);
+	g_assert_true(lc_config_reload(lc_app_get_config(fx.app), &error));
+	g_assert_no_error(error);
+	g_assert_cmpstr(ask(&fx, "room", "two"), ==, "answer");
+	g_free(text);
+	text = recorded_text(&fx);
+	line = last_prefixed(text, "account:");
+	g_assert_nonnull(line);
+	g_assert_true(g_str_has_prefix(line, "account:\n"));
+	fx_clear(&fx);
+}
+
+/* A reload that drops command takes it off the open acp client. */
+static void
+test_reload_drops_command(void)
+{
+	Fx fx = { 0 };
+	LcSession *session;
+	AiCliClient *client;
+	g_autoptr(GError) error = NULL;
+	const gchar *with =
+		"ai:\n"
+		"  default: agent\n"
+		"  providers:\n"
+		"    - name: agent\n"
+		"      provider: acp\n"
+		"      model: m\n"
+		"      command: \"/bin/true --from-config\"\n";
+	const gchar *without =
+		"ai:\n"
+		"  default: agent\n"
+		"  providers:\n"
+		"    - name: agent\n"
+		"      provider: acp\n"
+		"      model: m\n";
+
+	fx_init(&fx, with);
+	session = lc_session_manager_get_or_create(
+		lc_app_get_session_manager(fx.app), "api:room");
+	g_assert_nonnull(session);
+	client = lc_session_get_ai_client(session);
+	g_assert_true(AI_IS_ACP_CLIENT(client));
+	g_assert_cmpstr(ai_acp_client_get_command(AI_ACP_CLIENT(client)),
+	                ==, "/bin/true --from-config");
+
+	write_config(&fx, without);
+	g_assert_true(lc_config_reload(lc_app_get_config(fx.app), &error));
+	g_assert_no_error(error);
+	client = lc_session_get_ai_client(session);
+	g_assert_true(AI_IS_ACP_CLIENT(client));
+	g_assert_null(ai_acp_client_get_command(AI_ACP_CLIENT(client)));
+	fx_clear(&fx);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -2539,6 +2768,12 @@ main(int argc, char *argv[])
 	                test_return_keeps_the_chosen_model);
 	g_test_add_func("/app-turns/account/every-session",
 	                test_every_session_gets_the_account);
+	g_test_add_func("/app-turns/account/first-dir-wins",
+	                test_first_config_dir_wins);
+	g_test_add_func("/app-turns/account/reload-drops-dir",
+	                test_reload_drops_config_dir);
+	g_test_add_func("/app-turns/account/reload-drops-command",
+	                test_reload_drops_command);
 	ret = g_test_run();
 
 	cmd = g_strdup_printf("rm -rf '%s'", home);

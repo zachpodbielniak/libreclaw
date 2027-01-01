@@ -1298,7 +1298,9 @@ resume_data_free(ResumeData *data)
  * Accounts, the command an agent is started from, and Claude settings.
  *
  * One account and one command per CLI type: the first provider of that
- * type that names one wins.  Stored before a provider is applied, because
+ * type that names one wins, and a type that no longer names one is
+ * cleared (a reload of a session that is already open included).  Stored
+ * before a provider is applied, because
  * the swap builds a fresh client and the session applies both to whatever
  * it builds.  Every turn goes through session_put_baseline(), and a
  * session is born through on_session_created_baseline(), so a path that
@@ -1310,33 +1312,27 @@ resume_data_free(ResumeData *data)
 static void
 session_apply_accounts(LcApp *self, LcSession *session)
 {
-    GPtrArray *providers;
-    guint      pi;
+    const gchar *const *types;
+    guint i;
 
     if (self == NULL || session == NULL || self->config == NULL)
         return;
 
-    providers = lc_config_get_ai_providers(self->config);
-    for (pi = 0; providers != NULL && pi < providers->len; pi++) {
-        LcProviderConfig *pc = g_ptr_array_index(providers, pi);
-        const gchar *cli_type = lc_provider_type_normalize(
-            lc_provider_config_get_provider_type(pc),
-            lc_provider_config_get_name(pc));
+    /*
+     * Every backend, not only the entries still present: a type the
+     * configuration no longer names is cleared.  The directory and the
+     * command are each the first one of that type
+     * (lc_client_factory_account_for()).
+     */
+    types = lc_client_factory_backend_types();
+    for (i = 0; types[i] != NULL; i++) {
+        const gchar *dir = NULL;
+        const gchar *command = NULL;
 
-        /* An unknown type is refused where the provider is applied. */
-        if (cli_type == NULL)
-            continue;
-
-        /* An ACP agent's command, like an account: first one wins. */
-        if (lc_provider_config_get_command(pc) != NULL)
-            lc_session_set_cli_command(
-                session, cli_type,
-                lc_config_get_ai_command_for(self->config, cli_type));
-
-        if (lc_provider_config_get_config_dir(pc) == NULL)
-            continue;
-        lc_session_set_config_dir(session, cli_type,
-                                  lc_provider_config_get_config_dir(pc));
+        lc_client_factory_account_for(self->config, types[i],
+                                      &dir, &command);
+        lc_session_set_cli_command(session, types[i], command);
+        lc_session_set_config_dir(session, types[i], dir);
     }
     lc_session_set_claude_settings(
         session, lc_config_get_ai_claude_settings(self->config));
