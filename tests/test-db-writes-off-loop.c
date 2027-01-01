@@ -2136,16 +2136,26 @@ resume_slots(gboolean clear)
 
 	db = lc_sqlite_database_new();
 	iface = LC_DATABASE_GET_IFACE(LC_DATABASE(db));
+	/*
+	 * Neither newer save.  Clearing only the resume slot still writes
+	 * known facts through the turn slot, and the restart then sends
+	 * the text instead of asking.
+	 */
 	if (clear) {
 		saved_resume_slots.save_message_resume =
 			iface->save_message_resume;
+		saved_resume_slots.save_message_turn =
+			iface->save_message_turn;
 		saved_resume_slots.mark_message_started =
 			iface->mark_message_started;
 		iface->save_message_resume = NULL;
+		iface->save_message_turn = NULL;
 		iface->mark_message_started = NULL;
 	} else {
 		iface->save_message_resume =
 			saved_resume_slots.save_message_resume;
+		iface->save_message_turn =
+			saved_resume_slots.save_message_turn;
 		iface->mark_message_started =
 			saved_resume_slots.mark_message_started;
 	}

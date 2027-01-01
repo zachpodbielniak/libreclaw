@@ -462,51 +462,122 @@ bind_text_or_null(sqlite3_stmt *stmt, gint idx, const gchar *value)
 /* Interface implementation: lifecycle                                */
 /* ================================================================= */
 
-/* The database holds whole messages.  0600 before SQLite creates the
- * WAL and shared-memory files, which copy the database file's mode.
+/* Closing any descriptor of a file drops every POSIX lock this process
+ * holds on it, including the locks SQLite holds on the database and its
+ * -shm (fcntl(2)).  These helpers never open those files.
+ *
  * A failure is logged and the open continues: a mode we could not
  * narrow is still a database the caller asked to open. */
-static void
-sqlite_prepare_private_file(const gchar *path)
+
+/* 0 created, 1 already there, -1 failed and already warned. */
+static gint
+sqlite_create_private_at(gint dirfd, const gchar *name, const gchar *display)
 {
     gint fd;
 
-    if (path == NULL || g_strcmp0(path, ":memory:") == 0)
-        return;
-
-    fd = lc_guarded_open(path, O_CREAT | O_RDWR, 0600);
-    if (fd < 0) {
-        g_warning("Failed to create '%s' mode 0600: %s",
-                  path, g_strerror(errno));
-        return;
+    /*
+     * O_EXCL: this name did not exist, so this process cannot already
+     * hold a lock on it.  Closing the descriptor drops nothing SQLite
+     * took.  The umask only clears bits, so mode 0600 needs no fchmod.
+     * EEXIST means the file appeared: the caller narrows it.
+     */
+    fd = openat(dirfd, name,
+                O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC | O_NOCTTY,
+                0600);
+    if (fd >= 0) {
+        close(fd);
+        return 0;
     }
-    if (fchmod(fd, 0600) != 0)
-        g_warning("Failed to set mode 0600 on '%s': %s",
-                  path, g_strerror(errno));
-    close(fd);
+    if (errno == EEXIST)
+        return 1;
+    g_warning("Failed to create '%s' mode 0600: %s",
+              display, g_strerror(errno));
+    return -1;
 }
 
-/* An existing file libreclaw owns.  ENOENT is the journal that WAL
- * has not created yet. */
+/* An existing regular file this uid owns, named beside @dirfd.
+ * ENOENT is the journal that WAL has not created yet.  A symbolic
+ * link is left alone. */
 static void
-sqlite_narrow_file(const gchar *path)
+sqlite_narrow_at(gint dirfd, const gchar *name, const gchar *display)
 {
-    gint fd;
+    struct stat st;
+    int flags;
 
-    if (path == NULL || path[0] == '\0')
+    if (name == NULL || name[0] == '\0')
         return;
 
-    fd = lc_guarded_open(path, O_RDWR, 0);
-    if (fd < 0) {
+    if (fstatat(dirfd, name, &st, AT_SYMLINK_NOFOLLOW) != 0) {
         if (errno != ENOENT)
             g_warning("Failed to narrow '%s' to mode 0600: %s",
-                      path, g_strerror(errno));
+                      display, g_strerror(errno));
         return;
     }
-    if (fchmod(fd, 0600) != 0)
+    if (!S_ISREG(st.st_mode) || st.st_uid != geteuid())
+        return;
+    if ((st.st_mode & 0777 & ~0600) == 0)
+        return;
+
+    /*
+     * fchmodat() with AT_SYMLINK_NOFOLLOW needs fchmodat2 (Linux 6.6,
+     * glibc 2.39).  Where that returns ENOTSUP the call is repeated
+     * without the flag.  The directory is mode 0755, so only this uid
+     * can replace the regular file just statted, and a link put there
+     * in that gap would be this uid's own.
+     */
+    flags = AT_SYMLINK_NOFOLLOW;
+    if (fchmodat(dirfd, name, 0600, flags) == 0)
+        return;
+    if (errno == ENOTSUP || errno == EOPNOTSUPP) {
+        if (fchmodat(dirfd, name, 0600, 0) == 0)
+            return;
+    }
+    g_warning("Failed to narrow '%s' to mode 0600: %s",
+              display, g_strerror(errno));
+}
+
+/* @open_path is the name SQLite will open.  @display is the path the
+ * caller passed, used only in warnings.  New -wal and -shm files copy
+ * the database file's mode, so they are not opened here either. */
+static void
+sqlite_modes_before_open(const gchar *open_path,
+                         const gchar *display,
+                         gboolean     create)
+{
+    g_autofree gchar *parent = NULL;
+    g_autofree gchar *base = NULL;
+    g_autofree gchar *wal_name = NULL;
+    g_autofree gchar *shm_name = NULL;
+    g_autofree gchar *wal_display = NULL;
+    g_autofree gchar *shm_display = NULL;
+    gint dirfd;
+    gint created;
+
+    if (open_path == NULL || open_path[0] == '\0')
+        return;
+
+    parent = g_path_get_dirname(open_path);
+    base = g_path_get_basename(open_path);
+    dirfd = lc_guarded_dir_fd(parent);
+    if (dirfd < 0) {
         g_warning("Failed to narrow '%s' to mode 0600: %s",
-                  path, g_strerror(errno));
-    close(fd);
+                  display != NULL ? display : open_path, g_strerror(errno));
+        return;
+    }
+
+    created = 1;
+    if (create)
+        created = sqlite_create_private_at(dirfd, base, display);
+    if (created == 1)
+        sqlite_narrow_at(dirfd, base, display);
+
+    wal_name = g_strconcat(base, "-wal", NULL);
+    shm_name = g_strconcat(base, "-shm", NULL);
+    wal_display = g_strconcat(display, "-wal", NULL);
+    shm_display = g_strconcat(display, "-shm", NULL);
+    sqlite_narrow_at(dirfd, wal_name, wal_display);
+    sqlite_narrow_at(dirfd, shm_name, shm_display);
+    close(dirfd);
 }
 
 static gboolean sqlite_add_column(sqlite3      *db,
@@ -528,8 +599,6 @@ sqlite_open(LcDatabase *base, const gchar *path, GError **error)
     gint              rc;
     gchar            *errmsg = NULL;
     g_autofree gchar *name = NULL;
-    g_autofree gchar *wal = NULL;
-    g_autofree gchar *shm = NULL;
     gboolean          guarded = FALSE;
 
     if (self->db != NULL) {
@@ -557,8 +626,8 @@ sqlite_open(LcDatabase *base, const gchar *path, GError **error)
          * even when its messages table is empty.
          */
         self->created = !lc_guarded_exists(path);
-        /* Before SQLite opens it, so -wal and -shm copy 0600. */
-        sqlite_prepare_private_file(path);
+        /* Before sqlite3_open_v2(), so new -wal and -shm copy 0600. */
+        sqlite_modes_before_open(name, path, self->created);
     } else {
         self->created = TRUE;
     }
@@ -585,20 +654,6 @@ sqlite_open(LcDatabase *base, const gchar *path, GError **error)
         g_warning("Failed to set WAL mode: %s", errmsg);
         sqlite3_free(errmsg);
         errmsg = NULL;
-    }
-
-    /*
-     * The directory stays 0755.  The daemon writes beside this file,
-     * and a container whose uid is mapped cannot traverse a 0700
-     * directory it does not own.  The files themselves are 0600.
-     * A journal SQLite has not created yet is ENOENT.
-     */
-    if (g_strcmp0(path, ":memory:") != 0) {
-        wal = g_strconcat(path, "-wal", NULL);
-        shm = g_strconcat(path, "-shm", NULL);
-        sqlite_narrow_file(path);
-        sqlite_narrow_file(wal);
-        sqlite_narrow_file(shm);
     }
 
     /* NORMAL sync is safe with WAL (no fdatasync per frame write) */

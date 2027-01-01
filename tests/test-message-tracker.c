@@ -12,7 +12,9 @@
 #include "db/lc-sqlite-database-private.h"
 #include "session/lc-message-tracker-private.h"
 #include <glib/gstdio.h>
+#include <stdio.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 /* ========================================================================= */
 /* Helper: create a temp directory for persistence tests                     */
@@ -1057,6 +1059,223 @@ test_tracker_db_file_mode(void)
     g_unlink(db_path);
     g_unlink(wal);
     g_unlink(shm);
+    g_rmdir(dir);
+    umask(old);
+}
+
+/* /proc/locks names the pid and the inode.  A container that hides the
+ * file skips the lock tests rather than failing them. */
+static gboolean
+proc_locks_readable(void)
+{
+    return access("/proc/locks", R_OK) == 0;
+}
+
+static gboolean
+proc_locks_hold(guint64 inode)
+{
+    gchar *text = NULL;
+    gchar **lines = NULL;
+    guint i;
+    gboolean held = FALSE;
+
+    if (!g_file_get_contents("/proc/locks", &text, NULL, NULL))
+        return FALSE;
+    lines = g_strsplit(text, "\n", 0);
+    g_free(text);
+    for (i = 0; lines[i] != NULL; i++) {
+        int n;
+        int lpid;
+        unsigned int maj;
+        unsigned int min;
+        unsigned long long ino;
+        char kind[32];
+        char advice[32];
+        char mode[32];
+
+        if (lines[i][0] == '\0')
+            continue;
+        /* major and minor are hex.  The inode is decimal. */
+        if (sscanf(lines[i], "%d: %31s %31s %31s %d %x:%x:%llu",
+                   &n, kind, advice, mode, &lpid, &maj, &min, &ino) != 8)
+            continue;
+        if (lpid == (int)getpid() && ino == (unsigned long long)inode)
+            held = TRUE;
+    }
+    g_strfreev(lines);
+    return held;
+}
+
+/*
+ * test_tracker_db_shm_lock:
+ *
+ * After the open returns, the connection still holds its lock on the
+ * shared-memory file.  The creating open writes the schema after the
+ * mode change and would take that lock again, so this is the next open
+ * of a database that already exists.  Opening the shared-memory file
+ * to set its mode and closing the descriptor drops the lock.
+ */
+static void
+test_tracker_db_shm_lock(void)
+{
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *dir = NULL;
+    g_autofree gchar *db_path = NULL;
+    g_autofree gchar *shm = NULL;
+    g_autofree gchar *wal = NULL;
+    LcSqliteDatabase *created;
+    LcSqliteDatabase *sqlite_db;
+    GStatBuf st;
+    mode_t old;
+    gboolean ret;
+
+    if (!proc_locks_readable()) {
+        g_test_skip("/proc/locks is not readable");
+        return;
+    }
+
+    old = umask(022);
+    dir = g_dir_make_tmp("lc-test-dblock-XXXXXX", NULL);
+    g_assert_nonnull(dir);
+    db_path = g_build_filename(dir, "libreclaw.db", NULL);
+    shm = g_strconcat(db_path, "-shm", NULL);
+    wal = g_strconcat(db_path, "-wal", NULL);
+
+    created = lc_sqlite_database_new();
+    ret = lc_database_open(LC_DATABASE(created), db_path, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+    g_object_unref(created);
+
+    sqlite_db = lc_sqlite_database_new();
+    ret = lc_database_open(LC_DATABASE(sqlite_db), db_path, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+    g_assert_cmpint(g_stat(shm, &st), ==, 0);
+    g_assert_true(proc_locks_hold((guint64)st.st_ino));
+
+    g_object_unref(sqlite_db);
+    g_unlink(shm);
+    g_unlink(wal);
+    g_unlink(db_path);
+    g_rmdir(dir);
+    umask(old);
+}
+
+/*
+ * test_tracker_db_second_open_keeps_locks:
+ *
+ * One connection is open, in WAL mode, and has written the schema.
+ * A second open of the same file in this process must leave that
+ * connection's locks in place.
+ */
+static void
+test_tracker_db_second_open_keeps_locks(void)
+{
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *dir = NULL;
+    g_autofree gchar *db_path = NULL;
+    g_autofree gchar *shm = NULL;
+    g_autofree gchar *wal = NULL;
+    LcSqliteDatabase *first;
+    LcSqliteDatabase *second;
+    GStatBuf st;
+    mode_t old;
+    gboolean ret;
+    guint64 shm_ino;
+    guint64 db_ino;
+
+    if (!proc_locks_readable()) {
+        g_test_skip("/proc/locks is not readable");
+        return;
+    }
+
+    old = umask(022);
+    dir = g_dir_make_tmp("lc-test-dblock2-XXXXXX", NULL);
+    g_assert_nonnull(dir);
+    db_path = g_build_filename(dir, "libreclaw.db", NULL);
+    shm = g_strconcat(db_path, "-shm", NULL);
+    wal = g_strconcat(db_path, "-wal", NULL);
+
+    first = lc_sqlite_database_new();
+    ret = lc_database_open(LC_DATABASE(first), db_path, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+    g_assert_cmpint(g_stat(db_path, &st), ==, 0);
+    db_ino = (guint64)st.st_ino;
+    g_assert_cmpint(g_stat(shm, &st), ==, 0);
+    shm_ino = (guint64)st.st_ino;
+
+    second = lc_sqlite_database_new();
+    ret = lc_database_open(LC_DATABASE(second), db_path, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+    g_assert_true(proc_locks_hold(shm_ino));
+    g_assert_true(proc_locks_hold(db_ino));
+
+    g_object_unref(second);
+    g_object_unref(first);
+    g_unlink(shm);
+    g_unlink(wal);
+    g_unlink(db_path);
+    g_rmdir(dir);
+    umask(old);
+}
+
+/*
+ * test_tracker_db_shm_symlink:
+ *
+ * A shared-memory name that is a symbolic link is not followed when
+ * the mode is narrowed.  The file it points at keeps its mode.
+ */
+static void
+test_tracker_db_shm_symlink(void)
+{
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *dir = NULL;
+    g_autofree gchar *db_path = NULL;
+    g_autofree gchar *shm = NULL;
+    g_autofree gchar *wal = NULL;
+    g_autofree gchar *target = NULL;
+    LcSqliteDatabase *sqlite_db;
+    LcSqliteDatabase *again;
+    GStatBuf st;
+    mode_t old;
+    gboolean ret;
+
+    old = umask(022);
+    dir = g_dir_make_tmp("lc-test-dbshm-XXXXXX", NULL);
+    g_assert_nonnull(dir);
+    g_assert_cmpint(g_chmod(dir, 0755), ==, 0);
+    db_path = g_build_filename(dir, "libreclaw.db", NULL);
+    shm = g_strconcat(db_path, "-shm", NULL);
+    wal = g_strconcat(db_path, "-wal", NULL);
+    target = g_build_filename(dir, "not-the-shm", NULL);
+    g_assert_true(g_file_set_contents(target, "x", 1, NULL));
+    g_assert_cmpint(g_chmod(target, 0644), ==, 0);
+
+    sqlite_db = lc_sqlite_database_new();
+    ret = lc_database_open(LC_DATABASE(sqlite_db), db_path, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+    g_assert_cmpint(g_unlink(shm), ==, 0);
+    g_assert_cmpint(symlink(target, shm), ==, 0);
+
+    again = lc_sqlite_database_new();
+    ret = lc_database_open(LC_DATABASE(again), db_path, &error);
+    g_assert_no_error(error);
+    g_assert_true(ret);
+    g_assert_cmpint(g_lstat(shm, &st), ==, 0);
+    g_assert_true(S_ISLNK(st.st_mode));
+    g_assert_cmpint(g_stat(target, &st), ==, 0);
+    g_assert_cmpint((gint)(st.st_mode & 0777), ==, 0644);
+
+    g_object_unref(again);
+    g_object_unref(sqlite_db);
+    g_unlink(shm);
+    g_unlink(wal);
+    g_unlink(target);
+    g_unlink(db_path);
     g_rmdir(dir);
     umask(old);
 }
@@ -2666,6 +2885,12 @@ main(int argc, char *argv[])
                     test_tracker_yaml_mode);
     g_test_add_func("/message-tracker/db-file-mode",
                     test_tracker_db_file_mode);
+    g_test_add_func("/message-tracker/db-shm-lock",
+                    test_tracker_db_shm_lock);
+    g_test_add_func("/message-tracker/db-second-open-keeps-locks",
+                    test_tracker_db_second_open_keeps_locks);
+    g_test_add_func("/message-tracker/db-shm-symlink",
+                    test_tracker_db_shm_symlink);
     g_test_add_func("/message-tracker/yaml-plant-new",
                     test_tracker_yaml_plant_new);
     g_test_add_func("/message-tracker/yaml-plant-old",
