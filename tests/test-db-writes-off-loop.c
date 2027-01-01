@@ -2585,6 +2585,111 @@ test_resume_empty_sender_untrusted(void)
 	app_fx_remove(&fx);
 }
 
+static GPtrArray *resume_drop_warnings;
+
+/* g_warning() here is not fatal, so the test fatal handler is not
+ * called.  This handler is.  It records the resume lines and lets the
+ * test printer keep them. */
+static void
+resume_drop_log(const gchar *domain, GLogLevelFlags level,
+                const gchar *message, gpointer data)
+{
+	(void)domain;
+	(void)level;
+	(void)data;
+	if (message != NULL && g_str_has_prefix(message, "Resume '"))
+		g_ptr_array_add(resume_drop_warnings, g_strdup(message));
+}
+
+static gboolean
+two_resume_warnings(gpointer data)
+{
+	(void)data;
+	return resume_drop_warnings != NULL &&
+	       resume_drop_warnings->len >= 2;
+}
+
+/*
+ * A sender who is no longer allowed, and a channel that has been
+ * missing for a day, are each one warning: the id and the reason,
+ * not the text.
+ */
+static void
+test_resume_drop_warns(void)
+{
+	AppFx fx = { NULL, NULL, NULL };
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *state = NULL;
+	g_autofree gchar *path = NULL;
+	g_autofree gchar *joined = NULL;
+	g_autoptr(LcDatabase) db = NULL;
+	GString *buf;
+	guint i;
+	gint64 now;
+
+	resume_config(RECORDING_CLI);
+	app_fx_make(&fx, TRUE);
+	now = g_get_real_time() / G_USEC_PER_SEC;
+	state = g_build_filename(fx.dir, "state", NULL);
+	g_assert_cmpint(g_mkdir_with_parents(state, 0700), ==, 0);
+	path = g_build_filename(state, "libreclaw.db", NULL);
+	db = LC_DATABASE(lc_sqlite_database_new());
+	g_assert_true(lc_database_open(db, path, &error));
+	g_assert_no_error(error);
+	g_assert_true(lc_database_save_message_turn(
+		db, "msg-absent", "absent:room:someone", NULL,
+		"absent", "room", "someone", "preview-absent",
+		1, "SECRET-absent-text", 1, 0,
+		0, "mid-a", "", "", "", "", 1, &error));
+	g_assert_no_error(error);
+	g_assert_true(lc_database_save_message_turn(
+		db, "msg-relayed", "sink:room:someone", NULL,
+		"sink", "room", "someone", "preview-relayed",
+		now, "SECRET-relayed-text", 1, 0,
+		1, "mid-r", "", "", "", "", 1, &error));
+	g_assert_no_error(error);
+	g_assert_true(lc_database_save_next_seq(db, 3, &error));
+	g_assert_no_error(error);
+	lc_database_close(db);
+	g_clear_object(&db);
+
+	resume_drop_warnings = g_ptr_array_new_with_free_func(g_free);
+	{
+		guint log_id;
+
+		log_id = g_log_set_handler("LibreClaw",
+			G_LOG_LEVEL_WARNING | G_LOG_FLAG_FATAL |
+			G_LOG_FLAG_RECURSION,
+			resume_drop_log, NULL);
+		g_assert_true(lc_app_start_embedded(fx.app, &error));
+		g_assert_no_error(error);
+		g_assert_true(lc_channel_manager_register(
+			lc_app_get_channel_manager(fx.app), LC_CHANNEL(fx.sink)));
+		if (resume_drop_warnings->len < 2)
+			run_until(two_resume_warnings, NULL);
+		g_log_remove_handler("LibreClaw", log_id);
+	}
+
+	buf = g_string_new("");
+	for (i = 0; i < resume_drop_warnings->len; i++) {
+		g_string_append(buf,
+			(const gchar *)g_ptr_array_index(resume_drop_warnings, i));
+		g_string_append_c(buf, '\n');
+	}
+	joined = g_string_free(buf, FALSE);
+	g_ptr_array_unref(resume_drop_warnings);
+	resume_drop_warnings = NULL;
+	if (strstr(joined,
+	           "Resume 'msg-absent': channel 'absent' still missing, "
+	           "dropped") == NULL ||
+	    strstr(joined,
+	           "Resume 'msg-relayed': sender is no longer allowed") == NULL ||
+	    strstr(joined, "SECRET-") != NULL)
+		g_error("resume drop warnings:\n%s", joined);
+
+	app_fx_clear(&fx);
+}
+
 static gint before_a_hits;
 static gint before_b_hits;
 
@@ -2797,6 +2902,8 @@ main(int argc, char *argv[])
 	                test_resume_sender_and_trust);
 	g_test_add_func("/app/embedded/resume-empty-sender-untrusted",
 	                test_resume_empty_sender_untrusted);
+	g_test_add_func("/app/embedded/resume-drop-warns",
+	                test_resume_drop_warns);
 	g_test_add_func("/session/before-cli-is-per-session",
 	                test_before_cli_is_per_session);
 	g_test_add_func("/app/embedded/two-apps-keep-their-hooks",
