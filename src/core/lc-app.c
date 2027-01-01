@@ -3413,10 +3413,44 @@ app_answer_held_turns(LcApp *self)
     g_main_context_pop_thread_default(self->main_context);
 }
 
+/* What the hook last saw, for a test.  Written on the turn's worker
+ * before it returns, read after that turn's prompt is on disk. */
+static gint   mark_watch_seen;
+static gint   mark_watch_trusted;
+static gint   mark_watch_overrides;
+static gchar *mark_watch_sender;
+
+void
+lc_app_test_reset_mark_watch(void)
+{
+    g_atomic_int_set(&mark_watch_seen, FALSE);
+    g_atomic_int_set(&mark_watch_trusted, TRUE);
+    g_atomic_int_set(&mark_watch_overrides, TRUE);
+    g_free(mark_watch_sender);
+    mark_watch_sender = NULL;
+}
+
+gboolean
+lc_app_test_mark_watch(gboolean *trusted, gboolean *overrides,
+                       const gchar **sender)
+{
+    if (g_atomic_int_get(&mark_watch_seen) == FALSE)
+        return FALSE;
+    if (trusted != NULL)
+        *trusted = g_atomic_int_get(&mark_watch_trusted) != FALSE;
+    if (overrides != NULL)
+        *overrides = g_atomic_int_get(&mark_watch_overrides) != FALSE;
+    if (sender != NULL)
+        *sender = mark_watch_sender;
+    return TRUE;
+}
+
 /*
  * Records, on the turn worker and before the CLI is given the text,
- * that this message's turn has started.  No tracked id: nothing to
- * write, and the turn goes on.  A failed write keeps the text off the CLI.
+ * that this message's turn has started.  @data is the tracker, referenced
+ * by the session's hook.  No tracked id, or an id the tracker no longer
+ * has: nothing to write, and the turn goes on.  A real write failure
+ * keeps the text off the CLI.
  */
 static gboolean
 app_mark_turn_started(
@@ -3424,20 +3458,28 @@ app_mark_turn_started(
     LcInboundMessage *msg,
     gpointer          data
 ){
-    LcApp *self = (LcApp *)data;
+    LcMessageTracker *tracker = (LcMessageTracker *)data;
     const gchar *id;
     GError *error = NULL;
 
     (void)session;
 
-    if (self == NULL || self->message_tracker == NULL)
+    g_atomic_int_set(&mark_watch_trusted,
+                     lc_inbound_message_get_sender_trusted(msg));
+    g_atomic_int_set(&mark_watch_overrides,
+                     lc_inbound_message_get_overrides_allowed(msg));
+    g_free(mark_watch_sender);
+    mark_watch_sender = g_strdup(lc_inbound_message_get_sender_id(msg));
+    g_atomic_int_set(&mark_watch_seen, TRUE);
+
+    if (!LC_IS_MESSAGE_TRACKER(tracker))
         return TRUE;
 
     id = lc_inbound_message_get_tracked_id(msg);
     if (id == NULL)
         return TRUE;
 
-    if (lc_message_tracker_mark_started(self->message_tracker, id, &error))
+    if (lc_message_tracker_mark_started(tracker, id, &error))
         return TRUE;
 
     g_warning("Could not record that '%s' reached the CLI: %s",
@@ -3447,15 +3489,54 @@ app_mark_turn_started(
 }
 
 static void
+app_install_mark_hook(LcApp *self, LcSession *session)
+{
+    if (self->message_tracker == NULL || session == NULL)
+        return;
+
+    lc_session_set_before_cli(session, app_mark_turn_started,
+                              g_object_ref(self->message_tracker),
+                              g_object_unref);
+}
+
+static void
+on_session_created_mark(LcSessionManager *manager, const gchar *key,
+                        LcSession *session, gpointer user_data)
+{
+    (void)manager;
+    (void)key;
+    app_install_mark_hook(LC_APP(user_data), session);
+}
+
+static void
+app_clear_mark_hooks(LcApp *self)
+{
+    GList *sessions;
+    GList *link;
+
+    if (self->session_manager == NULL)
+        return;
+
+    g_signal_handlers_disconnect_by_func(self->session_manager,
+                                         on_session_created_mark, self);
+    sessions = lc_session_manager_list_sessions(self->session_manager);
+    for (link = sessions; link != NULL; link = link->next)
+        lc_session_set_before_cli(LC_SESSION(link->data), NULL, NULL, NULL);
+    g_list_free(sessions);
+}
+
+static void
 lc_app_dispose(GObject *object)
 {
     LcApp *self = LC_APP(object);
 
     /*
-     * Before the tracker this points at is freed.  Stop joins the turn
-     * worker first, so a mark is not in the database when this runs.
+     * Before the tracker these sessions point at is freed.  Stop joins
+     * the turn worker first, so a mark is not in the database when this
+     * runs.  Each session has its own hook: clearing one app must not
+     * clear another app's.
      */
-    lc_session_set_before_cli(NULL, NULL);
+    app_clear_mark_hooks(self);
 
     /* Before session_manager is cleared, and before the database closes. */
     lc_app_save_sessions_for_shutdown(self);
@@ -5568,7 +5649,17 @@ lc_app_run(LcApp *self)
         }
     }
 
-    lc_session_set_before_cli(app_mark_turn_started, self);
+    g_signal_connect(self->session_manager, "session-created",
+                     G_CALLBACK(on_session_created_mark), self);
+    {
+        GList *sessions;
+        GList *link;
+
+        sessions = lc_session_manager_list_sessions(self->session_manager);
+        for (link = sessions; link != NULL; link = link->next)
+            app_install_mark_hook(self, LC_SESSION(link->data));
+        g_list_free(sessions);
+    }
 
     /*
      * ---- 3c. The steer journal ----
@@ -7205,17 +7296,38 @@ on_channels_connected(
                 continue;
             }
 
-            /* Started: "continue".  Not started, text kept: that text. */
+            /* Started: "continue".  Not started, text kept: that text,
+             * from the person who sent it.  Their voucher is not stored,
+             * so a restored message is not trusted and may not command. */
             send_body = (started == 1) ? "continue" : kept_body;
-            resume_msg = lc_inbound_message_new(
-                msg_channel,
-                "resume",
-                "Resume",
-                msg_room,
-                NULL,       /* thread_id */
-                send_body,
-                0           /* timestamp */
-            );
+            if (started == 1) {
+                resume_msg = lc_inbound_message_new(
+                    msg_channel,
+                    "resume",
+                    "Resume",
+                    msg_room,
+                    NULL,       /* thread_id */
+                    send_body,
+                    0           /* timestamp */
+                );
+            } else {
+                const gchar *who;
+
+                who = lc_tracked_message_get_sender(tmsg);
+                if (who == NULL || who[0] == '\0')
+                    who = "resume";
+                resume_msg = lc_inbound_message_new(
+                    msg_channel,
+                    who,
+                    who,
+                    msg_room,
+                    NULL,
+                    send_body,
+                    0
+                );
+                lc_inbound_message_set_sender_trusted(resume_msg, FALSE);
+                lc_inbound_message_set_overrides_allowed(resume_msg, FALSE);
+            }
             lc_inbound_message_set_tracked_id(resume_msg, msg_id);
 
             rdata = resume_data_new(self, msg_id, msg_channel, msg_room);
@@ -7566,7 +7678,8 @@ lc_app_error_to_user_message(const GError *error)
     if (g_error_matches(error, LC_ERROR, LC_ERROR_TASK_ENDED))
         return NULL;
 
-    /* The row stays.  The room is not told: the text was not delivered. */
+    /* The finish callback tells the room and drops the row.  This
+     * returns NULL so that path is not also the generic error text. */
     if (g_error_matches(error, LC_ERROR, LC_ERROR_RESUME_HELD))
         return NULL;
 
@@ -7602,6 +7715,14 @@ lc_app_peek_audio_manager(LcApp *self)
     g_return_val_if_fail(LC_IS_APP(self), NULL);
 
     return self->audio_manager;
+}
+
+LcMessageTracker *
+lc_app_peek_message_tracker(LcApp *self)
+{
+    g_return_val_if_fail(LC_IS_APP(self), NULL);
+
+    return self->message_tracker;
 }
 
 /* Test seam (lc-app-private.h): an in-process command plugin. */
@@ -12392,6 +12513,61 @@ app_stop_cut_off(
             g_object_get_data(G_OBJECT(cancellable), USER_STOP_KEY) == NULL);
 }
 
+/*
+ * The started-flag write failed.  The row would otherwise sit until some
+ * later restart, and the room would hear nothing.  Tell it, in the same
+ * words as that restart, and drop the row.  The preview only: the text
+ * is private.  Main thread.  The remove does not wait.
+ */
+static void
+app_tell_turn_not_taken(
+    LcApp       *self,
+    const gchar *channel_id,
+    const gchar *room_id,
+    const gchar *tracked_id
+){
+    GList             *rows;
+    GList             *link;
+    const gchar       *preview;
+    g_autofree gchar  *notice = NULL;
+    LcChannel         *channel;
+    LcOutboundMessage *note;
+
+    preview = "";
+    if (self->message_tracker != NULL && tracked_id != NULL) {
+        rows = lc_message_tracker_list(self->message_tracker);
+        for (link = rows; link != NULL; link = link->next) {
+            LcTrackedMessage *msg;
+
+            msg = link->data;
+            if (g_strcmp0(lc_tracked_message_get_id(msg), tracked_id) != 0)
+                continue;
+            if (lc_tracked_message_get_body_preview(msg) != NULL)
+                preview = lc_tracked_message_get_body_preview(msg);
+            break;
+        }
+        notice = g_strdup_printf(
+            "I could not take your message (\"%s\"). Please send it again.",
+            preview);
+        g_list_free(rows);
+        lc_message_tracker_remove(self->message_tracker, tracked_id);
+    } else {
+        notice = g_strdup(
+            "I could not take your message (\"\"). Please send it again.");
+    }
+
+    channel = lc_channel_manager_get_channel(self->channel_manager,
+                                             channel_id);
+    if (channel == NULL ||
+        LC_CHANNEL_GET_IFACE(channel)->send_message_async == NULL)
+        return;
+
+    note = lc_outbound_message_new(channel_id, room_id, NULL,
+                                   notice, NULL, NULL);
+    lc_channel_send_message_async(channel, note, NULL, NULL, NULL);
+    lc_outbound_message_free(note);
+}
+
 static void
 on_process_message_finish(
     GObject      *source,
@@ -12436,8 +12612,8 @@ on_process_message_finish(
 
     /*
      * The turn never reached the CLI: its "started" row could not be
-     * written.  Leave the tracker row, say nothing to the room, and
-     * drop the typing indicator this turn had already raised.
+     * written.  Tell the room, drop the row, and drop the typing
+     * indicator this turn had already raised.
      */
     if (g_error_matches(error, LC_ERROR, LC_ERROR_RESUME_HELD)) {
         stop_progress_timer(data);
@@ -12446,6 +12622,8 @@ on_process_message_finish(
                   data->tracked_message_id != NULL
                       ? data->tracked_message_id : "(untracked)",
                   error->message);
+        app_tell_turn_not_taken(app, data->channel_id, data->room_id,
+                                data->tracked_message_id);
         g_clear_error(&error);
         goto out;
     }
@@ -14875,9 +15053,10 @@ on_resume_message_finish(
     }
 
     /*
-     * The text was not given to the CLI.  The row stays for the next
-     * start.  Typing was armed when the turn was taken off the queue,
-     * before the worker found it could not record that.
+     * The text was not given to the CLI.  Tell the room and drop the
+     * row, the same as a live turn.  Typing was armed when the turn
+     * was taken off the queue, before the worker found it could not
+     * record that.
      */
     if (g_error_matches(error, LC_ERROR, LC_ERROR_RESUME_HELD)) {
         TurnTyping *tt;
@@ -14899,6 +15078,8 @@ on_resume_message_finish(
         }
         g_warning("Resume '%s' was not given to the CLI: %s",
                   data->tracked_message_id, error->message);
+        app_tell_turn_not_taken(app, data->channel_id, data->room_id,
+                                data->tracked_message_id);
         g_clear_error(&error);
         goto out;
     }

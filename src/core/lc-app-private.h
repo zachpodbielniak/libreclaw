@@ -29,6 +29,36 @@ G_BEGIN_DECLS
 LcAudioManager *lc_app_peek_audio_manager(LcApp *self);
 
 /*
+ * lc_app_peek_message_tracker:
+ * @self: an #LcApp
+ *
+ * The app's message tracker, or NULL before it is set up.  Owned by
+ * the app (transfer none).
+ */
+LcMessageTracker *lc_app_peek_message_tracker(LcApp *self);
+
+/*
+ * lc_app_test_reset_mark_watch:
+ *
+ * Forgets whatever the before-CLI hook last saw.  A forgotten watch
+ * looks trusted, so a test that forgets to record does not look like
+ * the untrusted resume path.
+ */
+void lc_app_test_reset_mark_watch(void);
+
+/*
+ * lc_app_test_mark_watch:
+ * @trusted: (out) (optional): what the hook saw
+ * @overrides: (out) (optional): what the hook saw
+ * @sender: (out) (optional) (transfer none): the sender id, or NULL
+ *
+ * Returns: TRUE once the hook has run since the reset.
+ */
+gboolean lc_app_test_mark_watch(gboolean    *trusted,
+                                gboolean    *overrides,
+                                const gchar **sender);
+
+/*
  * lc_app_test_add_command_plugin:
  * @self: an #LcApp started with plugins enabled
  * @plugin: an #LcPlugin implementing #LcCommandHandler (borrowed: the

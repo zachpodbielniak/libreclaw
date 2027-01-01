@@ -240,13 +240,30 @@ typedef gboolean (*LcSessionBeforeCli)(LcSession *session,
 
 /*
  * lc_session_set_before_cli:
+ * @self: the session whose turns call @fn
  * @fn: (nullable): called before the first chat of every turn
- * @data: (nullable): passed to @fn
+ * @data: (nullable): passed to @fn, owned by @destroy when that is set
+ * @destroy: (nullable): frees @data when the hook is replaced or the
+ *   session is disposed.  A %NULL @fn still runs @destroy on @data, so
+ *   a second set does not leak it.
  *
- * Process-wide, like the worker hook.  Cleared before the data it
- * closes over is freed.
+ * Per session.  The worker refs the hook before calling it, so dispose
+ * can drop it while a turn is between the check and the call.  Cleared
+ * before the data it closes over is freed.
  */
-void lc_session_set_before_cli(LcSessionBeforeCli fn, gpointer data);
+void lc_session_set_before_cli(LcSession         *self,
+                               LcSessionBeforeCli fn,
+                               gpointer           data,
+                               GDestroyNotify     destroy);
+
+/*
+ * lc_session_test_call_before_cli:
+ *
+ * The same call the turn's worker makes.  For a test with two sessions
+ * in one process.
+ */
+gboolean lc_session_test_call_before_cli(LcSession        *self,
+                                         LcInboundMessage *msg);
 
 /*
  * lc_session_close:

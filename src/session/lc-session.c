@@ -140,6 +140,19 @@ static void session_switch_to_entry(LcSession             *self,
                                     gboolean               own_login);
 static void session_record_failure(LcSession *self, const GError *error);
 
+/*
+ * The hook asked once, on the turn's worker, before the CLI is given
+ * the text.  It lives on the session: a process-wide pointer let a
+ * second LcApp replace the first, and the first's dispose clear the
+ * second.  The worker refs the box under the mutex and calls it outside.
+ */
+typedef struct {
+    gint               refcount;
+    LcSessionBeforeCli fn;
+    gpointer           data;
+    GDestroyNotify     destroy;
+} BeforeCli;
+
 struct _LcSession
 {
     GObject              parent_instance;
@@ -356,6 +369,10 @@ struct _LcSession
     LcSessionTurnGate    turn_gate;
     gpointer             turn_gate_data;
     GDestroyNotify       turn_gate_destroy;
+
+    /* Before the CLI is given the text.  before_mu covers before_cli. */
+    GMutex               before_mu;
+    BeforeCli           *before_cli;
 
     /* What !swap_model chose, nullable (lc-session-private.h). */
     gchar               *chosen_model;
@@ -1433,6 +1450,10 @@ lc_session_dispose(GObject *object)
 {
     LcSession *self = LC_SESSION(object);
 
+    /* Drops the tracker's ref.  Not under before_mu: destroy may join
+     * that tracker's writer. */
+    lc_session_set_before_cli(self, NULL, NULL, NULL);
+
     if (self->compaction_handler_id > 0 && self->ai_client != NULL) {
         g_signal_handler_disconnect(self->ai_client,
                                     self->compaction_handler_id);
@@ -1491,6 +1512,7 @@ lc_session_finalize(GObject *object)
     g_hash_table_unref(self->step_tools);
     g_clear_pointer(&self->step_context, g_main_context_unref);
     g_mutex_clear(&self->step_lock);
+    g_mutex_clear(&self->before_mu);
     g_cond_clear(&self->worker_cond);
     g_clear_fd(&self->task_cgroup_fd, NULL);
 
@@ -1847,6 +1869,7 @@ lc_session_init(LcSession *self)
     self->step_dropped          = 0;
     self->step_handler_id       = 0;
     g_mutex_init(&self->step_lock);
+    g_mutex_init(&self->before_mu);
     g_cond_init(&self->worker_cond);
     self->turn_steers = g_ptr_array_new_with_free_func(
         (GDestroyNotify)steered_text_unref);
@@ -4222,13 +4245,50 @@ attachment_note_add(
         shown ? "    shown: yes, this picture is in the message\n" : "");
 }
 
+static BeforeCli *
+before_cli_ref(BeforeCli *box)
+{
+    if (box == NULL)
+        return NULL;
+    g_atomic_int_inc(&box->refcount);
+    return box;
+}
+
+static void
+before_cli_unref(BeforeCli *box)
+{
+    if (box == NULL)
+        return;
+    if (!g_atomic_int_dec_and_test(&box->refcount))
+        return;
+    if (box->destroy != NULL)
+        box->destroy(box->data);
+    g_free(box);
+}
+
 /*
  * Asked on the worker, once, immediately before the first CLI call.
- * Process-wide: the app installs it when its tracker exists and clears
- * it at the start of dispose.
+ * The box is ref'd under the mutex and called outside it.
  */
-static LcSessionBeforeCli before_cli_fn;
-static gpointer before_cli_data;
+static gboolean
+session_call_before_cli(LcSession *self, LcInboundMessage *msg)
+{
+    BeforeCli *box;
+    gboolean   ok;
+
+    g_mutex_lock(&self->before_mu);
+    box = before_cli_ref(self->before_cli);
+    g_mutex_unlock(&self->before_mu);
+
+    if (box == NULL || box->fn == NULL) {
+        before_cli_unref(box);
+        return TRUE;
+    }
+
+    ok = box->fn(self, msg, box->data);
+    before_cli_unref(box);
+    return ok;
+}
 
 /*
  * Thread function for processing a message synchronously via the
@@ -4429,8 +4489,7 @@ process_message_thread_func(
      * A stop during the hooks above has not reached here: the CLI never
      * saw the text, and the row stays not-started.
      */
-    if (before_cli_fn != NULL &&
-        !before_cli_fn(self, msg, before_cli_data)) {
+    if (!session_call_before_cli(self, msg)) {
         g_task_return_new_error(task, LC_ERROR, LC_ERROR_RESUME_HELD,
             "the message was not given to the CLI because its turn "
             "could not be recorded as started");
@@ -5066,10 +5125,46 @@ lc_session_test_set_worker_hook(void (*hook)(void))
 }
 
 void
-lc_session_set_before_cli(LcSessionBeforeCli fn, gpointer data)
+lc_session_set_before_cli(
+    LcSession         *self,
+    LcSessionBeforeCli fn,
+    gpointer           data,
+    GDestroyNotify     destroy
+){
+    BeforeCli *box;
+    BeforeCli *old;
+
+    g_return_if_fail(LC_IS_SESSION(self));
+
+    /*
+     * No function: nothing to call, and a destroy notify still has to
+     * run or the data leaks.  The previous hook is dropped below.
+     */
+    box = NULL;
+    if (fn == NULL) {
+        if (destroy != NULL)
+            destroy(data);
+    } else {
+        box = g_new0(BeforeCli, 1);
+        box->refcount = 1;
+        box->fn = fn;
+        box->data = data;
+        box->destroy = destroy;
+    }
+
+    g_mutex_lock(&self->before_mu);
+    old = self->before_cli;
+    self->before_cli = box;
+    g_mutex_unlock(&self->before_mu);
+    before_cli_unref(old);
+}
+
+gboolean
+lc_session_test_call_before_cli(LcSession *self, LcInboundMessage *msg)
 {
-    before_cli_fn = fn;
-    before_cli_data = data;
+    g_return_val_if_fail(LC_IS_SESSION(self), FALSE);
+
+    return session_call_before_cli(self, msg);
 }
 
 /* The worker of one turn, counted for lc_session_wait_worker(). */
