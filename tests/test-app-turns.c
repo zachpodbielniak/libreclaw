@@ -18,6 +18,7 @@
 
 #include <libreclaw.h>
 #include "core/lc-app-private.h"
+#include "cron/lc-cron-scheduler-private.h"
 #include "util/lc-guarded-file.h"
 
 #include <gio/gunixsocketaddress.h>
@@ -25,6 +26,7 @@
 #include <json-glib/json-glib.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 /* Runs the loop until @done, or fails after twenty seconds. */
 #define PUMP_UNTIL(done) \
@@ -2079,6 +2081,374 @@ test_return_keeps_the_chosen_model(void)
 	fx_clear(&fx);
 }
 
+/* ── The account, the command and the Claude settings ────────────── */
+
+/*
+ * A claude that writes the line it was started with, the account
+ * directory it was given, and the prompt, then answers.
+ */
+static void
+write_recording_cli(Fx *fx)
+{
+	g_autofree gchar *body = g_strdup_printf(
+		"#!/bin/sh\n"
+		"exec 9>>'%s/args.lock'\n"
+		"flock 9\n"
+		"prompt=$(cat)\n"
+		"args=$0\n"
+		"for a in \"$@\"; do args=\"$args $a\"; done\n"
+		"{\n"
+		"printf 'argv: %%s\\naccount:%%s\\n' \"$args\" \"$CLAUDE_CONFIG_DIR\"\n"
+		"printf 'prompt:%%s\\n' \"$prompt\"\n"
+		"printf 'done\\n'\n"
+		"} >> '%s/args'\n"
+		"printf '%%s\\n' '{"
+		"\"type\":\"result\",\"subtype\":\"success\","
+		"\"is_error\":false,\"stop_reason\":\"end_turn\","
+		"\"result\":\"answer\",\"session_id\":\"sid\","
+		"\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}'\n",
+		fx->dir, fx->dir);
+
+	write_script(fx->dir, "claude", "CLAUDE_CODE_PATH", body);
+}
+
+/* What this test's turns are configured with. @settings is the file name. */
+static gchar *
+account_config(Fx *fx, const gchar *settings)
+{
+	return g_strdup_printf(
+		"ai:\n"
+		"  default: main\n"
+		"  claude:\n"
+		"    settings_path: %s/%s\n"
+		"  providers:\n"
+		"    - name: main\n"
+		"      provider: claude-code\n"
+		"      model: opus\n"
+		"      config_dir: %s/account\n"
+		"      command: \"%s/claude --ran-configured-command\"\n"
+		"cron:\n"
+		"  - name: check\n"
+		"    schedule: \"59 23 31 12 *\"\n"
+		"    payload_kind: ai_prompt\n"
+		"    prompt: CRON-MARKER\n"
+		"heartbeat:\n"
+		"  enabled: true\n"
+		"  interval_seconds: 86400\n"
+		"  file: HEARTBEAT.md\n"
+		"  prompt: HEARTBEAT-MARKER\n"
+		"channels:\n"
+		"  webhook:\n"
+		"    enabled: true\n"
+		"    listen_port: 0\n"
+		"    bind_address: 127.0.0.1\n"
+		"    credentials_file: %s/webhook-tokens.yaml\n"
+		"commands:\n"
+		"  - name: ask\n"
+		"    payload_kind: ai_prompt\n"
+		"    prompt: COMMAND-MARKER\n",
+		fx->dir, settings, fx->dir, fx->dir, fx->dir);
+}
+
+/* The app, with the recording CLI in place before anything can run. */
+static void
+fx_init_account(Fx *fx)
+{
+	g_autofree gchar *policy = NULL;
+	g_autofree gchar *reloaded = NULL;
+	g_autofree gchar *account = NULL;
+	g_autofree gchar *tokens = NULL;
+	g_autofree gchar *beat = NULL;
+	g_autofree gchar *rest = NULL;
+
+	fx->dir = g_dir_make_tmp("lc-turns-XXXXXX", NULL);
+	fx->config_path = g_build_filename(fx->dir, "config.yaml", NULL);
+	policy = g_build_filename(fx->dir, "policy.json", NULL);
+	reloaded = g_build_filename(fx->dir, "policy-reloaded.json", NULL);
+	account = g_build_filename(fx->dir, "account", NULL);
+	tokens = g_build_filename(fx->dir, "webhook-tokens.yaml", NULL);
+	beat = g_build_filename(fx->dir, "HEARTBEAT.md", NULL);
+	g_assert_true(g_file_set_contents(policy, "{}\n", -1, NULL));
+	g_assert_true(g_file_set_contents(reloaded, "{}\n", -1, NULL));
+	g_assert_cmpint(g_mkdir_with_parents(account, 0700), ==, 0);
+	g_assert_true(g_file_set_contents(tokens,
+		"tokens:\n  - name: test\n    value: token\n", -1, NULL));
+	g_assert_true(g_file_set_contents(beat, "beat\n", -1, NULL));
+
+	write_recording_cli(fx);
+	rest = account_config(fx, "policy.json");
+	write_config(fx, rest);
+	fx->sink = g_object_new(TEST_TYPE_SINK_CHANNEL, NULL);
+	fx_start(fx);
+}
+
+static gchar *
+recorded_text(Fx *fx)
+{
+	g_autofree gchar *path = g_build_filename(fx->dir, "args", NULL);
+	gchar *text = NULL;
+
+	if (!g_file_get_contents(path, &text, NULL, NULL))
+		return g_strdup("");
+	return text;
+}
+
+/* A record is finished when its own "done" line is in the file. */
+static guint
+recorded_count(const gchar *text)
+{
+	guint n = 0;
+	const gchar *p = text;
+
+	if (p == NULL)
+		return 0;
+	while (*p != '\0') {
+		const gchar *nl = strchr(p, '\n');
+		gsize len = (nl != NULL) ? (gsize)(nl - p) : strlen(p);
+
+		if (len == 4 && strncmp(p, "done", 4) == 0)
+			n++;
+		if (nl == NULL)
+			break;
+		p = nl + 1;
+	}
+	return n;
+}
+
+static gboolean
+recorded_at_least(Fx *fx, guint n)
+{
+	g_autofree gchar *text = recorded_text(fx);
+
+	return recorded_count(text) >= n;
+}
+
+static void
+await_recorded(Fx *fx, guint n, const gchar *label)
+{
+	gint64 deadline = g_get_monotonic_time() + 20 * G_USEC_PER_SEC;
+
+	while (!recorded_at_least(fx, n) &&
+	       g_get_monotonic_time() < deadline) {
+		g_main_context_iteration(NULL, FALSE);
+		g_usleep(1000);
+	}
+	if (!recorded_at_least(fx, n)) {
+		g_autofree gchar *text = recorded_text(fx);
+
+		g_printerr("%s: wanted %u argv records, file is:\n%s\n",
+		           label, n, text);
+	}
+	g_assert_true(recorded_at_least(fx, n));
+}
+
+/* Record @n, from 0. The whole record, up to the next one. */
+static gchar *
+recorded_block(Fx *fx, guint n)
+{
+	g_autofree gchar *text = recorded_text(fx);
+	const gchar *start = text;
+	const gchar *end;
+	guint i;
+
+	for (i = 0; i <= n; i++) {
+		while (start != NULL && !g_str_has_prefix(start, "argv: ")) {
+			start = strchr(start, '\n');
+			if (start != NULL)
+				start++;
+		}
+		if (start == NULL)
+			return NULL;
+		if (i < n)
+			start += 6;
+	}
+	end = strstr(start, "\ndone\n");
+	if (end != NULL)
+		return g_strndup(start, (gsize)(end - start) + 6);
+	return g_strdup(start);
+}
+
+/*
+ * This turn's CLI is the configured binary, with this settings file,
+ * the skip-permissions flag the client always passes, and the account
+ * directory. The configured command is stored for an ACP agent; claude
+ * is started as CLAUDE_CODE_PATH, so that command is not an argument.
+ */
+static void
+assert_recorded(Fx *fx, guint n, const gchar *settings, const gchar *label)
+{
+	g_autofree gchar *block = recorded_block(fx, n);
+	g_autofree gchar *claude = g_build_filename(fx->dir, "claude", NULL);
+	g_autofree gchar *account = g_build_filename(fx->dir, "account", NULL);
+	g_autofree gchar *want_settings = NULL;
+	g_autofree gchar *want_account = NULL;
+	gsize claude_len;
+
+	if (block == NULL)
+		g_printerr("%s: no argv record %u\n", label, n);
+	g_assert_nonnull(block);
+
+	want_settings = g_strdup_printf("--settings %s/%s", fx->dir, settings);
+	want_account = g_strdup_printf("account:%s\n", account);
+	claude_len = strlen(claude);
+	if (!g_str_has_prefix(block, "argv: ") ||
+	    strncmp(block + 6, claude, claude_len) != 0 ||
+	    block[6 + claude_len] != ' ' ||
+	    strstr(block, want_settings) == NULL ||
+	    strstr(block, "--dangerously-skip-permissions") == NULL ||
+	    strstr(block, want_account) == NULL)
+		g_printerr("%s:\n%s\n", label, block);
+
+	g_assert_true(g_str_has_prefix(block, "argv: "));
+	g_assert_cmpmem(block + 6, claude_len, claude, claude_len);
+	g_assert_cmpint(block[6 + claude_len], ==, ' ');
+	g_assert_nonnull(strstr(block, want_settings));
+	g_assert_nonnull(strstr(block, "--dangerously-skip-permissions"));
+	g_assert_nonnull(strstr(block, want_account));
+}
+
+static void
+on_direct_done(GObject *source, GAsyncResult *result, gpointer user_data)
+{
+	g_autoptr(LcOutboundMessage) reply = NULL;
+	g_autoptr(GError) error = NULL;
+	gboolean *done = user_data;
+
+	reply = lc_session_process_message_finish(LC_SESSION(source),
+	                                          result, &error);
+	*done = TRUE;
+}
+
+/* What the API and the dashboard do: a session, then the message. */
+static void
+run_direct(Fx *fx, const gchar *key, const gchar *channel, const gchar *body)
+{
+	LcSession *session;
+	LcInboundMessage *msg;
+	gboolean done = FALSE;
+
+	session = lc_session_manager_get_or_create(
+		lc_app_get_session_manager(fx->app), key);
+	g_assert_nonnull(session);
+	msg = lc_inbound_message_new(channel, "someone", "Someone",
+	                             "room", NULL, body, 0);
+	lc_session_process_message_async(session, msg, NULL,
+	                                 on_direct_done, &done);
+	lc_inbound_message_free(msg);
+	PUMP_UNTIL(done);
+}
+
+/* 31 December 23:59 of 2026, which the wall clock of this run is not. */
+static gint64
+cron_when(void)
+{
+	struct tm when = { 0 };
+
+	when.tm_min = 59;
+	when.tm_hour = 23;
+	when.tm_mday = 31;
+	when.tm_mon = 11;
+	when.tm_year = 126;
+	when.tm_isdst = -1;
+	return (gint64)mktime(&when);
+}
+
+/*
+ * A live message, a command, a scheduled job, a webhook, a heartbeat,
+ * the API and the dashboard all start the CLI the same way. A reload
+ * changes the settings file a session that is already open will use.
+ * A session that a restart goes on in does too.
+ */
+static void
+test_every_session_gets_the_account(void)
+{
+	Fx fx = { 0 };
+	Fx restored = { 0 };
+	g_autoptr(LcDatabase) db = NULL;
+	g_autoptr(LcMessageTracker) tracker = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *continue_block = NULL;
+	LcChannel *webhook;
+	g_autoptr(GPtrArray) rooms = g_ptr_array_new();
+	g_autoptr(GPtrArray) targets = g_ptr_array_new_with_free_func(
+		(GDestroyNotify)lc_webhook_target_free);
+	LcWebhookEndpoint *endpoint;
+
+	fx_init_account(&fx);
+	g_assert_cmpint(cron_when(), !=, (gint64)-1);
+
+	g_assert_cmpstr(ask(&fx, "room", "LIVE-MARKER"), ==, "answer");
+	await_recorded(&fx, 1, "live");
+	assert_recorded(&fx, 0, "policy.json", "live");
+
+	g_assert_nonnull(strstr(ask(&fx, "room", "!ask"), "answer"));
+	await_recorded(&fx, 2, "command");
+	assert_recorded(&fx, 1, "policy.json", "command");
+
+	lc_cron_scheduler_test_tick_at(lc_app_get_cron_scheduler(fx.app),
+	                               cron_when());
+	await_recorded(&fx, 3, "cron");
+	assert_recorded(&fx, 2, "policy.json", "cron");
+
+	webhook = lc_channel_manager_get_channel(
+		lc_app_get_channel_manager(fx.app), "webhook");
+	g_assert_nonnull(webhook);
+	g_ptr_array_add(rooms, (gpointer)"room");
+	g_ptr_array_add(targets,
+	                lc_webhook_target_new("sink", rooms, NULL));
+	endpoint = lc_webhook_endpoint_new("hook", "/hook", targets,
+	                                   "prompt", NULL, "WEBHOOK-MARKER",
+	                                   NULL);
+	g_signal_emit_by_name(webhook, "request-received", endpoint,
+	                      "ping", "token");
+	lc_webhook_endpoint_free(endpoint);
+	await_recorded(&fx, 4, "webhook");
+	assert_recorded(&fx, 3, "policy.json", "webhook");
+
+	lc_app_test_heartbeat(fx.app);
+	await_recorded(&fx, 5, "heartbeat");
+	assert_recorded(&fx, 4, "policy.json", "heartbeat");
+
+	run_direct(&fx, "api:room", "api", "API-MARKER");
+	await_recorded(&fx, 6, "api");
+	assert_recorded(&fx, 5, "policy.json", "api");
+
+	run_direct(&fx, "dashboard:room", "dashboard", "DASHBOARD-MARKER");
+	await_recorded(&fx, 7, "dashboard");
+	assert_recorded(&fx, 6, "policy.json", "dashboard");
+
+	{
+		g_autofree gchar *rest = account_config(&fx, "policy-reloaded.json");
+
+		write_config(&fx, rest);
+	}
+	g_assert_true(lc_config_reload(lc_app_get_config(fx.app), &error));
+	g_assert_no_error(error);
+	run_direct(&fx, "api:room", "api", "API-RELOADED");
+	await_recorded(&fx, 8, "reload");
+	assert_recorded(&fx, 5, "policy.json", "api-before-reload");
+	assert_recorded(&fx, 7, "policy-reloaded.json", "reload");
+	fx_clear(&fx);
+
+	/* The one a restart delivers, on a store the previous run left. */
+	fx_init_account(&restored);
+	fx_drop_app(&restored);
+	db = open_store(&restored);
+	tracker = lc_message_tracker_new(restored.dir);
+	lc_message_tracker_set_database(tracker, db);
+	lc_message_tracker_add(tracker, "sink:kept:someone", "sid", "sink",
+	                       "kept-room", "someone", "already-with-the-cli");
+	fx_start(&restored);
+	await_recorded(&restored, 1, "restored");
+	continue_block = recorded_block(&restored, 0);
+	g_assert_nonnull(continue_block);
+	g_assert_nonnull(strstr(continue_block, "--resume=sid"));
+	assert_recorded(&restored, 0, "policy.json", "restored");
+
+	lc_database_close(db);
+	fx_clear(&restored);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -2167,6 +2537,8 @@ main(int argc, char *argv[])
 	                test_reload_on_a_fallback);
 	g_test_add_func("/app-turns/failover/return-keeps-the-chosen-model",
 	                test_return_keeps_the_chosen_model);
+	g_test_add_func("/app-turns/account/every-session",
+	                test_every_session_gets_the_account);
 	ret = g_test_run();
 
 	cmd = g_strdup_printf("rm -rf '%s'", home);
