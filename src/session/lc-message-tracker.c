@@ -132,7 +132,7 @@ lc_tracked_message_new(
     return msg;
 }
 
-static void
+void
 lc_tracked_message_free(LcTrackedMessage *msg)
 {
     if (msg == NULL)
@@ -152,6 +152,38 @@ lc_tracked_message_free(LcTrackedMessage *msg)
     g_free(msg->task_cgroup);
     g_free(msg->session_dir);
     g_slice_free(LcTrackedMessage, msg);
+}
+
+/* A faithful copy.  The constructor would turn an unknown relayed
+ * flag into a known one, and a resume must see the stored value. */
+static LcTrackedMessage *
+lc_tracked_message_copy(const LcTrackedMessage *src)
+{
+    LcTrackedMessage *msg;
+
+    if (src == NULL)
+        return NULL;
+
+    msg = g_slice_new0(LcTrackedMessage);
+    msg->id            = g_strdup(src->id);
+    msg->session_key   = g_strdup(src->session_key);
+    msg->ai_session_id = g_strdup(src->ai_session_id);
+    msg->channel       = g_strdup(src->channel);
+    msg->room          = g_strdup(src->room);
+    msg->sender        = g_strdup(src->sender);
+    msg->body_preview  = g_strdup(src->body_preview);
+    msg->body          = g_strdup(src->body);
+    msg->received_at   = src->received_at;
+    msg->turn_started  = src->turn_started;
+    msg->body_kept     = src->body_kept;
+    msg->turn_facts    = src->turn_facts;
+    msg->relayed       = src->relayed;
+    msg->message_id    = g_strdup(src->message_id);
+    msg->thread_id     = g_strdup(src->thread_id);
+    msg->task_id       = g_strdup(src->task_id);
+    msg->task_cgroup   = g_strdup(src->task_cgroup);
+    msg->session_dir   = g_strdup(src->session_dir);
+    return msg;
 }
 
 const gchar *
@@ -1412,7 +1444,7 @@ tracker_caller_waits(void)
     return !tracker_on_event_thread();
 }
 
-const gchar *
+gchar *
 lc_message_tracker_add(
     LcMessageTracker *self,
     const gchar      *session_key,
@@ -1426,7 +1458,7 @@ lc_message_tracker_add(
                                           channel, room, sender, body, TRUE);
 }
 
-static const gchar *tracker_add(LcMessageTracker *self,
+static gchar *tracker_add(LcMessageTracker *self,
                                const gchar *session_key,
                                const gchar *ai_session_id,
                                const gchar *channel,
@@ -1448,7 +1480,7 @@ fact_or_empty(const gchar *text)
     return text != NULL ? text : "";
 }
 
-const gchar *
+gchar *
 lc_message_tracker_add_tracked(
     LcMessageTracker *self,
     const gchar      *session_key,
@@ -1465,7 +1497,7 @@ lc_message_tracker_add_tracked(
                        -1, -1, NULL, NULL, NULL, NULL, NULL);
 }
 
-const gchar *
+gchar *
 lc_message_tracker_add_turn(
     LcMessageTracker *self,
     const gchar      *session_key,
@@ -1492,7 +1524,7 @@ lc_message_tracker_add_turn(
                        fact_or_empty(session_dir));
 }
 
-static const gchar *
+static gchar *
 tracker_add(
     LcMessageTracker *self,
     const gchar      *session_key,
@@ -1517,7 +1549,7 @@ tracker_add(
     TrackJob         *job;
     gint64            now;
     gint              body_kept;
-    const gchar      *ret;
+    gchar            *ret;
 
     g_return_val_if_fail(LC_IS_MESSAGE_TRACKER(self), NULL);
     g_return_val_if_fail(session_key != NULL, NULL);
@@ -1581,7 +1613,8 @@ tracker_add(
         track_job_take_backend(self, job);
     }
 
-    ret = msg->id;
+    /* The caller's copy.  msg->id stays with the row. */
+    ret = g_strdup(msg->id);
     g_mutex_unlock(&self->lock);
 
     if (job->database != NULL || job->persist_dir != NULL)
@@ -1757,10 +1790,15 @@ lc_message_tracker_list(LcMessageTracker *self)
 
     g_return_val_if_fail(LC_IS_MESSAGE_TRACKER(self), NULL);
 
+    /*
+     * Copies, made while the lock is held, so a caller can free the
+     * tracker or the row and still read what list() returned.
+     */
     g_mutex_lock(&self->lock);
     for (i = 0; i < self->messages->len; i++)
         list = g_list_prepend(list,
-            g_ptr_array_index(self->messages, i));
+            lc_tracked_message_copy(
+                g_ptr_array_index(self->messages, i)));
     g_mutex_unlock(&self->lock);
 
     return g_list_reverse(list);

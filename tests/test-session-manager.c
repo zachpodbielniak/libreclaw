@@ -688,7 +688,7 @@ test_session_manager_stored_id_is_checked(gconstpointer data)
     tracked = lc_message_tracker_list(tracker);
     g_assert_cmpuint(g_list_length(tracked), ==, 1);
     g_assert_null(lc_tracked_message_get_ai_session_id(tracked->data));
-    g_list_free(tracked);
+    g_list_free_full(tracked, (GDestroyNotify)lc_tracked_message_free);
 
     g_unlink(sessions);
     g_unlink(messages);

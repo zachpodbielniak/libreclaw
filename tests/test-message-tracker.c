@@ -68,8 +68,8 @@ test_tracker_add_and_count(void)
 {
     g_autoptr(LcMessageTracker) tracker = NULL;
     g_autofree gchar *dir = NULL;
-    const gchar *id1;
-    const gchar *id2;
+    g_autofree gchar *id1 = NULL;
+    g_autofree gchar *id2 = NULL;
 
     dir = create_temp_dir();
     tracker = lc_message_tracker_new(dir);
@@ -105,7 +105,7 @@ test_tracker_remove(void)
 {
     g_autoptr(LcMessageTracker) tracker = NULL;
     g_autofree gchar *dir = NULL;
-    const gchar *id;
+    g_autofree gchar *id = NULL;
     g_autofree gchar *id_copy = NULL;
     gboolean removed;
 
@@ -152,15 +152,15 @@ test_tracker_list(void)
     dir = create_temp_dir();
     tracker = lc_message_tracker_new(dir);
 
-    lc_message_tracker_add(
+    g_free(lc_message_tracker_add(
         tracker, "matrix:!room:@alice",
         "uuid-abc", "matrix", "!room:example.com",
-        "@alice:example.com", "First message");
+        "@alice:example.com", "First message"));
 
-    lc_message_tracker_add(
+    g_free(lc_message_tracker_add(
         tracker, "local:dm:bob",
         NULL, "local", NULL,
-        "bob", "Second message");
+        "bob", "Second message"));
 
     list = lc_message_tracker_list(tracker);
     g_assert_cmpuint(g_list_length(list), ==, 2);
@@ -187,7 +187,7 @@ test_tracker_list(void)
     g_assert_null(lc_tracked_message_get_room(msg));
     g_assert_cmpstr(lc_tracked_message_get_sender(msg), ==, "bob");
 
-    g_list_free(list);
+    g_list_free_full(list, (GDestroyNotify)lc_tracked_message_free);
     remove_temp_dir(dir);
 }
 
@@ -212,10 +212,10 @@ test_tracker_body_preview_truncation(void)
     dir = create_temp_dir();
     tracker = lc_message_tracker_new(dir);
 
-    lc_message_tracker_add(tracker, "key-1", NULL, "local",
-                           NULL, "user", long_body);
-    lc_message_tracker_add(tracker, "key-2", NULL, "local",
-                           NULL, "user", short_body);
+    g_free(lc_message_tracker_add(tracker, "key-1", NULL, "local",
+                           NULL, "user", long_body));
+    g_free(lc_message_tracker_add(tracker, "key-2", NULL, "local",
+                           NULL, "user", short_body));
 
     list = lc_message_tracker_list(tracker);
 
@@ -229,7 +229,7 @@ test_tracker_body_preview_truncation(void)
     g_assert_cmpstr(lc_tracked_message_get_body_preview(msg), ==,
                     "Short message");
 
-    g_list_free(list);
+    g_list_free_full(list, (GDestroyNotify)lc_tracked_message_free);
     remove_temp_dir(dir);
 }
 
@@ -249,15 +249,15 @@ test_tracker_null_body(void)
     dir = create_temp_dir();
     tracker = lc_message_tracker_new(dir);
 
-    lc_message_tracker_add(tracker, "key-1", NULL, "local",
-                           NULL, "user", NULL);
+    g_free(lc_message_tracker_add(tracker, "key-1", NULL, "local",
+                           NULL, "user", NULL));
 
     list = lc_message_tracker_list(tracker);
     msg = (const LcTrackedMessage *)list->data;
     g_assert_cmpstr(lc_tracked_message_get_body_preview(msg), ==,
                     "(empty)");
 
-    g_list_free(list);
+    g_list_free_full(list, (GDestroyNotify)lc_tracked_message_free);
     remove_temp_dir(dir);
 }
 
@@ -298,9 +298,9 @@ test_tracker_format_with_messages(void)
     dir = create_temp_dir();
     tracker = lc_message_tracker_new(dir);
 
-    lc_message_tracker_add(tracker, "matrix:!room:@alice",
+    g_free(lc_message_tracker_add(tracker, "matrix:!room:@alice",
         "uuid-123", "matrix", "!room:server.com",
-        "@alice:server.com", "Hello world");
+        "@alice:server.com", "Hello world"));
 
     output = lc_message_tracker_format(tracker);
     g_assert_nonnull(output);
@@ -334,14 +334,14 @@ test_tracker_persistence_save_load(void)
 
     /* Create tracker and add messages */
     tracker = lc_message_tracker_new(dir);
-    lc_message_tracker_add(
+    g_free(lc_message_tracker_add(
         tracker, "matrix:!room:@alice",
         "uuid-abc", "matrix", "!room:example.com",
-        "@alice:example.com", "Hello world");
-    lc_message_tracker_add(
+        "@alice:example.com", "Hello world"));
+    g_free(lc_message_tracker_add(
         tracker, "local:dm:bob",
         "uuid-def", "local", NULL,
-        "bob", "Another message");
+        "bob", "Another message"));
 
     /* Load into a fresh tracker */
     tracker2 = lc_message_tracker_new(dir);
@@ -370,7 +370,7 @@ test_tracker_persistence_save_load(void)
                     "local:dm:bob");
     g_assert_null(lc_tracked_message_get_room(msg));
 
-    g_list_free(list);
+    g_list_free_full(list, (GDestroyNotify)lc_tracked_message_free);
     remove_temp_dir(dir);
 }
 
@@ -479,15 +479,15 @@ test_tracker_body_preview_exact_boundary(void)
     dir = create_temp_dir();
     tracker = lc_message_tracker_new(dir);
 
-    lc_message_tracker_add(tracker, "key-1", NULL, "local",
-                           NULL, "user", body_50);
+    g_free(lc_message_tracker_add(tracker, "key-1", NULL, "local",
+                           NULL, "user", body_50));
 
     list = lc_message_tracker_list(tracker);
     msg = (const LcTrackedMessage *)list->data;
     g_assert_cmpstr(lc_tracked_message_get_body_preview(msg), ==, body_50);
     g_assert_cmpuint(strlen(lc_tracked_message_get_body_preview(msg)), ==, 50);
 
-    g_list_free(list);
+    g_list_free_full(list, (GDestroyNotify)lc_tracked_message_free);
     remove_temp_dir(dir);
 }
 
@@ -512,15 +512,15 @@ test_tracker_body_preview_no_spaces(void)
     dir = create_temp_dir();
     tracker = lc_message_tracker_new(dir);
 
-    lc_message_tracker_add(tracker, "key-1", NULL, "local",
-                           NULL, "user", body);
+    g_free(lc_message_tracker_add(tracker, "key-1", NULL, "local",
+                           NULL, "user", body));
 
     list = lc_message_tracker_list(tracker);
     msg = (const LcTrackedMessage *)list->data;
     /* Must truncate to exactly 50 chars since no word boundary */
     g_assert_cmpuint(strlen(lc_tracked_message_get_body_preview(msg)), ==, 50);
 
-    g_list_free(list);
+    g_list_free_full(list, (GDestroyNotify)lc_tracked_message_free);
     remove_temp_dir(dir);
 }
 
@@ -546,15 +546,15 @@ test_tracker_body_preview_multibyte(void)
 
     dir = create_temp_dir();
     tracker = lc_message_tracker_new(dir);
-    lc_message_tracker_add(tracker, "key-1", NULL, "local",
-                           NULL, "user", body->str);
+    g_free(lc_message_tracker_add(tracker, "key-1", NULL, "local",
+                           NULL, "user", body->str));
 
     list = lc_message_tracker_list(tracker);
     preview = lc_tracked_message_get_body_preview(list->data);
     g_assert_true(g_utf8_validate(preview, -1, NULL));
     g_assert_cmpuint(strlen(preview), ==, 49);
 
-    g_list_free(list);
+    g_list_free_full(list, (GDestroyNotify)lc_tracked_message_free);
     remove_temp_dir(dir);
 }
 
@@ -571,18 +571,18 @@ test_tracker_persistence_next_seq_roundtrip(void)
     g_autoptr(LcMessageTracker) tracker2 = NULL;
     g_autoptr(GError) error = NULL;
     g_autofree gchar *dir = NULL;
-    const gchar *id1;
-    const gchar *id2;
+    g_autofree gchar *id1 = NULL;
+    g_autofree gchar *id2 = NULL;
     gboolean ret;
 
     dir = create_temp_dir();
 
     /* Add 3 messages to advance next_seq to 4 */
     tracker1 = lc_message_tracker_new(dir);
-    lc_message_tracker_add(tracker1, "key-1", NULL, "local",
-                           NULL, "user", "msg1");
-    lc_message_tracker_add(tracker1, "key-2", NULL, "local",
-                           NULL, "user", "msg2");
+    g_free(lc_message_tracker_add(tracker1, "key-1", NULL, "local",
+                           NULL, "user", "msg1"));
+    g_free(lc_message_tracker_add(tracker1, "key-2", NULL, "local",
+                           NULL, "user", "msg2"));
     id1 = lc_message_tracker_add(tracker1, "key-3", NULL, "local",
                                   NULL, "user", "msg3");
     g_assert_nonnull(id1);
@@ -620,14 +620,14 @@ test_tracker_empty_string_body(void)
     dir = create_temp_dir();
     tracker = lc_message_tracker_new(dir);
 
-    lc_message_tracker_add(tracker, "key-1", NULL, "local",
-                           NULL, "user", "");
+    g_free(lc_message_tracker_add(tracker, "key-1", NULL, "local",
+                           NULL, "user", ""));
 
     list = lc_message_tracker_list(tracker);
     msg = (const LcTrackedMessage *)list->data;
     g_assert_cmpstr(lc_tracked_message_get_body_preview(msg), ==, "");
 
-    g_list_free(list);
+    g_list_free_full(list, (GDestroyNotify)lc_tracked_message_free);
     remove_temp_dir(dir);
 }
 
@@ -661,6 +661,8 @@ test_tracker_add_many_sequential_ids(void)
     }
 
     g_assert_cmpuint(lc_message_tracker_get_count(tracker), ==, 5);
+    for (i = 0; i < 5; i++)
+        g_free((gchar *)ids[i]);
     remove_temp_dir(dir);
 }
 
@@ -698,12 +700,12 @@ test_tracker_db_save_load(void)
     tracker1 = lc_message_tracker_new(dir);
     lc_message_tracker_set_database(tracker1, LC_DATABASE(sqlite_db));
 
-    lc_message_tracker_add(tracker1, "matrix:!room:@alice",
+    g_free(lc_message_tracker_add(tracker1, "matrix:!room:@alice",
         "uuid-abc", "matrix", "!room:example.com",
-        "@alice:example.com", "Hello world");
-    lc_message_tracker_add(tracker1, "local:dm:bob",
+        "@alice:example.com", "Hello world"));
+    g_free(lc_message_tracker_add(tracker1, "local:dm:bob",
         "uuid-def", "local", NULL,
-        "bob", "Another message");
+        "bob", "Another message"));
 
     /* Load into a fresh tracker */
     tracker2 = lc_message_tracker_new(dir);
@@ -724,7 +726,7 @@ test_tracker_db_save_load(void)
     g_assert_cmpstr(lc_tracked_message_get_sender(msg), ==,
                     "@alice:example.com");
 
-    g_list_free(list);
+    g_list_free_full(list, (GDestroyNotify)lc_tracked_message_free);
     g_object_unref(sqlite_db);
     g_unlink(db_path);
     g_rmdir(dir);
@@ -745,7 +747,7 @@ test_tracker_db_next_seq(void)
     g_autofree gchar *dir = NULL;
     g_autofree gchar *db_path = NULL;
     LcSqliteDatabase *sqlite_db;
-    const gchar *id;
+    g_autofree gchar *id = NULL;
     gboolean ret;
 
     dir = create_temp_dir();
@@ -760,12 +762,12 @@ test_tracker_db_next_seq(void)
     tracker1 = lc_message_tracker_new(dir);
     lc_message_tracker_set_database(tracker1, LC_DATABASE(sqlite_db));
 
-    lc_message_tracker_add(tracker1, "k-1", NULL, "local",
-                           NULL, "user", "m1");
-    lc_message_tracker_add(tracker1, "k-2", NULL, "local",
-                           NULL, "user", "m2");
-    lc_message_tracker_add(tracker1, "k-3", NULL, "local",
-                           NULL, "user", "m3");
+    g_free(lc_message_tracker_add(tracker1, "k-1", NULL, "local",
+                           NULL, "user", "m1"));
+    g_free(lc_message_tracker_add(tracker1, "k-2", NULL, "local",
+                           NULL, "user", "m2"));
+    g_free(lc_message_tracker_add(tracker1, "k-3", NULL, "local",
+                           NULL, "user", "m3"));
 
     /* Load fresh tracker */
     tracker2 = lc_message_tracker_new(dir);
@@ -837,7 +839,7 @@ test_tracker_db_remove(void)
     g_autofree gchar *dir = NULL;
     g_autofree gchar *db_path = NULL;
     LcSqliteDatabase *sqlite_db;
-    const gchar *id;
+    g_autofree gchar *id = NULL;
     g_autofree gchar *id_copy = NULL;
     gboolean ret;
 
@@ -857,8 +859,8 @@ test_tracker_db_remove(void)
     g_assert_nonnull(id);
     id_copy = g_strdup(id);
 
-    lc_message_tracker_add(tracker1, "key-2", "uuid-2",
-        "local", NULL, "bob", "Another");
+    g_free(lc_message_tracker_add(tracker1, "key-2", "uuid-2",
+        "local", NULL, "bob", "Another"));
     g_assert_cmpuint(lc_message_tracker_get_count(tracker1), ==, 2);
 
     /* Remove first message */
@@ -935,7 +937,7 @@ reloaded_flag(LcDatabase *db, const gchar *dir, guint *count,
     started = lc_tracked_message_get_turn_started(msg);
     if (body_kept != NULL)
         *body_kept = lc_tracked_message_get_body_kept(msg);
-    g_list_free(list);
+    g_list_free_full(list, (GDestroyNotify)lc_tracked_message_free);
     return started;
 }
 
@@ -961,8 +963,13 @@ test_tracker_yaml_mode(void)
     g_assert_cmpint(g_chmod(path, 0644), ==, 0);
 
     tracker = lc_message_tracker_new(dir);
-    g_assert_nonnull(lc_message_tracker_add(
-        tracker, "key-1", NULL, "local", NULL, "user", "secret text"));
+    {
+        gchar *owned_id = lc_message_tracker_add(
+        tracker, "key-1", NULL, "local", NULL, "user", "secret text");
+        g_assert_nonnull(owned_id);
+        g_free(owned_id);
+    }
+
 
     g_assert_cmpint(g_stat(path, &st), ==, 0);
     g_assert_cmpint((gint)(st.st_mode & 0777), ==, 0600);
@@ -1076,16 +1083,16 @@ write_plant(const gchar *dir, const gchar *body)
     g_assert_true(g_file_set_contents(path, text, -1, NULL));
 }
 
-static const gchar *
+static gchar *
 first_tracked_body(LcMessageTracker *tracker)
 {
     GList *list;
-    const gchar *body = NULL;
+    gchar *body = NULL;
 
     list = lc_message_tracker_list(tracker);
     if (list != NULL)
-        body = lc_tracked_message_get_body(list->data);
-    g_list_free(list);
+        body = g_strdup(lc_tracked_message_get_body(list->data));
+    g_list_free_full(list, (GDestroyNotify)lc_tracked_message_free);
     return body;
 }
 
@@ -1125,7 +1132,12 @@ test_tracker_yaml_plant_new(void)
     g_assert_no_error(error);
     g_assert_true(ret);
     g_assert_cmpuint(lc_message_tracker_get_count(tracker), ==, 1);
-    g_assert_cmpstr(first_tracked_body(tracker), ==, "from-yaml");
+    {
+        g_autofree gchar *planted = NULL;
+
+        planted = first_tracked_body(tracker);
+        g_assert_cmpstr(planted, ==, "from-yaml");
+    }
     g_assert_false(g_file_test(yaml, G_FILE_TEST_EXISTS));
 
     /*
@@ -1303,7 +1315,7 @@ test_tracker_mark_monotonic(void)
     g_autofree gchar *db_path = NULL;
     g_autofree gchar *id_copy = NULL;
     LcSqliteDatabase *sqlite_db;
-    const gchar *id;
+    g_autofree gchar *id = NULL;
     guint count;
     gboolean ret;
 
@@ -1354,7 +1366,7 @@ test_tracker_mark_after_remove(void)
     g_autofree gchar *db_path = NULL;
     g_autofree gchar *id_copy = NULL;
     LcSqliteDatabase *sqlite_db;
-    const gchar *id;
+    g_autofree gchar *id = NULL;
     guint count;
     gboolean ret;
 
@@ -1404,7 +1416,7 @@ test_tracker_mark_does_not_insert(void)
     LcSqliteDatabase *sqlite_db;
     GList *list;
     const LcTrackedMessage *msg;
-    const gchar *id;
+    g_autofree gchar *id = NULL;
     guint count;
     gboolean ret;
 
@@ -1435,7 +1447,7 @@ test_tracker_mark_does_not_insert(void)
     g_assert_nonnull(list);
     msg = list->data;
     g_assert_cmpint(lc_tracked_message_get_turn_started(msg), ==, 0);
-    g_list_free(list);
+    g_list_free_full(list, (GDestroyNotify)lc_tracked_message_free);
 
     g_assert_cmpint(reloaded_flag(LC_DATABASE(sqlite_db), dir,
                                   &count, NULL), ==, -2);
@@ -1462,7 +1474,7 @@ test_tracker_mark_unsupported(void)
     g_autofree gchar *db_path = NULL;
     g_autofree gchar *id_copy = NULL;
     LcSqliteDatabase *sqlite_db;
-    const gchar *id;
+    g_autofree gchar *id = NULL;
     guint count;
     gint kept;
     gint started;
@@ -1601,10 +1613,10 @@ test_tracker_closed_db_remove(void)
 
     tracker = lc_message_tracker_new(dir);
     lc_message_tracker_set_database(tracker, LC_DATABASE(sqlite_db));
-    id_mark = g_strdup(lc_message_tracker_add(
-        tracker, "key-1", NULL, "local", NULL, "user", "keep-me"));
-    id_drop = g_strdup(lc_message_tracker_add(
-        tracker, "key-2", NULL, "local", NULL, "user", "drop-me"));
+    id_mark = lc_message_tracker_add(
+        tracker, "key-1", NULL, "local", NULL, "user", "keep-me");
+    id_drop = lc_message_tracker_add(
+        tracker, "key-2", NULL, "local", NULL, "user", "drop-me");
     g_assert_nonnull(id_mark);
     g_assert_nonnull(id_drop);
 
@@ -1701,8 +1713,8 @@ test_tracker_mark_after_shutdown(void)
 
     tracker = lc_message_tracker_new(dir);
     lc_message_tracker_set_database(tracker, LC_DATABASE(sqlite_db));
-    id = g_strdup(lc_message_tracker_add(
-        tracker, "key-1", NULL, "local", NULL, "user", "late-mark"));
+    id = lc_message_tracker_add(
+        tracker, "key-1", NULL, "local", NULL, "user", "late-mark");
     g_assert_nonnull(id);
     g_assert_true(lc_message_tracker_shutdown(tracker, G_MAXUINT));
 
@@ -1732,8 +1744,8 @@ test_tracker_mark_no_backend(void)
     gboolean marked;
 
     tracker = lc_message_tracker_new(NULL);
-    id = g_strdup(lc_message_tracker_add(
-        tracker, "key-1", NULL, "local", NULL, "user", "nowhere"));
+    id = lc_message_tracker_add(
+        tracker, "key-1", NULL, "local", NULL, "user", "nowhere");
     g_assert_nonnull(id);
 
     marked = lc_message_tracker_mark_started(tracker, id, &error);
@@ -1748,7 +1760,7 @@ test_tracker_mark_no_backend(void)
         g_assert_nonnull(list);
         msg = list->data;
         g_assert_cmpint(lc_tracked_message_get_turn_started(msg), ==, 0);
-        g_list_free(list);
+        g_list_free_full(list, (GDestroyNotify)lc_tracked_message_free);
     }
 
     g_assert_false(lc_message_tracker_save(tracker, &error));
@@ -1777,11 +1789,11 @@ test_tracker_yaml_utf8(void)
 
     dir = create_temp_dir();
     tracker = lc_message_tracker_new(dir);
-    bad_id = g_strdup(lc_message_tracker_add(
-        tracker, "key-bad", NULL, "local", NULL, "user", "\xff"));
-    good_id = g_strdup(lc_message_tracker_add(
+    bad_id = lc_message_tracker_add(
+        tracker, "key-bad", NULL, "local", NULL, "user", "\xff");
+    good_id = lc_message_tracker_add(
         tracker, "key-good", NULL, "local", NULL, "user",
-        "OTHER-room-text"));
+        "OTHER-room-text");
     g_assert_nonnull(bad_id);
     g_assert_nonnull(good_id);
     g_assert_true(lc_message_tracker_save(tracker, &error));
@@ -1808,6 +1820,7 @@ test_tracker_yaml_utf8(void)
             g_assert_cmpstr(lc_tracked_message_get_body_preview(msg), ==,
                             "(invalid)");
         }
+        lc_tracked_message_free((LcTrackedMessage *)msg);
     }
     g_assert_true(found_good);
     g_assert_true(found_bad);
@@ -1837,8 +1850,13 @@ test_tracker_flush_coalesce(void)
 
     dir = create_temp_dir();
     tracker = lc_message_tracker_new(dir);
-    g_assert_nonnull(lc_message_tracker_add(
-        tracker, "key-seed", NULL, "local", NULL, "user", "seed"));
+    {
+        gchar *owned_id = lc_message_tracker_add(
+        tracker, "key-seed", NULL, "local", NULL, "user", "seed");
+        g_assert_nonnull(owned_id);
+        g_free(owned_id);
+    }
+
 
     lc_message_tracker_test_reset_yaml_writes();
     lc_message_tracker_test_set_yaml_stall_ms(300);
@@ -1847,7 +1865,7 @@ test_tracker_flush_coalesce(void)
     g_assert_true(g_main_context_acquire(ctx));
     for (i = 0; i < 60; i++) {
         g_autofree gchar *body = NULL;
-        const gchar *id;
+        g_autofree gchar *id = NULL;
 
         body = g_strdup_printf("queued-body-%u", i);
         id = lc_message_tracker_add(tracker, "key-room", NULL,
@@ -1927,12 +1945,17 @@ test_tracker_kept_cap(void)
     big[LC_MESSAGE_TRACKER_BODY_MAX] = '\0';
 
     for (i = 0; i < 256; i++) {
-        g_assert_nonnull(lc_message_tracker_add(
-            tracker, "key", NULL, "local", NULL, "user", big));
+        {
+            gchar *owned_id = lc_message_tracker_add(
+            tracker, "key", NULL, "local", NULL, "user", big);
+            g_assert_nonnull(owned_id);
+            g_free(owned_id);
+        }
+
     }
 
-    last_id = g_strdup(lc_message_tracker_add(
-        tracker, "key", NULL, "local", NULL, "user", "overflow-body"));
+    last_id = lc_message_tracker_add(
+        tracker, "key", NULL, "local", NULL, "user", "overflow-body");
     g_assert_nonnull(last_id);
 
     list = lc_message_tracker_list(tracker);
@@ -1952,7 +1975,7 @@ test_tracker_kept_cap(void)
             kept++;
         }
     }
-    g_list_free(list);
+    g_list_free_full(list, (GDestroyNotify)lc_tracked_message_free);
     g_assert_true(saw_last);
     g_assert_cmpuint(kept, ==, 256);
 
@@ -1966,11 +1989,16 @@ test_tracker_kept_cap(void)
         drop_id = g_strdup(lc_tracked_message_get_id(msg));
         break;
     }
-    g_list_free(list);
+    g_list_free_full(list, (GDestroyNotify)lc_tracked_message_free);
     g_assert_nonnull(drop_id);
     g_assert_true(lc_message_tracker_remove(tracker, drop_id));
-    g_assert_nonnull(lc_message_tracker_add(
-        tracker, "key", NULL, "local", NULL, "user", big));
+    {
+        gchar *owned_id = lc_message_tracker_add(
+        tracker, "key", NULL, "local", NULL, "user", big);
+        g_assert_nonnull(owned_id);
+        g_free(owned_id);
+    }
+
 
     g_clear_object(&tracker);
     tracker = lc_message_tracker_new(dir);
@@ -1990,12 +2018,12 @@ test_tracker_kept_cap(void)
                 LC_MESSAGE_TRACKER_BODY_MAX)
             kept++;
     }
-    g_list_free(list);
+    g_list_free_full(list, (GDestroyNotify)lc_tracked_message_free);
     g_assert_cmpuint(kept, ==, 256);
 
     g_free(last_id);
-    last_id = g_strdup(lc_message_tracker_add(
-        tracker, "key", NULL, "local", NULL, "user", "after-load"));
+    last_id = lc_message_tracker_add(
+        tracker, "key", NULL, "local", NULL, "user", "after-load");
     list = lc_message_tracker_list(tracker);
     saw_last = FALSE;
     for (link = list; link != NULL; link = link->next) {
@@ -2008,33 +2036,39 @@ test_tracker_kept_cap(void)
         g_assert_cmpint(lc_tracked_message_get_body_kept(msg), ==, 0);
         g_assert_null(lc_tracked_message_get_body(msg));
     }
-    g_list_free(list);
+    g_list_free_full(list, (GDestroyNotify)lc_tracked_message_free);
     g_assert_true(saw_last);
 
     lc_message_tracker_clear(tracker);
-    g_assert_nonnull(lc_message_tracker_add(
-        tracker, "key", NULL, "local", NULL, "user", big));
+    {
+        gchar *owned_id = lc_message_tracker_add(
+        tracker, "key", NULL, "local", NULL, "user", big);
+        g_assert_nonnull(owned_id);
+        g_free(owned_id);
+    }
+
     list = lc_message_tracker_list(tracker);
     g_assert_nonnull(list);
     g_assert_cmpint(lc_tracked_message_get_body_kept(list->data), ==, 1);
-    g_list_free(list);
+    g_list_free_full(list, (GDestroyNotify)lc_tracked_message_free);
 
     g_object_unref(sqlite_db);
     g_unlink(db_path);
     g_rmdir(dir);
 }
 
-static const LcTrackedMessage *
+static LcTrackedMessage *
 only_tracked(LcMessageTracker *tracker)
 {
     GList *list;
-    const LcTrackedMessage *msg;
+    LcTrackedMessage *msg;
 
     list = lc_message_tracker_list(tracker);
     g_assert_nonnull(list);
     g_assert_null(list->next);
     msg = list->data;
-    g_list_free(list);
+    list->data = NULL;
+    g_list_free_full(list, (GDestroyNotify)lc_tracked_message_free);
     return msg;
 }
 
@@ -2084,11 +2118,11 @@ test_tracker_resume_facts(void)
 
     tracker = lc_message_tracker_new(NULL);
     lc_message_tracker_set_database(tracker, LC_DATABASE(sqlite_db));
-    id = g_strdup(lc_message_tracker_add_turn(
+    id = lc_message_tracker_add_turn(
         tracker, "matrix:!room:alice", "ai-sess", "matrix", "!room",
         "alice", "hello from the room", TRUE,
         FALSE, "mid-1", "thr-1", "task-1",
-        "/sys/fs/cgroup/task", "/tmp/sess"));
+        "/sys/fs/cgroup/task", "/tmp/sess");
     g_assert_nonnull(id);
 
     g_clear_object(&tracker);
@@ -2159,6 +2193,7 @@ test_tracker_resume_facts(void)
         -1, NULL, NULL, NULL, NULL, NULL, -1, &error);
     g_assert_no_error(error);
     g_assert_true(ret);
+    lc_tracked_message_free((LcTrackedMessage *)msg);
     g_object_unref(loaded);
     loaded = reload_tracked(LC_DATABASE(sqlite_db));
     msg = only_tracked(loaded);
@@ -2172,6 +2207,7 @@ test_tracker_resume_facts(void)
         "hello from the room", 1, 0, &error);
     g_assert_no_error(error);
     g_assert_true(ret);
+    lc_tracked_message_free((LcTrackedMessage *)msg);
     g_object_unref(loaded);
     loaded = reload_tracked(LC_DATABASE(sqlite_db));
     msg = only_tracked(loaded);
@@ -2185,6 +2221,7 @@ test_tracker_resume_facts(void)
     ret = lc_database_exec(LC_DATABASE(sqlite_db), sql, &error);
     g_assert_no_error(error);
     g_assert_true(ret);
+    lc_tracked_message_free((LcTrackedMessage *)msg);
     g_object_unref(loaded);
     loaded = reload_tracked(LC_DATABASE(sqlite_db));
     msg = only_tracked(loaded);
@@ -2195,6 +2232,7 @@ test_tracker_resume_facts(void)
             msg, received, TRUE, TRUE),
         ==, LC_RESUME_ASK);
 
+    lc_tracked_message_free((LcTrackedMessage *)msg);
     g_object_unref(loaded);
     g_object_unref(sqlite_db);
     g_unlink(db_path);
@@ -2216,9 +2254,14 @@ test_tracker_resume_unknown(void)
     gint64 received;
 
     tracker = lc_message_tracker_new(NULL);
-    g_assert_nonnull(lc_message_tracker_add_tracked(
+    {
+        gchar *owned_id = lc_message_tracker_add_tracked(
         tracker, "matrix:!room:alice", "ai-sess", "matrix", "!room",
-        "alice", "hello from the room", TRUE));
+        "alice", "hello from the room", TRUE);
+        g_assert_nonnull(owned_id);
+        g_free(owned_id);
+    }
+
     msg = only_tracked(tracker);
     g_assert_cmpint(lc_tracked_message_get_turn_facts(msg), ==, -1);
     g_assert_cmpint(lc_tracked_message_get_relayed(msg), ==, -1);
@@ -2239,6 +2282,7 @@ test_tracker_resume_unknown(void)
     g_assert_null(lc_inbound_message_get_message_id(resume));
     g_assert_null(lc_inbound_message_get_task_id(resume));
     lc_inbound_message_free(resume);
+    lc_tracked_message_free((LcTrackedMessage *)msg);
 }
 
 /**
@@ -2283,6 +2327,7 @@ test_tracker_resume_undated(void)
         lc_message_tracker_resume_disposition(msg, 100, FALSE, TRUE),
         ==, LC_RESUME_DROP);
 
+    lc_tracked_message_free((LcTrackedMessage *)msg);
     g_object_unref(loaded);
     g_object_unref(sqlite_db);
     g_unlink(db_path);
@@ -2308,9 +2353,14 @@ test_tracker_resume_yaml(void)
     dir = g_dir_make_tmp("lc-test-facts-yaml-XXXXXX", NULL);
     g_assert_nonnull(dir);
     tracker = lc_message_tracker_new(dir);
-    g_assert_nonnull(lc_message_tracker_add_turn(
+    {
+        gchar *owned_id = lc_message_tracker_add_turn(
         tracker, "key", "ai", "matrix", "!room", "alice", "hello", TRUE,
-        TRUE, NULL, "thr", NULL, NULL, NULL));
+        TRUE, NULL, "thr", NULL, NULL, NULL);
+        g_assert_nonnull(owned_id);
+        g_free(owned_id);
+    }
+
     ret = lc_message_tracker_save(tracker, &error);
     g_assert_no_error(error);
     g_assert_true(ret);
@@ -2332,7 +2382,49 @@ test_tracker_resume_yaml(void)
             msg, lc_tracked_message_get_received_at(msg), TRUE, TRUE),
         ==, LC_RESUME_RUN);
 
+    lc_tracked_message_free((LcTrackedMessage *)msg);
     remove_temp_dir(dir);
+}
+
+/**
+ * test_tracker_owned_copies:
+ *
+ * list() and add() hand back copies.  Two lists are not the same
+ * row, and the id is not the row's own id string.
+ */
+static void
+test_tracker_owned_copies(void)
+{
+    g_autoptr(LcMessageTracker) tracker = NULL;
+    g_autoptr(LcMessageTracker) gone = NULL;
+    g_autofree gchar *id = NULL;
+    GList *list;
+    GList *again;
+    GList *held;
+
+    tracker = lc_message_tracker_new(NULL);
+    id = lc_message_tracker_add(tracker, "key", NULL, "local",
+                                NULL, "user", "hello");
+    g_assert_nonnull(id);
+    list = lc_message_tracker_list(tracker);
+    again = lc_message_tracker_list(tracker);
+    g_assert_nonnull(list);
+    g_assert_nonnull(again);
+    /* The same pointer is the tracker's own row, borrowed. */
+    g_assert_true(list->data != again->data);
+    g_assert_true(lc_tracked_message_get_id(list->data) != id);
+
+    gone = lc_message_tracker_new(NULL);
+    g_free((gchar *)lc_message_tracker_add(
+        gone, "key", NULL, "local", NULL, "user", "kept"));
+    held = lc_message_tracker_list(gone);
+    g_clear_object(&gone);
+    g_assert_cmpstr(lc_tracked_message_get_body(held->data), ==, "kept");
+    g_list_free_full(held, (GDestroyNotify)lc_tracked_message_free);
+
+    g_list_free_full(list, (GDestroyNotify)lc_tracked_message_free);
+    g_list_free_full(again, (GDestroyNotify)lc_tracked_message_free);
+    g_assert_cmpuint(lc_message_tracker_get_count(tracker), ==, 1);
 }
 
 /* ========================================================================= */
@@ -2412,6 +2504,8 @@ main(int argc, char *argv[])
                     test_tracker_resume_undated);
     g_test_add_func("/message-tracker/resume-yaml",
                     test_tracker_resume_yaml);
+    g_test_add_func("/message-tracker/owned-copies",
+                    test_tracker_owned_copies);
     g_test_add_func("/message-tracker/mark-missing",
                     test_tracker_mark_missing);
     g_test_add_func("/message-tracker/mark-monotonic",

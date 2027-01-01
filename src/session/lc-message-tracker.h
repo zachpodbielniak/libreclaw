@@ -82,6 +82,17 @@ G_DECLARE_FINAL_TYPE(LcMessageTracker, lc_message_tracker, LC, MESSAGE_TRACKER, 
 typedef struct _LcTrackedMessage LcTrackedMessage;
 
 /**
+ * lc_tracked_message_free:
+ * @msg: (nullable): a tracked message
+ *
+ * Frees one tracked message the caller owns. The messages
+ * lc_message_tracker_list() returns are that.
+ *
+ * Since: 0.53.0
+ */
+void lc_tracked_message_free(LcTrackedMessage *msg);
+
+/**
  * lc_message_tracker_new:
  * @persist_dir: (nullable): directory for messages.yaml persistence
  *
@@ -104,9 +115,10 @@ lc_message_tracker_new(const gchar *persist_dir);
  *
  * Registers a new in-flight message and persists the tracker state.
  *
- * Returns: (transfer none): the auto-generated message ID
+ * Returns: (transfer full): the auto-generated message ID.
+ *   Free it with g_free().
  */
-const gchar *
+gchar *
 lc_message_tracker_add(
     LcMessageTracker *self,
     const gchar      *session_key,
@@ -133,11 +145,12 @@ lc_message_tracker_add(
  * not %NULL, and it is at most %LC_MESSAGE_TRACKER_BODY_MAX bytes.
  * Anything else keeps the preview only.
  *
- * Returns: (transfer none): the auto-generated message ID
+ * Returns: (transfer full): the auto-generated message ID.
+ *   Free it with g_free().
  *
  * Since: 0.52.0
  */
-const gchar *
+gchar *
 lc_message_tracker_add_tracked(
     LcMessageTracker *self,
     const gchar      *session_key,
@@ -170,11 +183,12 @@ lc_message_tracker_add_tracked(
  * turn needs. A %NULL id is stored as known to be absent. The body
  * rules are the same as lc_message_tracker_add_tracked().
  *
- * Returns: (transfer none): the auto-generated message ID
+ * Returns: (transfer full): the auto-generated message ID.
+ *   Free it with g_free().
  *
  * Since: 0.53.0
  */
-const gchar *
+gchar *
 lc_message_tracker_add_turn(
     LcMessageTracker *self,
     const gchar      *session_key,
@@ -502,11 +516,13 @@ lc_message_tracker_clear(LcMessageTracker *self);
  * lc_message_tracker_list:
  * @self: an #LcMessageTracker
  *
- * Returns a list of all tracked messages. The list and its contents
- * are owned by the tracker; do not free the messages.
+ * Returns a copy of every tracked message. The caller frees the
+ * list and each message. The copies stay valid after the tracker
+ * drops the row.
  *
- * Returns: (transfer container) (element-type LcTrackedMessage):
- *   a #GList of tracked messages. Free the list with g_list_free().
+ * Returns: (transfer full) (element-type LcTrackedMessage): a #GList
+ *   of copies. Free it with g_list_free_full() and
+ *   lc_tracked_message_free().
  */
 GList *
 lc_message_tracker_list(LcMessageTracker *self);

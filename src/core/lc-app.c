@@ -12,6 +12,7 @@
 #include "util/lc-source.h"
 #include "util/lc-spawn.h"
 #include "channel/lc-webhook-channel-private.h"
+#include "channel/lc-email-channel-private.h"
 #include "session/lc-session-manager-private.h"
 #include "session/lc-session-private.h"
 #include "session/lc-message-tracker-private.h"
@@ -3316,6 +3317,8 @@ app_note_left_over(LcApp *self)
     for (iter = pending; iter != NULL; iter = iter->next)
         g_hash_table_add(self->left_over,
                          g_strdup(lc_tracked_message_get_id(iter->data)));
+    g_list_free_full(g_steal_pointer(&pending),
+                     (GDestroyNotify)lc_tracked_message_free);
 }
 
 /*
@@ -7520,7 +7523,7 @@ on_channels_connected(
             resumed++;
         }
 
-        g_list_free(pending);
+        g_list_free_full(pending, (GDestroyNotify)lc_tracked_message_free);
         g_clear_pointer(&self->left_over, g_hash_table_unref);
 
         if (resumed > 0)
@@ -9087,7 +9090,7 @@ dispatch_to_ai_session(
 		if (lc_config_get_channel_boolean(self->config, ch_id,
 		                                   "track_messages", FALSE))
 		{
-			const gchar *msg_id;
+			gchar *msg_id;
 			const GPtrArray *attachments;
 			gboolean keep_body;
 
@@ -9110,8 +9113,8 @@ dispatch_to_ai_session(
 			    lc_inbound_message_get_session_dir(final_msg));
 
 			if (msg_id != NULL) {
-				data->tracked_message_id = g_strdup(msg_id);
 				lc_inbound_message_set_tracked_id(final_msg, msg_id);
+				data->tracked_message_id = msg_id;
 			}
 		}
 	}
@@ -12701,6 +12704,8 @@ app_tell_turn_not_taken(
 
     preview = "";
     if (self->message_tracker != NULL && tracked_id != NULL) {
+        g_autofree gchar *owned_preview = NULL;
+
         rows = lc_message_tracker_list(self->message_tracker);
         for (link = rows; link != NULL; link = link->next) {
             LcTrackedMessage *msg;
@@ -12709,13 +12714,15 @@ app_tell_turn_not_taken(
             if (g_strcmp0(lc_tracked_message_get_id(msg), tracked_id) != 0)
                 continue;
             if (lc_tracked_message_get_body_preview(msg) != NULL)
-                preview = lc_tracked_message_get_body_preview(msg);
+                owned_preview = g_strdup(
+                    lc_tracked_message_get_body_preview(msg));
             break;
         }
+        g_list_free_full(rows, (GDestroyNotify)lc_tracked_message_free);
+        preview = owned_preview != NULL ? owned_preview : "";
         notice = g_strdup_printf(
             "I could not take your message (\"%s\"). Please send it again.",
             preview);
-        g_list_free(rows);
         lc_message_tracker_remove(self->message_tracker, tracked_id);
     } else {
         notice = g_strdup(

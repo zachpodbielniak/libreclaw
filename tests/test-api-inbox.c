@@ -1019,10 +1019,10 @@ test_session_bound_reads(void)
     key_a = lc_api_server_mint_session_key(f->srv, "sess-a", NULL, 0);
     sa = g_strdup(lc_api_key_get_key(key_a));
 
-    lc_message_tracker_add(f->tracker, "sess-a", NULL, "local", "ra",
-                           "alice", "a's message");
-    lc_message_tracker_add(f->tracker, "sess-b", NULL, "local", "rb",
-                           "bob", "b's secret message");
+    g_free(lc_message_tracker_add(f->tracker, "sess-a", NULL, "local", "ra",
+                           "alice", "a's message"));
+    g_free(lc_message_tracker_add(f->tracker, "sess-b", NULL, "local", "rb",
+                           "bob", "b's secret message"));
     g_assert_true(lc_database_add_audit_entry(f->db, "probe", "local", "ra",
                                               "alice", "sess-a", "a",
                                               &error));

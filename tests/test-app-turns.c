@@ -571,10 +571,13 @@ test_restart_asks_for_a_lost_message(void)
 	g_assert_no_error(error);
 	tracker = lc_message_tracker_new(fx.dir);
 	lc_message_tracker_set_database(tracker, db);
-	lc_message_tracker_add(tracker, "lost", NULL, "sink", "lost-room",
-	                       "someone", "please water the plants");
-	lc_message_tracker_add(tracker, "kept", "sid", "sink", "kept-room",
-	                       "someone", "and the garden");
+	/* Known facts: a row add() left behind asks again instead of running. */
+	g_free(lc_message_tracker_add_turn(tracker, "lost", NULL, "sink",
+	        "lost-room", "someone", "please water the plants", TRUE,
+	        FALSE, NULL, NULL, NULL, NULL, NULL));
+	g_free(lc_message_tracker_add_turn(tracker, "kept", "sid", "sink",
+	        "kept-room", "someone", "and the garden", TRUE,
+	        FALSE, NULL, NULL, NULL, NULL, NULL));
 
 	fx_start(&fx);
 	PUMP_UNTIL(fx.sink->sent->len == 3);
@@ -2557,7 +2560,6 @@ test_every_session_gets_the_account(void)
 	g_autofree gchar *started_id = NULL;
 	g_autofree gchar *text_block = NULL;
 	g_autofree gchar *continue_block = NULL;
-	const gchar *id;
 	LcChannel *webhook;
 	g_autoptr(GPtrArray) rooms = g_ptr_array_new();
 	g_autoptr(GPtrArray) targets = g_ptr_array_new_with_free_func(
@@ -2626,17 +2628,23 @@ test_every_session_gets_the_account(void)
 	db = open_store(&restored);
 	tracker = lc_message_tracker_new(restored.dir);
 	lc_message_tracker_set_database(tracker, db);
-	id = lc_message_tracker_add_tracked(
+	started_id = lc_message_tracker_add_turn(
 		tracker, "sink:kept:someone", "sid", "sink", "kept-room",
-		"someone", "already-with-the-cli", TRUE);
-	g_assert_nonnull(id);
-	started_id = g_strdup(id);
+		"someone", "already-with-the-cli", TRUE,
+		FALSE, NULL, NULL, NULL, NULL, NULL);
+	g_assert_nonnull(started_id);
 	g_assert_true(lc_message_tracker_mark_started(tracker, started_id,
 	                                              &error));
 	g_assert_no_error(error);
-	g_assert_nonnull(lc_message_tracker_add_tracked(
+	{
+	    gchar *owned_id = lc_message_tracker_add_turn(
 		tracker, "sink:text:someone", NULL, "sink", "text-room",
-		"someone", "RESTORED-TEXT-MARKER", TRUE));
+		"someone", "RESTORED-TEXT-MARKER", TRUE,
+		FALSE, NULL, NULL, NULL, NULL, NULL);
+	    g_assert_nonnull(owned_id);
+	    g_free(owned_id);
+	}
+
 	g_clear_object(&tracker);
 	fx_start(&restored);
 	await_recorded(&restored, 2, "restored");

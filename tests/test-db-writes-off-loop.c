@@ -1433,9 +1433,14 @@ test_stop_keeps_resumed(void)
 		g_assert_true(lc_database_open(db, path, &error));
 		tracker = lc_message_tracker_new(state);
 		lc_message_tracker_set_database(tracker, db);
-		g_assert_nonnull(lc_message_tracker_add(tracker,
+		{
+		    gchar *owned_id = lc_message_tracker_add_turn(tracker,
 			"sink:room:someone", "s-1", "sink", "room", "someone",
-			"one"));
+			"one", TRUE, FALSE, NULL, NULL, NULL, NULL, NULL);
+		    g_assert_nonnull(owned_id);
+		    g_free(owned_id);
+		}
+
 		g_clear_object(&tracker);
 		lc_database_close(db);
 	}
@@ -1612,9 +1617,14 @@ seed_tracked_as(AppFx *fx, const gchar *ai_session_id,
 	 * write msg-1 again and replace the first row. */
 	g_assert_true(lc_message_tracker_load(tracker, &error));
 	g_assert_no_error(error);
-	g_assert_nonnull(lc_message_tracker_add(tracker,
+	{
+	    gchar *owned_id = lc_message_tracker_add_turn(tracker,
 		"sink:room:someone", ai_session_id, "sink", "room", sender,
-		body));
+		body, TRUE, FALSE, NULL, NULL, NULL, NULL, NULL);
+	    g_assert_nonnull(owned_id);
+	    g_free(owned_id);
+	}
+
 	g_clear_object(&tracker);
 	lc_database_close(db);
 	g_free(path);
@@ -1975,7 +1985,7 @@ stall_probe_idle(gpointer data)
 {
 	StallProbe *p = data;
 	LcMessageTracker *tracker;
-	const gchar *id;
+	g_autofree gchar *id = NULL;
 	gchar *id_copy;
 	gchar *formatted;
 	gint64 t0;
@@ -2196,7 +2206,7 @@ turn_started_of(LcApp *app, const gchar *preview)
 		              preview) == 0)
 			started = lc_tracked_message_get_turn_started(msg);
 	}
-	g_list_free(list);
+	g_list_free_full(list, (GDestroyNotify)lc_tracked_message_free);
 	return started;
 }
 
@@ -2217,7 +2227,7 @@ tracked_id_with_preview(LcMessageTracker *tracker, const gchar *preview)
 			break;
 		}
 	}
-	g_list_free(list);
+	g_list_free_full(list, (GDestroyNotify)lc_tracked_message_free);
 	return id;
 }
 
@@ -2491,7 +2501,8 @@ start_then_arm(AppFx *fx)
 }
 
 /* A kept body comes back as the person who sent it, and not vouched
- * for.  The turn that had already started is still "resume". */
+ * for.  The turn that had already started is still "resume", and a
+ * restore does not vouch for that one either. */
 static void
 test_resume_sender_and_trust(void)
 {
@@ -2527,8 +2538,8 @@ test_resume_sender_and_trust(void)
 	g_assert_false(file_contains(prompt, "matrix_id: someone"));
 	g_assert_false(file_contains(prompt, "SENDER-ibex-body"));
 	g_assert_true(seen_hook.seen);
-	g_assert_true(seen_hook.trusted);
-	g_assert_true(seen_hook.overrides);
+	g_assert_false(seen_hook.trusted);
+	g_assert_false(seen_hook.overrides);
 	g_assert_cmpstr(seen_hook.sender, ==, "resume");
 
 	g_free(stay);

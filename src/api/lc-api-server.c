@@ -1546,7 +1546,7 @@ handle_messages(LcApiServer *self, SoupServerMessage *msg,
                 lc_tracked_message_get_received_at(tm));
             json_builder_end_object(b);
         }
-        g_list_free(mlist);
+        g_list_free_full(mlist, (GDestroyNotify)lc_tracked_message_free);
     }
 
     json_builder_end_array(b);
