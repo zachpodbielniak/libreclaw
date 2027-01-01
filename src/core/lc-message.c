@@ -47,6 +47,7 @@ struct _LcInboundMessage
     gchar     *tracked_id;   /* in-flight tracker id, when one (Since 0.52.0) */
     gint64     timestamp;
     GPtrArray *attachments;
+    LcMessageHold *hold;     /* see lc-message-private.h, or NULL */
     gint       ref_count;
 };
 
@@ -122,6 +123,7 @@ lc_inbound_message_copy(const LcInboundMessage *msg)
     copy->session_room = g_strdup(msg->session_room);
     copy->thread_root = g_strdup(msg->thread_root);
     copy->tracked_id = g_strdup(msg->tracked_id);
+    lc_inbound_message_set_hold(copy, msg->hold);
 
     return copy;
 }
@@ -150,6 +152,7 @@ lc_inbound_message_free(LcInboundMessage *msg)
     g_free(msg->thread_root);
     g_free(msg->tracked_id);
     g_ptr_array_unref(msg->attachments);
+    g_clear_pointer(&msg->hold, lc_message_hold_unref);
     g_free(msg);
 }
 
@@ -169,6 +172,110 @@ lc_inbound_message_get_tracked_id(const LcInboundMessage *msg)
         return NULL;
 
     return msg->tracked_id;
+}
+
+struct _LcMessageHold
+{
+    gchar          *id;
+    GMainContext   *context;
+    GDestroyNotify  released;
+    gpointer        data;
+    gint            ref_count;  /* atomic */
+};
+
+LcMessageHold *
+lc_message_hold_new(
+    const gchar    *id,
+    GDestroyNotify  released,
+    gpointer        data
+){
+    LcMessageHold *hold;
+
+    g_return_val_if_fail(id != NULL, NULL);
+    g_return_val_if_fail(released != NULL, NULL);
+
+    hold = g_new0(LcMessageHold, 1);
+    hold->id        = g_strdup(id);
+    hold->context   = g_main_context_ref_thread_default();
+    hold->released  = released;
+    hold->data      = data;
+    hold->ref_count = 1;
+
+    return hold;
+}
+
+LcMessageHold *
+lc_message_hold_ref(LcMessageHold *hold)
+{
+    g_return_val_if_fail(hold != NULL, NULL);
+
+    g_atomic_int_inc(&hold->ref_count);
+    return hold;
+}
+
+/* A source's callback; what it is for is done by its destroy notify, so
+ * that it is done too when the context goes before the source runs. */
+static gboolean
+message_hold_idle(gpointer user_data)
+{
+    (void)user_data;
+    return G_SOURCE_REMOVE;
+}
+
+void
+lc_message_hold_unref(LcMessageHold *hold)
+{
+    g_return_if_fail(hold != NULL);
+
+    if (!g_atomic_int_dec_and_test(&hold->ref_count))
+        return;
+
+    /*
+     * On the loop it was made on, and not merely with its context
+     * acquired: g_main_context_invoke() would run it right here on a
+     * worker that found the context free for a moment.
+     */
+    if (g_main_context_is_owner(hold->context)) {
+        hold->released(hold->data);
+    } else {
+        g_autoptr(GSource) source = g_idle_source_new();
+
+        g_source_set_priority(source, G_PRIORITY_DEFAULT);
+        g_source_set_callback(source, message_hold_idle, hold->data,
+                              hold->released);
+        g_source_attach(source, hold->context);
+    }
+
+    g_main_context_unref(hold->context);
+    g_free(hold->id);
+    g_free(hold);
+}
+
+const gchar *
+lc_message_hold_get_id(const LcMessageHold *hold)
+{
+    g_return_val_if_fail(hold != NULL, NULL);
+    return hold->id;
+}
+
+void
+lc_inbound_message_set_hold(
+    LcInboundMessage *msg,
+    LcMessageHold    *hold
+){
+    g_return_if_fail(msg != NULL);
+
+    if (hold != NULL)
+        lc_message_hold_ref(hold);
+    g_clear_pointer(&msg->hold, lc_message_hold_unref);
+    msg->hold = hold;
+}
+
+LcMessageHold *
+lc_inbound_message_get_hold(const LcInboundMessage *msg)
+{
+    g_return_val_if_fail(msg != NULL, NULL);
+    return msg->hold;
 }
 
 const gchar *

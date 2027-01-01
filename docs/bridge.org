@@ -70,7 +70,7 @@ Receivers must *tolerate unknown fields* at the top level for forward compatibil
 |           | =chat.session_fork=             | S → C     | Start a session as a copy of another at one of its messages (since 0.31.0) |
 |           | =chat.session_forked=           | C → S     | The answer to a =chat.session_fork=, echoing its envelope =id= (since 0.31.0) |
 |           | =chat.reaction=                 | both      | An emoji reaction on a message, put on or taken back (since 0.32.0) |
-|           | =chat.turn=                     | C → S     | A turn somebody started on another channel, Matrix say, began or ended (since 0.51.0) |
+|           | =chat.turn=                     | C → S     | A message from another channel, Matrix say, waits here (since 0.51.8), or its turn began or ended (since 0.51.0) |
 | agent.*   | =agent.failover=                | C → S     | The agent moved to a fallback backend, or came back (since 0.29.0); or every turn is refused and it is held (since 0.30.16) |
 | matrix.* | =matrix.verification=           | C → S     | A Matrix device verification opened, moved on or ended (since 0.42.0) |
 |           | =matrix.verify=                 | S → C     | The operator lists, starts or answers a verification, or bootstraps cross-signing (since 0.42.0) |
@@ -111,12 +111,28 @@ Tells the daemon of a turn it had no part in. A message on Matrix, a webhook or 
 | Member    | Type    | Meaning |
 |-----------+---------+---------|
 | =turn=    | string  | The turn's name, unique to it. The frame that ends it carries the same one. |
-| =running= | boolean | =true= as it begins, =false= when it is over. |
-| =room_id= | string  | The room it answers in, as its channel names it. It is what the turn's CLI has in =CLAWTILLA_ROOM_ID=. Only when it begins. |
-| =channel= | string  | That channel's id, never =clawtilla=. Only when it begins. |
-| =sender=  | string  | Who wrote the message. Only when it begins. |
+| =running= | boolean | =true= as it begins, =false= while its message waits and when it is over. |
+| =waiting= | boolean | =true=, with =running= =false=: the message is in this agent and its turn has not begun (since 0.51.8, below). Absent otherwise. |
+| =room_id= | string  | The room it answers in, as its channel names it. It is what the turn's CLI has in =CLAWTILLA_ROOM_ID=. Not when it is over; absent while waiting when the message names no room. |
+| =channel= | string  | That channel's id, never =clawtilla=. Not when it is over. |
+| =sender=  | string  | Who wrote the message. Not when it is over. |
 
-It is sent when the turn starts and not when the message arrives, so a message waiting behind another turn is not told of. While it runs it is repeated after every =control.hello=, as =agent.failover= is; one that ended while there was no link is not mentioned again. A message the daemon itself put into a channel's conversation (=channel= on =chat.message_in=, see =inject_channels=) is the daemon's own, at the depth it came with, and has no =chat.turn=.
+**** A message that waits (since 0.51.8)
+clawtilla drops an agent's session when it is too old, or for a new task, and does so between two turns: it stops this process. Told only of turns that had begun, it saw a gap between the turn of one message and that of the next one already waiting behind it, and the second message went with the process (VENTURE #1125). So one frame is sent for each message as it comes in, before its hooks, its transcription, the guardian or the turn ahead of it can keep it waiting:
+
+: {"turn": "t-1", "running": false, "waiting": true, "room_id": "!a:x", "channel": "matrix", "sender": "@p:x"}
+: {"turn": "t-1", "running": true, "room_id": "!a:x", "channel": "matrix", "sender": "@p:x"}
+: {"turn": "t-1", "running": false}
+
+The name is the same from the first to the last, and the daemon keeps one state for each name, so there is no moment between waiting and running. The last frame is sent for a message that never had a turn too: one that was a command, that a plugin, a hook, a podomation rule or the guardian stopped, or that a full queue turned away. That is not done where each of those happens. The message carries a hold (=LcMessageHold=, =lc-message-private.h=) through every copy made of it, and the frame is sent when the last copy is freed, so a new way for a message to end cannot forget it. A plugin that keeps a copy of a message that never became a turn keeps the hold as well, until it frees the copy. A process that dies, or a link that is lost, says nothing: the daemon forgets everything a link told it when that link goes.
+
+A message from a channel that names no room, and one the daemon itself put into a channel's conversation (=channel= on =chat.message_in=, see =inject_channels=), wait until they are dealt with and are never =running=: the second is the daemon's own, at the depth it came with, and not a person's turn.
+
+**** After a reconnect
+The payload of everything still running or waiting goes into =control.hello= as the array =turns= (since 0.51.8), and each is sent again as a =chat.turn= of its own after it, as =agent.failover= is. The array is for a daemon that acts on the hello at once: it hands over its backlog, and drops a session that is due, before it reads another frame. One that ended while there was no link is not mentioned again.
+
+**** Either end older than 0.51.8
+An older daemon reads =running: false= with a name it does not know as the end of a turn it never heard of, and does nothing; it does not read =turns=. An older agent sends neither, and the daemon then holds a session for running turns only, as far as this frame goes.
 
 *** =chat.message_in= payload (the clawtilla channel)
 | Member         | Type    | Meaning |

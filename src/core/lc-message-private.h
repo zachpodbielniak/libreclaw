@@ -16,6 +16,8 @@
 
 #include <glib.h>
 
+#include "core/lc-message.h"
+
 G_BEGIN_DECLS
 
 #ifndef __GI_SCANNER__
@@ -59,6 +61,51 @@ void lc_inbound_message_set_tracked_id(LcInboundMessage *msg,
  * Returns: (nullable): the tracker id, or %NULL
  */
 const gchar *lc_inbound_message_get_tracked_id(const LcInboundMessage *msg);
+
+/*
+ * LcMessageHold:
+ *
+ * Says that a message is somewhere in this agent: whoever made it hears
+ * once, when the last of them is gone.  A message carries one through
+ * every copy and every rewrite of its body, so it ends with the message,
+ * whichever of the many ways out the message takes -- answered, refused,
+ * a command, blocked by a filter, dropped by a full queue -- and no way
+ * out has to remember to say so (VENTURE #1125).
+ */
+typedef struct _LcMessageHold LcMessageHold;
+
+/*
+ * lc_message_hold_new:
+ * @id: a name for the message, this agent's own
+ * @released: called once, on the thread-default main context of this call
+ * @data: (transfer full): for @released, which frees it
+ *
+ * Returns: (transfer full): the hold
+ */
+LcMessageHold *lc_message_hold_new(const gchar    *id,
+                                   GDestroyNotify  released,
+                                   gpointer        data);
+
+LcMessageHold *lc_message_hold_ref(LcMessageHold *hold);
+
+/*
+ * lc_message_hold_unref:
+ * @hold: (transfer full): the hold
+ *
+ * From any thread: a turn's worker has its own copy of the message, and
+ * may be the last to let go of it.
+ */
+void lc_message_hold_unref(LcMessageHold *hold);
+
+const gchar *lc_message_hold_get_id(const LcMessageHold *hold);
+
+/* @hold is referenced, and a copy of @msg references it too. */
+void lc_inbound_message_set_hold(LcInboundMessage *msg, LcMessageHold *hold);
+
+/* Returns: (transfer none) (nullable): what @msg carries */
+LcMessageHold *lc_inbound_message_get_hold(const LcInboundMessage *msg);
+
+G_DEFINE_AUTOPTR_CLEANUP_FUNC(LcMessageHold, lc_message_hold_unref)
 
 #endif /* __GI_SCANNER__ */
 

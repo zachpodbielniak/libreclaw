@@ -233,12 +233,40 @@ lc_clawtilla_channel_begin_channel_turn(LcClawtillaChannel *self,
                                         const gchar        *sender);
 
 /**
+ * lc_clawtilla_channel_wait_channel_turn:
+ * @self: an #LcClawtillaChannel
+ * @turn_id: a name for the message, which its turn will have too
+ * @room_id: (nullable): the room it came from, as its channel names it
+ * @channel_id: that channel, never this one
+ * @sender: (nullable): who wrote it
+ *
+ * Tells clawtilla, with a `chat.turn` frame that says `waiting`, that a
+ * message from another channel is in this agent and its turn has not
+ * begun.  clawtilla drops an agent's old session between turns, and
+ * could not see that one was about to start: the message was lost with
+ * the process (clawtilla's VENTURE #1125).
+ * lc_clawtilla_channel_begin_channel_turn() with the same @turn_id says
+ * that the turn began, lc_clawtilla_channel_end_channel_turn() that the
+ * message is dealt with, whether or not it ever had one.  Repeated after
+ * every reconnect until then.
+ *
+ * Since: 0.51.8
+ */
+void
+lc_clawtilla_channel_wait_channel_turn(LcClawtillaChannel *self,
+                                       const gchar        *turn_id,
+                                       const gchar        *room_id,
+                                       const gchar        *channel_id,
+                                       const gchar        *sender);
+
+/**
  * lc_clawtilla_channel_end_channel_turn:
  * @self: an #LcClawtillaChannel
  * @turn_id: the name given to lc_clawtilla_channel_begin_channel_turn()
+ *   or lc_clawtilla_channel_wait_channel_turn()
  *
- * Tells clawtilla that the turn is over.  Does nothing for one that was
- * never begun.
+ * Tells clawtilla that the turn is over.  Does nothing for one it was
+ * never told of.
  *
  * Since: 0.51.0
  */

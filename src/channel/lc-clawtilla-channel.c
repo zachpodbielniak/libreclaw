@@ -716,6 +716,25 @@ send_hello(LcClawtillaChannel *self, GTask *task, GError **error)
         json_object_set_string_member(payload, "token", self->token);
 
     /*
+     * What other channels have running or waiting here, in the hello
+     * itself: a daemon hands over its backlog, and drops a session that
+     * is too old, the moment it has read this frame.  The chat.turn
+     * frames that follow (connect_established()) would come too late for that
+     * (VENTURE #1125).  They are still sent, for a daemon that reads
+     * only those.
+     */
+    if (g_hash_table_size(self->channel_turns) > 0) {
+        JsonArray     *turns = json_array_new();
+        GHashTableIter iter;
+        gpointer       turn;
+
+        g_hash_table_iter_init(&iter, self->channel_turns);
+        while (g_hash_table_iter_next(&iter, NULL, &turn))
+            json_array_add_object_element(turns, json_object_ref(turn));
+        json_object_set_array_member(payload, "turns", turns);
+    }
+
+    /*
      * What this build can do beyond the protocol version, by name, so a
      * daemon asks for it only of an agent that will answer.  "steer":
      * a chat.message_in may carry `steer: true`, and every one that does
@@ -2685,7 +2704,7 @@ connect_established(LcClawtillaChannel *self,
                    self->failover, &failover_error);
     }
 
-    /* The turns other channels started that still run, likewise. */
+    /* What other channels have running or waiting here, likewise. */
     {
         GHashTableIter iter;
         gpointer turn;
@@ -3885,24 +3904,27 @@ lc_clawtilla_channel_send_failover(LcClawtillaChannel *self,
                 error->message);
 }
 
-void
-lc_clawtilla_channel_begin_channel_turn(LcClawtillaChannel *self,
-                                        const gchar        *turn_id,
-                                        const gchar        *room_id,
-                                        const gchar        *channel_id,
-                                        const gchar        *sender)
+/*
+ * One chat.turn, kept to be said again.  A message that waits is not
+ * running and says `waiting` besides: a daemon older than the member
+ * reads the end of a turn it was never told of, which changes nothing.
+ */
+static void
+tell_channel_turn(LcClawtillaChannel *self,
+                  const gchar        *turn_id,
+                  gboolean            running,
+                  const gchar        *room_id,
+                  const gchar        *channel_id,
+                  const gchar        *sender)
 {
-    JsonObject *payload;
+    JsonObject *payload = json_object_new();
 
-    g_return_if_fail(LC_IS_CLAWTILLA_CHANNEL(self));
-    g_return_if_fail(turn_id != NULL);
-    g_return_if_fail(room_id != NULL);
-    g_return_if_fail(channel_id != NULL);
-
-    payload = json_object_new();
     json_object_set_string_member(payload, "turn", turn_id);
-    json_object_set_boolean_member(payload, "running", TRUE);
-    json_object_set_string_member(payload, "room_id", room_id);
+    json_object_set_boolean_member(payload, "running", running);
+    if (!running)
+        json_object_set_boolean_member(payload, "waiting", TRUE);
+    if (room_id != NULL)
+        json_object_set_string_member(payload, "room_id", room_id);
     json_object_set_string_member(payload, "channel", channel_id);
     if (sender != NULL)
         json_object_set_string_member(payload, "sender", sender);
@@ -3912,6 +3934,35 @@ lc_clawtilla_channel_begin_channel_turn(LcClawtillaChannel *self,
 
     if (self->connected)
         send_frame(self, LC_BRIDGE_FRAME_CHAT_TURN, NULL, payload, NULL);
+}
+
+void
+lc_clawtilla_channel_wait_channel_turn(LcClawtillaChannel *self,
+                                       const gchar        *turn_id,
+                                       const gchar        *room_id,
+                                       const gchar        *channel_id,
+                                       const gchar        *sender)
+{
+    g_return_if_fail(LC_IS_CLAWTILLA_CHANNEL(self));
+    g_return_if_fail(turn_id != NULL);
+    g_return_if_fail(channel_id != NULL);
+
+    tell_channel_turn(self, turn_id, FALSE, room_id, channel_id, sender);
+}
+
+void
+lc_clawtilla_channel_begin_channel_turn(LcClawtillaChannel *self,
+                                        const gchar        *turn_id,
+                                        const gchar        *room_id,
+                                        const gchar        *channel_id,
+                                        const gchar        *sender)
+{
+    g_return_if_fail(LC_IS_CLAWTILLA_CHANNEL(self));
+    g_return_if_fail(turn_id != NULL);
+    g_return_if_fail(room_id != NULL);
+    g_return_if_fail(channel_id != NULL);
+
+    tell_channel_turn(self, turn_id, TRUE, room_id, channel_id, sender);
 }
 
 void

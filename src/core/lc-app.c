@@ -1964,16 +1964,19 @@ typedef struct {
      * another channel started it; NULL otherwise.  It ends with this.
      */
     gchar    *announced;
+    LcMessageHold *hold;    /* its message's, kept while it runs, or NULL */
 } TurnTyping;
 
 #define TURN_TYPING_KEY "lc-app-turn-typing"
 
 /*
- * Tells every clawtilla link that @tt's turn began, answering @msg, or --
- * with no @msg -- that it is over.
+ * Tells every clawtilla link of @msg, which came in on another channel:
+ * that its turn began when @running, or that it waits for one.  With no
+ * @msg, that @id is over and done with.
  */
 static void
-tell_channel_turn(LcApp *app, TurnTyping *tt, LcInboundMessage *msg)
+tell_channel_turn(LcApp *app, const gchar *id, LcInboundMessage *msg,
+                  gboolean running)
 {
     GList *channels;
     GList *l;
@@ -1983,18 +1986,67 @@ tell_channel_turn(LcApp *app, TurnTyping *tt, LcInboundMessage *msg)
 
     channels = lc_channel_manager_list_channels(app->channel_manager);
     for (l = channels; l != NULL; l = l->next) {
+        LcClawtillaChannel *link;
+
         if (!LC_IS_CLAWTILLA_CHANNEL(l->data))
             continue;
 
-        if (msg != NULL)
+        link = LC_CLAWTILLA_CHANNEL(l->data);
+        if (msg == NULL)
+            lc_clawtilla_channel_end_channel_turn(link, id);
+        else if (running)
             lc_clawtilla_channel_begin_channel_turn(
-                LC_CLAWTILLA_CHANNEL(l->data), tt->announced, tt->room_id,
-                tt->channel_id, lc_inbound_message_get_sender_id(msg));
+                link, id, lc_inbound_message_get_room_id(msg),
+                lc_inbound_message_get_channel_id(msg),
+                lc_inbound_message_get_sender_id(msg));
         else
-            lc_clawtilla_channel_end_channel_turn(
-                LC_CLAWTILLA_CHANNEL(l->data), tt->announced);
+            lc_clawtilla_channel_wait_channel_turn(
+                link, id, lc_inbound_message_get_room_id(msg),
+                lc_inbound_message_get_channel_id(msg),
+                lc_inbound_message_get_sender_id(msg));
     }
     g_list_free(channels);
+}
+
+/* A message clawtilla was told of: what it is called there. */
+typedef struct {
+    GWeakRef  app;
+    gchar    *id;
+} HeldMessage;
+
+/* Its last copy is gone: the agent is done with it, whatever came of it. */
+static void
+on_message_released(gpointer user_data)
+{
+    HeldMessage *held = (HeldMessage *)user_data;
+    g_autoptr(LcApp) app = (LcApp *)g_weak_ref_get(&held->app);
+
+    if (app != NULL)
+        tell_channel_turn(app, held->id, NULL, FALSE);
+
+    g_weak_ref_clear(&held->app);
+    g_free(held->id);
+    g_slice_free(HeldMessage, held);
+}
+
+/*
+ * Tells clawtilla that @msg is here, before anything can keep it waiting
+ * -- its hooks, a transcription, the guardian, a full table of sessions,
+ * the turn ahead of it -- and that it is gone when its last copy is.
+ * clawtilla drops an old session between two turns, and nothing else
+ * says that the next one has already arrived (VENTURE #1125).
+ */
+static void
+app_hold_message(LcApp *self, LcInboundMessage *msg)
+{
+    g_autoptr(LcMessageHold) hold = NULL;
+    HeldMessage *held = g_slice_new0(HeldMessage);
+
+    g_weak_ref_init(&held->app, self);
+    held->id = g_uuid_string_random();
+    hold = lc_message_hold_new(held->id, on_message_released, held);
+    lc_inbound_message_set_hold(msg, hold);
+    tell_channel_turn(self, held->id, msg, FALSE);
 }
 
 static void
@@ -2014,11 +2066,12 @@ turn_typing_free(gpointer boxed)
         g_autoptr(LcApp) app = (LcApp *)g_weak_ref_get(&tt->app);
 
         if (app != NULL)
-            tell_channel_turn(app, tt, NULL);
+            tell_channel_turn(app, tt->announced, NULL, FALSE);
     }
 
     g_weak_ref_clear(&tt->app);
     g_weak_ref_clear(&tt->session);
+    g_clear_pointer(&tt->hold, lc_message_hold_unref);
     g_free(tt->announced);
     g_free(tt->channel_id);
     g_free(tt->room_id);
@@ -2226,16 +2279,23 @@ on_session_turn_started(
     tt->room_id    = g_strdup(lc_inbound_message_get_room_id(msg));
     tt->message_id = g_strdup(lc_inbound_message_get_message_id(msg));
 
+    if (lc_inbound_message_get_hold(msg) != NULL)
+        tt->hold = lc_message_hold_ref(lc_inbound_message_get_hold(msg));
+
     turn_typing_raise(self, tt, channel);
 
     /*
      * A turn the daemon put into the channel is its own, at the depth the
-     * daemon gave it, so it is not announced as a person's.
+     * daemon gave it, so it is not announced as a person's: its message
+     * stays one that waits until it is gone.  The turn of one that was
+     * told of is called what the message was.
      */
     if (!LC_IS_CLAWTILLA_CHANNEL(channel) &&
         !lc_inbound_message_get_relayed(msg)) {
-        tt->announced = g_uuid_string_random();
-        tell_channel_turn(self, tt, msg);
+        tt->announced = tt->hold != NULL
+            ? g_strdup(lc_message_hold_get_id(tt->hold))
+            : g_uuid_string_random();
+        tell_channel_turn(self, tt->announced, msg, TRUE);
     }
 
     /*
@@ -8421,6 +8481,10 @@ on_message_received(
         lc_inbound_message_set_relayed(msg, TRUE);
         channel = target;
     }
+
+    /* The link's own messages the daemon knows of: it sent them. */
+    if (!LC_IS_CLAWTILLA_CHANNEL(channel))
+        app_hold_message(self, msg);
 
     /* Audit: record inbound message */
     if (self->audit_log != NULL) {

@@ -1545,6 +1545,7 @@ typedef struct {
 	GCancellable      *cancellable;
 	GPtrArray         *states;   /* each agent.failover's state */
 	GPtrArray         *frames;   /* or NULL: "kind room message what" */
+	GPtrArray         *turns;    /* with @frames: each chat.turn's name */
 } Wire;
 
 static void wire_read(Wire *wire);
@@ -1584,7 +1585,10 @@ wire_on_line(GObject *source, GAsyncResult *result, gpointer user_data)
 				WIRE_MEMBER("channel"), WIRE_MEMBER("channel")[0] ? " " : "",
 				WIRE_MEMBER("sender"),
 				json_object_get_boolean_member(payload, "running")
-					? " begun" : "over"));
+					? " begun"
+				: json_object_get_boolean_member_with_default(payload,
+					"waiting", FALSE) ? " waits" : "over"));
+			g_ptr_array_add(wire->turns, g_strdup(WIRE_MEMBER("turn")));
 			wire_read(wire);
 			return;
 		}
@@ -1730,6 +1734,7 @@ linked_init(Linked *l, const gchar *rest)
 	socket_path = g_build_filename(l->fx.dir, "agents.sock", NULL);
 	l->wire.states = g_ptr_array_new_with_free_func(g_free);
 	l->wire.frames = g_ptr_array_new_with_free_func(g_free);
+	l->wire.turns = g_ptr_array_new_with_free_func(g_free);
 	l->wire.cancellable = g_cancellable_new();
 	l->service = g_socket_service_new();
 	address = g_unix_socket_address_new(socket_path);
@@ -1756,6 +1761,7 @@ linked_clear(Linked *l)
 	g_clear_object(&l->wire.cancellable);
 	g_ptr_array_unref(l->wire.states);
 	g_ptr_array_unref(l->wire.frames);
+	g_ptr_array_unref(l->wire.turns);
 }
 
 /* The config's link to linked_init()'s daemon, made by the app itself, so
@@ -1928,7 +1934,9 @@ test_the_daemon_hears_of_another_channels_turn(void)
 	flag(&l.fx, "hold", TRUE);
 	say(&l.fx, "!room:x", "one");
 	PUMP_UNTIL(wire_count(w, "chat.turn !room:x  sink someone begun") == 1);
-	g_assert_cmpuint(wire_count(w, "chat.turn"), ==, 1);
+	g_assert_cmpuint(wire_count(w, "chat.turn !room:x  sink someone waits"),
+	                 ==, 1);
+	g_assert_cmpuint(wire_count(w, "chat.turn"), ==, 2);
 	flag(&l.fx, "hold", FALSE);
 	PUMP_UNTIL(wire_count(w, "chat.turn   over") == 1);
 
@@ -1936,7 +1944,76 @@ test_the_daemon_hears_of_another_channels_turn(void)
 	PUMP_UNTIL(wire_count(w, "chat.message_out desk") == 1);
 	wire_say(w, "!room:x", "m-2", "three", ",\"channel\":\"sink\"");
 	PUMP_UNTIL(l.fx.sink->sent->len == 2);
-	g_assert_cmpuint(wire_count(w, "chat.turn"), ==, 2);
+
+	/* Here and then gone, and at no time a turn of anybody's. */
+	PUMP_UNTIL(wire_count(w, "chat.turn   over") == 2);
+	g_assert_cmpuint(wire_count(w, "chat.turn"), ==, 5);
+	g_assert_cmpuint(wire_count(w, "chat.turn !room:x  sink someone begun"),
+	                 ==, 1);
+
+	linked_clear(&l);
+}
+
+/* The @n-th chat.turn, of the @turn-th message, is @what. */
+#define ASSERT_TURN(w, n, turn, what) G_STMT_START { \
+	g_assert_cmpstr(g_ptr_array_index((w)->turns, n), ==, \
+	                g_ptr_array_index((w)->turns, turn)); \
+	g_assert_true(g_str_has_suffix(nth_turn(w, n), what)); \
+} G_STMT_END
+
+static const gchar *
+nth_turn(Wire *wire, guint n)
+{
+	guint i;
+
+	for (i = 0; i < wire->frames->len; i++) {
+		const gchar *frame = g_ptr_array_index(wire->frames, i);
+
+		if (g_str_has_prefix(frame, "chat.turn") && n-- == 0)
+			return frame;
+	}
+	g_assert_not_reached();
+}
+
+/*
+ * The daemon is told of a message as it comes, whatever it waits for, and
+ * of the same one as its turn begins and ends: a session it means to drop
+ * is not free between the turn of one message and that of the next
+ * (VENTURE #1125).  One that never has a turn -- a command here -- is
+ * over all the same.
+ */
+static void
+test_the_daemon_hears_of_a_waiting_message(void)
+{
+	Linked l = { 0 };
+	Wire *w = &l.wire;
+
+	linked_init(&l, NAMED_AI);
+	linked_start(&l, NAMED_AI);
+
+	flag(&l.fx, "hold", TRUE);
+	say(&l.fx, "!room:x", "one");
+	PUMP_UNTIL(wire_count(w, "chat.turn !room:x  sink someone begun") == 1);
+	say(&l.fx, "!room:x", "two");
+	PUMP_UNTIL(w->turns->len == 3);
+	ASSERT_TURN(w, 0, 0, " waits");
+	ASSERT_TURN(w, 1, 0, " begun");
+	ASSERT_TURN(w, 2, 2, " waits");
+	g_assert_cmpstr(g_ptr_array_index(w->turns, 2), !=,
+	                g_ptr_array_index(w->turns, 0));
+
+	/* Nothing says the second is over until its turn is. */
+	flag(&l.fx, "hold", FALSE);
+	PUMP_UNTIL(w->turns->len == 6);
+	ASSERT_TURN(w, 3, 0, "over");
+	ASSERT_TURN(w, 4, 2, " begun");
+	ASSERT_TURN(w, 5, 2, "over");
+	g_assert_cmpuint(l.fx.sink->sent->len, ==, 2);
+
+	(void)ask(&l.fx, "!room:x", "!swap_model main");
+	PUMP_UNTIL(w->turns->len == 8);
+	ASSERT_TURN(w, 6, 6, " waits");
+	ASSERT_TURN(w, 7, 6, "over");
 
 	linked_clear(&l);
 }
@@ -2755,6 +2832,8 @@ main(int argc, char *argv[])
 
 	g_test_add_func("/app-turns/link/hears-of-another-channels-turn",
 	                test_the_daemon_hears_of_another_channels_turn);
+	g_test_add_func("/app-turns/link/hears-of-a-waiting-message",
+	                test_the_daemon_hears_of_a_waiting_message);
 	g_test_add_func("/app-turns/link/cancel-is-one-rooms",
 	                test_cancel_is_one_rooms);
 	g_test_add_func("/app-turns/link/cancel-in-a-shared-session",

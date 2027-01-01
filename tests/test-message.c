@@ -5,10 +5,73 @@
  */
 
 #include "libreclaw.h"
+#include "core/lc-message-private.h"
 
 /* ========================================================================= */
 /* LcInboundMessage tests                                                    */
 /* ========================================================================= */
+
+static void
+on_hold_released(gpointer data)
+{
+    /* On the thread that made the hold, whoever let go of it last. */
+    g_assert_true(g_main_context_is_owner(g_main_context_default()));
+    (*(guint *)data)++;
+}
+
+static gpointer
+free_message_on_a_worker(gpointer data)
+{
+    lc_inbound_message_free(data);
+    return NULL;
+}
+
+/*
+ * A hold ends with the last copy of its message, whatever became of the
+ * body on the way, and is heard of on the loop even when that copy was a
+ * worker's (VENTURE #1125).
+ */
+static void
+test_inbound_message_hold(void)
+{
+    guint released = 0;
+    LcMessageHold *hold = lc_message_hold_new("m-1", on_hold_released,
+                                              &released);
+    LcInboundMessage *msg = lc_inbound_message_new("matrix", "@a:x", NULL,
+                                                   "!r:x", NULL, "hi", 0);
+    LcInboundMessage *copy;
+    LcInboundMessage *derived;
+
+    g_assert_true(g_main_context_acquire(NULL));
+    g_assert_null(lc_inbound_message_get_hold(msg));
+    lc_inbound_message_set_hold(msg, hold);
+    lc_message_hold_unref(hold);
+
+    copy = lc_inbound_message_copy(msg);
+    derived = lc_inbound_message_with_body(copy, "filtered");
+    lc_inbound_message_free(msg);
+    lc_inbound_message_free(copy);
+    g_assert_cmpstr(lc_message_hold_get_id(
+        lc_inbound_message_get_hold(derived)), ==, "m-1");
+    g_assert_cmpuint(released, ==, 0);
+
+    g_thread_join(g_thread_new("last-copy", free_message_on_a_worker,
+                               derived));
+    g_assert_cmpuint(released, ==, 0);
+    while (g_main_context_iteration(NULL, FALSE))
+        ;
+    g_assert_cmpuint(released, ==, 1);
+
+    /* On the loop itself there is nothing to wait for. */
+    msg = lc_inbound_message_new("matrix", "@a:x", NULL, "!r:x", NULL, "hi",
+                                 0);
+    hold = lc_message_hold_new("m-2", on_hold_released, &released);
+    lc_inbound_message_set_hold(msg, hold);
+    lc_message_hold_unref(hold);
+    lc_inbound_message_free(msg);
+    g_assert_cmpuint(released, ==, 2);
+    g_main_context_release(NULL);
+}
 
 /**
  * test_inbound_message_new:
@@ -571,6 +634,7 @@ main(int argc, char *argv[])
 
     g_test_add_func("/message/inbound/new", test_inbound_message_new);
     g_test_add_func("/message/inbound/copy", test_inbound_message_copy);
+    g_test_add_func("/message/inbound/hold", test_inbound_message_hold);
     g_test_add_func("/message/inbound/model-and-overrides",
                     test_inbound_model_and_overrides);
     g_test_add_func("/message/outbound/new", test_outbound_message_new);
