@@ -289,6 +289,7 @@ typedef struct {
     gboolean          part_captured; /* FALSE: this message was not a turn */
     gpointer          typing;       /* its TurnTyping, while its reply is
                                      * made after the turn (nullable) */
+    gboolean          typing_taken; /* @typing is all there is of its own */
 } MessageHandlerData;
 
 static MessageHandlerData *
@@ -433,6 +434,8 @@ struct _LcApp {
     LcGuardianManager *guardian_manager;   /* nullable: guardian middleware */
     LcPodomation     *podomation;         /* nullable: podomation integration */
     GHashTable       *filter_notices;     /* "channel\nroom" -> FilterNotice */
+    GHashTable       *held_replies;       /* session key -> GQueue of HeldReply */
+    gboolean          rules_gone;         /* podomation ran, and was stopped */
     LcCostBudget     *cost_budget;        /* nullable: cost tracking */
     LcModelPriceTable *price_table;      /* nullable: token -> USD pricing */
     LcProviderHealth *provider_health;    /* nullable: provider health tracking */
@@ -552,6 +555,12 @@ static guint receive_drop_held(LcApp       *self,
                                const gchar *session_key,
                                const gchar *room,
                                const gchar *message_id);
+static guint reply_drop_held(LcApp       *self,
+                             const gchar *session_key,
+                             const gchar *room,
+                             const gchar *message_id);
+static void reply_row_done(LcApp *app, MessageHandlerData *data);
+static void reply_take_typing(LcSession *session, MessageHandlerData *data);
 static void receive_enqueue(LcApp            *self,
                             gboolean          pre,
                             LcChannel        *channel,
@@ -2359,6 +2368,8 @@ on_session_turn_started(
                            turn_typing_free);
 }
 
+static gboolean reply_shows_typing(LcApp *app, const TurnTyping *ended);
+
 /*
  * Drops the in-flight turn's typing indicator: cancels the refresh and
  * sends typing=false.  A session with no armed indicator -- a turn for
@@ -2397,6 +2408,12 @@ turn_typing_stop(
     }
     if (tt == NULL)
         return;
+
+    /* A reply of a turn before this one waits for its rules there. */
+    if (reply_shows_typing(app, tt)) {
+        turn_typing_free(tt);
+        return;
+    }
 
     channel = lc_channel_manager_get_channel(app->channel_manager,
                                              tt->channel_id);
@@ -2577,7 +2594,9 @@ on_clawtilla_turn_cancel(
         }
     }
 
-    /* One that waits for its rules */
+    /* One whose reply waits for its rules, or that does so itself */
+    if (reply_drop_held(self, NULL, room_id, message_id) > 0)
+        return LC_CLAWTILLA_CANCEL_CANCELLED;
     if (receive_drop_held(self, NULL, room_id, message_id) > 0)
         return LC_CLAWTILLA_CANCEL_DROPPED;
 
@@ -3742,6 +3761,7 @@ lc_app_dispose(GObject *object)
      * app; one whose hooks are still running is freed by its callback. */
     self->stopping = TRUE;
     app_stop_filters(self);
+    g_clear_pointer(&self->held_replies, g_hash_table_unref);
     g_clear_pointer(&self->filter_notices, g_hash_table_unref);
     g_clear_pointer(&self->post_receive_queues, g_hash_table_unref);
 
@@ -4307,6 +4327,7 @@ app_stop_end(LcApp *self, gboolean turns_ended)
                   "stop", APP_STOP_MS);
 
     if (self->podomation != NULL) {
+        self->rules_gone = lc_podomation_is_running(self->podomation);
         lc_podomation_stop(self->podomation);
         g_clear_object(&self->podomation);
     }
@@ -10345,20 +10366,6 @@ on_receive_filtered(
 }
 
 /*
- * The first step of every way down: nothing waits for its rules any more,
- * and a message that did goes no further, for no turn starts.
- */
-static void
-app_stop_filters(LcApp *self)
-{
-    guint messages = receive_drop_held(self, NULL, NULL, NULL);
-
-    if (messages > 0)
-        g_message("Stopping: %u message(s) were still waiting for their "
-                  "rules", messages);
-}
-
-/*
  * receive_filter:
  * @filtered_msg: (transfer full): the message after the plugins' filters
  *
@@ -10941,6 +10948,7 @@ process_msg_after_hooks(
                     /* What waits for its rules, before the turn ends and
                      * lets the next of it go. */
                     held = receive_drop_held(self, s_key, NULL, NULL);
+                    held += reply_drop_held(self, s_key, NULL, NULL);
 
                     /* Looked up now: a drop may have let a turn go. */
                     pending = session_cancellable_running(self, s_key);
@@ -12922,9 +12930,7 @@ app_start_tts(
     job->strip_code_blocks = lc_config_get_tts_strip_code_blocks(app->config);
     lc_audio_config_free(tts_ac);
 
-    /* The indicator stays up till the reply is out, and the session may
-     * be on its next turn, with one of its own, before that */
-    data->typing = g_object_steal_data(G_OBJECT(session), TURN_TYPING_KEY);
+    reply_take_typing(session, data);
 
     job->session  = g_object_ref(session);
     job->data     = data;
@@ -14246,6 +14252,9 @@ app_send_reply(
     LcChannel *channel;
     LcReplyParts parts = LC_REPLY_PARTS_END;
 
+    /* On its way out, or never to go: a restart has nothing to resume. */
+    reply_row_done(app, data);
+
     if (data->inbound != NULL)
         parts = lc_inbound_message_get_reply_parts(data->inbound);
 
@@ -14355,6 +14364,559 @@ app_send_reply(
     }
 
     return FALSE;
+}
+
+/* ------------------------------------------------------------------ */
+/* Podomation rules on a reply: it waits for them (VENTURE #1144)      */
+/* ------------------------------------------------------------------ */
+
+#define REPLY_UNFILTERED_TEXT \
+    "The reply was not sent: its filter did not finish."
+
+/*
+ * HeldReply:
+ *
+ * A finished turn's reply between the plugins' filters and the room.  The
+ * replies of one session go out in the order of their turns: one that has
+ * its verdict, or needs none, waits behind one that has not.  The next
+ * turns run meanwhile.
+ *
+ * It is a live turn's (@data) or one resumed after a restart (@resume).
+ */
+typedef struct {
+    GWeakRef            app;
+    gchar              *key;        /* whose queue it is in */
+    LcSession          *session;    /* owned */
+    MessageHandlerData *data;       /* owned, or NULL */
+    ResumeData         *resume;     /* owned, or NULL */
+    LcOutboundMessage  *outbound;   /* owned */
+    gboolean            notice;     /* says why a turn failed: no rules */
+    LcPodFilter        *filter;     /* borrowed: on its way */
+    gboolean            decided;
+    LcPodFilterVerdict  verdict;
+    gchar              *body;       /* a rule's, or NULL */
+    gboolean            starting;   /* as PostRecvCtx's */
+    gboolean            gone;
+} HeldReply;
+
+/*
+ * The reply is on its way to the room, or will never be: the next start has
+ * nothing to take up again.
+ */
+static void
+reply_row_done(LcApp *app, MessageHandlerData *data)
+{
+    if (data->tracked_message_id == NULL)
+        return;
+
+    lc_message_tracker_remove(app->message_tracker,
+                              data->tracked_message_id);
+    g_clear_pointer(&data->tracked_message_id, g_free);
+}
+
+/* The indicator stays up till the reply is out, and the session may be on
+ * its next turn, with one of its own, before that.  Once: a second time it
+ * would be that turn's. */
+static void
+reply_take_typing(LcSession *session, MessageHandlerData *data)
+{
+    if (data->typing_taken)
+        return;
+
+    data->typing = g_object_steal_data(G_OBJECT(session), TURN_TYPING_KEY);
+    data->typing_taken = TRUE;
+}
+
+/* What every reply that is not handed to somebody ends with. */
+static void
+reply_finish(LcSession *session, MessageHandlerData *data)
+{
+    if (data->part_captured)
+        reply_lane_close(session, data->part_turn);
+
+    lc_otel_span_end(data->otel_span);
+    data->otel_span = NULL;
+    message_handler_data_free(data);
+}
+
+/* Frees @held, and ends what it still has. */
+static void
+held_reply_free(gpointer ptr)
+{
+    HeldReply *held = ptr;
+
+    if (held->filter != NULL)
+        lc_pod_filter_cancel(g_steal_pointer(&held->filter), NULL, NULL);
+    if (held->data != NULL)
+        reply_finish(held->session, held->data);
+    if (held->resume != NULL)
+        resume_data_free(held->resume);
+    g_clear_pointer(&held->outbound, lc_outbound_message_free);
+    g_clear_object(&held->session);
+    g_weak_ref_clear(&held->app);
+    g_free(held->body);
+    g_free(held->key);
+    g_slice_free(HeldReply, held);
+}
+
+/* As post_recv_ctx_discard(). */
+static void
+held_reply_discard(gpointer ptr)
+{
+    HeldReply *held = ptr;
+
+    if (!held->starting) {
+        held_reply_free(held);
+        return;
+    }
+    held->gone = TRUE;
+    if (held->filter != NULL)
+        lc_pod_filter_cancel(g_steal_pointer(&held->filter), NULL, NULL);
+}
+
+static void
+held_reply_queue_free(gpointer ptr)
+{
+    g_queue_free_full(ptr, held_reply_discard);
+}
+
+/* Whether the room of @ended, which ends, is still typed in for a reply
+ * that is held. */
+static gboolean
+reply_shows_typing(LcApp *app, const TurnTyping *ended)
+{
+    GHashTableIter iter;
+    gpointer value;
+
+    if (app->held_replies == NULL)
+        return FALSE;
+
+    g_hash_table_iter_init(&iter, app->held_replies);
+    while (g_hash_table_iter_next(&iter, NULL, &value)) {
+        GList *l;
+
+        for (l = ((GQueue *)value)->head; l != NULL; l = l->next) {
+            const MessageHandlerData *data = ((HeldReply *)l->data)->data;
+            const TurnTyping *tt = data != NULL ? data->typing : NULL;
+
+            if (tt != NULL && tt != ended &&
+                g_strcmp0(tt->room_id, ended->room_id) == 0 &&
+                g_strcmp0(tt->channel_id, ended->channel_id) == 0)
+                return TRUE;
+        }
+    }
+    return FALSE;
+}
+
+static gboolean
+reply_is_held(LcApp *app, const gchar *session_key)
+{
+    return app->held_replies != NULL && session_key != NULL &&
+           g_hash_table_contains(app->held_replies, session_key);
+}
+
+/*
+ * Sends a text of ours in the place of @held's reply: no rule sees it, none
+ * can answer that it was delivered, and it is no answer.
+ */
+static void
+reply_tell_unfiltered(LcApp *app, HeldReply *held)
+{
+    LcChannel *channel = lc_channel_manager_get_channel(app->channel_manager,
+        lc_outbound_message_get_channel_id(held->outbound));
+    g_autoptr(LcOutboundMessage) text = NULL;
+
+    if (channel == NULL)
+        return;
+
+    text = lc_outbound_message_new(
+        lc_outbound_message_get_channel_id(held->outbound),
+        lc_outbound_message_get_target_room(held->outbound),
+        lc_outbound_message_get_target_user(held->outbound),
+        REPLY_UNFILTERED_TEXT, NULL,
+        lc_outbound_message_get_thread_id(held->outbound));
+    lc_outbound_message_set_failure(text,
+                                    "the reply's filter did not finish");
+    lc_channel_send_message_unreported(channel, text);
+}
+
+/* The last steps of a resumed turn's reply, which goes out as it is. */
+static void
+reply_send_resumed(LcApp *app, HeldReply *held)
+{
+    LcChannel *channel = lc_channel_manager_get_channel(app->channel_manager,
+        lc_outbound_message_get_channel_id(held->outbound));
+
+    lc_message_tracker_remove(app->message_tracker,
+                              held->resume->tracked_message_id);
+    if (held->verdict == LC_POD_FILTER_PASS && channel != NULL)
+        lc_channel_send_message_async(channel, held->outbound, NULL, NULL,
+                                      NULL);
+}
+
+/*
+ * @held has its verdict, and nothing of its session is before it.  It is in
+ * no queue any more, and freed here.
+ */
+static void
+reply_release(LcApp *app, HeldReply *held)
+{
+    MessageHandlerData *data = held->data;
+
+    /*
+     * On the way down a reply that was not filtered is not replaced by a
+     * text: its message stays in the tracker and the next start asks for a
+     * new one.
+     */
+    if (held->verdict == LC_POD_FILTER_UNDECIDED && app->stopping) {
+        if (data != NULL)
+            turn_typing_stop(app, held->session, data);
+        held_reply_free(held);
+        return;
+    }
+
+    if (held->verdict == LC_POD_FILTER_PASS && held->body != NULL) {
+        LcOutboundMessage *rewritten = lc_podomation_outbound_with_body(
+            held->outbound, held->body);
+
+        lc_outbound_message_free(held->outbound);
+        held->outbound = rewritten;
+    }
+
+    if (held->verdict == LC_POD_FILTER_BLOCK)
+        g_info("Outbound message suppressed by podomation filter");
+    else if (held->verdict == LC_POD_FILTER_UNDECIDED)
+        reply_tell_unfiltered(app, held);
+
+    if (held->resume != NULL) {
+        reply_send_resumed(app, held);
+        held_reply_free(held);
+        return;
+    }
+
+    if (held->verdict != LC_POD_FILTER_PASS) {
+        turn_typing_stop(app, held->session, data);
+        reply_row_done(app, data);
+        held_reply_free(held);
+        return;
+    }
+
+    if (held->notice) {
+        LcChannel *channel = lc_channel_manager_get_channel(
+            app->channel_manager, data->channel_id);
+
+        if (data->part_captured && reply_lane_busy(held->session)) {
+            reply_lane_enqueue_final(app, held->session,
+                                     g_steal_pointer(&held->data),
+                                     g_steal_pointer(&held->outbound),
+                                     data->part_turn, data->part_run, TRUE);
+        } else if (channel != NULL) {
+            lc_channel_send_message_async(channel, held->outbound, NULL,
+                                          NULL, NULL);
+        }
+        held_reply_free(held);
+        return;
+    }
+
+    /*
+     * Outbound TTS runs on a worker (VENTURE #285): when it is on, the
+     * job takes the reply, and on_tts_job_done() sends it once the audio
+     * is written.  After the rules, so it speaks what they let through.
+     */
+    if (app_start_tts(app, held->session, data, &held->outbound))
+        held->data = NULL;
+    else if (app_send_reply(app, held->session, data, held->outbound)) {
+        held->data = NULL;
+        held->outbound = NULL;
+    }
+    held_reply_free(held);
+}
+
+/* Sends what is decided at the head of @key's queue, in order. */
+static void
+reply_drain(LcApp *app, const gchar *key_in)
+{
+    g_autofree gchar *key = g_strdup(key_in);
+
+    for (;;) {
+        GQueue *queue = app->held_replies != NULL
+            ? g_hash_table_lookup(app->held_replies, key) : NULL;
+        HeldReply *head = queue != NULL ? g_queue_peek_head(queue) : NULL;
+
+        if (head == NULL || !head->decided)
+            break;
+        g_queue_pop_head(queue);
+        if (g_queue_is_empty(queue))
+            g_hash_table_remove(app->held_replies, key);
+        reply_release(app, head);
+    }
+}
+
+/* A held reply holds its session, and that is over: whoever waits for a
+ * free one may have it now, and not at the next minute's pass. */
+static void
+reply_sessions_free(LcApp *app)
+{
+    if (!app->stopping && app->session_manager != NULL)
+        lc_session_manager_retry_waiters(app->session_manager);
+}
+
+static void
+reply_decided(
+    LcApp              *app,
+    HeldReply          *held,
+    LcPodFilterVerdict  verdict,
+    const gchar        *body
+){
+    held->decided = TRUE;
+    held->verdict = verdict;
+    held->body = g_strdup(body);
+    reply_drain(app, held->key);
+}
+
+static void
+on_reply_filtered(
+    LcPodFilterVerdict  verdict,
+    const gchar        *body,
+    gpointer            user_data
+){
+    HeldReply        *held = user_data;
+    g_autoptr(LcApp)  app = g_weak_ref_get(&held->app);
+
+    held->filter = NULL;
+    g_return_if_fail(app != NULL);
+    reply_decided(app, held, verdict, body);
+    reply_sessions_free(app);
+}
+
+static HeldReply *
+reply_push(
+    LcApp              *app,
+    LcSession          *session,
+    MessageHandlerData *data,
+    ResumeData         *resume,
+    LcOutboundMessage  *outbound
+){
+    HeldReply *held = g_slice_new0(HeldReply);
+    const gchar *key = data != NULL ? data->session_key
+                                    : resume->session_key;
+    GQueue *queue;
+
+    g_weak_ref_init(&held->app, app);
+    held->key      = g_strdup(key != NULL ? key : "");
+    held->session  = g_object_ref(session);
+    held->data     = data;
+    held->resume   = resume;
+    held->outbound = outbound;
+
+    if (app->held_replies == NULL)
+        app->held_replies = g_hash_table_new_full(
+            g_str_hash, g_str_equal, g_free, held_reply_queue_free);
+    queue = g_hash_table_lookup(app->held_replies, held->key);
+    if (queue == NULL) {
+        queue = g_queue_new();
+        g_hash_table_insert(app->held_replies, g_strdup(held->key), queue);
+    }
+    g_queue_push_tail(queue, held);
+    return held;
+}
+
+/* @notice (taken), which says why a turn failed, behind the replies of the
+ * turns before it. */
+static void
+reply_hold_notice(
+    LcApp              *app,
+    LcSession          *session,
+    MessageHandlerData *data,
+    LcOutboundMessage  *notice
+){
+    HeldReply *held = reply_push(app, session, data, NULL, notice);
+
+    held->notice = TRUE;
+    held->decided = TRUE;
+    held->verdict = LC_POD_FILTER_PASS;
+    reply_drain(app, held->key);
+}
+
+/*
+ * reply_filter:
+ * @data: (transfer full) (nullable): the live turn's
+ * @resume: (transfer full) (nullable): or the resumed one's
+ * @outbound: (transfer full): its reply, as the plugins' filters left it
+ *
+ * Puts a reply through the podomation rules and then out, in the order of
+ * its session's turns.  It is queued before its rules run, as in
+ * receive_filter(), and may be sent before this returns.
+ */
+static void
+reply_filter(
+    LcApp              *app,
+    LcSession          *session,
+    MessageHandlerData *data,
+    ResumeData         *resume,
+    LcOutboundMessage  *outbound
+){
+    g_autoptr(LcApp)   alive = g_object_ref(app);
+    g_autofree gchar  *body = NULL;
+    LcPodFilterVerdict verdict = LC_POD_FILTER_PASS;
+    HeldReply         *held;
+    gboolean           decided = TRUE;
+
+    /* Only for one that may wait: the session goes on without it then. */
+    if (data != NULL &&
+        (reply_is_held(app, data->session_key) ||
+         (app->podomation != NULL &&
+          lc_podomation_filter_needed(app->podomation,
+                                      LC_POD_FILTER_OUTBOUND))))
+        reply_take_typing(session, data);
+    held = reply_push(app, session, data, resume, outbound);
+
+    if (app->podomation != NULL) {
+        held->starting = TRUE;
+        decided = lc_podomation_filter_begin_outbound(
+            app->podomation, outbound, held->key,
+            lc_session_get_last_ai_model(session), &held->filter, &verdict,
+            &body, on_reply_filtered, held);
+        held->starting = FALSE;
+        if (held->gone) {
+            held_reply_free(held);
+            return;
+        }
+    } else if (app->rules_gone &&
+               !lc_config_get_podomation_unfiltered_passes(app->config)) {
+        /* A turn that outlasted its app's stop, and its rules */
+        verdict = LC_POD_FILTER_UNDECIDED;
+    }
+
+    /* Nothing is waited for on the way down. */
+    if (!decided && app->stopping) {
+        lc_pod_filter_cancel(g_steal_pointer(&held->filter), &verdict, &body);
+        decided = TRUE;
+    }
+    if (decided)
+        reply_decided(app, held, verdict, body);
+}
+
+/*
+ * Drops the replies of one session, or of any, that wait for their rules or
+ * behind one that does, as a person's stop.  @room and @message_id as in
+ * receive_drop_held().
+ *
+ * Returns: how many
+ */
+static guint
+reply_drop_held(
+    LcApp       *self,
+    const gchar *session_key,
+    const gchar *room,
+    const gchar *message_id
+){
+    g_autoptr(GPtrArray) dropped = g_ptr_array_new();
+    g_autoptr(GPtrArray) keys = g_ptr_array_new_with_free_func(g_free);
+    GHashTableIter iter;
+    gpointer name;
+    gpointer value;
+    guint i;
+
+    if (self->held_replies == NULL)
+        return 0;
+
+    g_hash_table_iter_init(&iter, self->held_replies);
+    while (g_hash_table_iter_next(&iter, &name, &value)) {
+        GQueue *queue = value;
+        GList *l;
+        GList *next;
+
+        if (session_key != NULL && g_strcmp0(name, session_key) != 0)
+            continue;
+        for (l = queue->head; l != NULL; l = next) {
+            HeldReply *held = l->data;
+            const LcInboundMessage *asked = held->data != NULL
+                ? held->data->inbound : held->resume->message;
+
+            next = l->next;
+            if (room != NULL &&
+                (g_strcmp0(lc_outbound_message_get_channel_id(
+                               held->outbound), "clawtilla") != 0 ||
+                 g_strcmp0(lc_outbound_message_get_target_room(
+                               held->outbound), room) != 0))
+                continue;
+            if (message_id != NULL &&
+                (asked == NULL ||
+                 g_strcmp0(lc_inbound_message_get_message_id(asked),
+                           message_id) != 0))
+                continue;
+            g_queue_delete_link(queue, l);
+            g_ptr_array_add(dropped, held);
+        }
+        if (g_queue_is_empty(queue))
+            g_hash_table_iter_remove(&iter);
+        else
+            g_ptr_array_add(keys, g_strdup(name));
+    }
+
+    for (i = 0; i < dropped->len; i++) {
+        HeldReply *held = g_ptr_array_index(dropped, i);
+
+        if (held->data != NULL) {
+            turn_typing_stop(self, held->session, held->data);
+            reply_row_done(self, held->data);
+        } else {
+            lc_message_tracker_remove(self->message_tracker,
+                                      held->resume->tracked_message_id);
+        }
+        held_reply_discard(held);
+    }
+    for (i = 0; i < keys->len; i++)
+        reply_drain(self, g_ptr_array_index(keys, i));
+    if (dropped->len > 0)
+        reply_sessions_free(self);
+    return dropped->len;
+}
+
+/*
+ * The first step of every way down: nothing waits for its rules any more.
+ * A message that did goes no further, for no turn starts.  A reply goes out
+ * as text if on_unfiltered lets it, or its message stays in the tracker.
+ */
+static void
+app_stop_filters(LcApp *self)
+{
+    g_autoptr(GPtrArray) keys = g_ptr_array_new_with_free_func(g_free);
+    GHashTableIter iter;
+    gpointer name;
+    gpointer value;
+    guint messages;
+    guint replies = 0;
+    guint i;
+
+    messages = receive_drop_held(self, NULL, NULL, NULL);
+
+    if (self->held_replies != NULL) {
+        g_hash_table_iter_init(&iter, self->held_replies);
+        while (g_hash_table_iter_next(&iter, &name, &value)) {
+            GList *l;
+
+            g_ptr_array_add(keys, g_strdup(name));
+            for (l = ((GQueue *)value)->head; l != NULL; l = l->next) {
+                HeldReply *held = l->data;
+
+                /* One whose rules are underneath us is ended there. */
+                if (held->decided || held->starting)
+                    continue;
+                lc_pod_filter_cancel(g_steal_pointer(&held->filter),
+                                     &held->verdict, &held->body);
+                held->decided = TRUE;
+                replies++;
+            }
+        }
+    }
+    for (i = 0; i < keys->len; i++)
+        reply_drain(self, g_ptr_array_index(keys, i));
+
+    if (messages > 0 || replies > 0)
+        g_message("Stopping: %u message(s) and %u reply(s) were still "
+                  "waiting for their rules", messages, replies);
 }
 
 /*
@@ -14584,12 +15146,14 @@ on_process_message_finish(
      * is for: the next run takes it up again.  One a person stopped is
      * done with.
      */
-    if (data->tracked_message_id != NULL &&
-        !app_stop_cut_off(app, error, data->cancellable)) {
-        lc_message_tracker_remove(app->message_tracker,
-                                   data->tracked_message_id);
-    }
-
+    /*
+     * A reply is taken out as it goes to the channel, and not here: it may
+     * wait for its rules, and for its audio, and was lost when the process
+     * ended meanwhile.
+     */
+    if (outbound == NULL &&
+        !app_stop_cut_off(app, error, data->cancellable))
+        reply_row_done(app, data);
 
     if (outbound == NULL && error != NULL) {
         const gchar  *err_msg = error->message;
@@ -14647,6 +15211,14 @@ on_process_message_finish(
                  * that, which belongs in the log above, not the room.
                  */
                 lc_outbound_message_set_failure(err_reply, err_msg);
+
+                /* Nor does it overtake the reply of a turn before it that
+                 * waits for its rules; it has none to wait for itself. */
+                if (reply_is_held(app, data->session_key)) {
+                    reply_hold_notice(app, session, data, err_reply);
+                    g_clear_error(&error);
+                    return;
+                }
 
                 if (data->part_captured && reply_lane_busy(session)) {
                     reply_lane_enqueue_final(app, session, data,
@@ -14748,41 +15320,15 @@ on_process_message_finish(
             if (outbound == NULL) {
                 g_debug("Outbound message suppressed by filter plugin");
                 turn_typing_stop(app, session, data);
+                reply_row_done(app, data);
                 goto out;
             }
         }
     }
 
-    /* Podomation outbound filter */
-    if (app->podomation != NULL &&
-        lc_podomation_is_running(app->podomation))
-    {
-        LcOutboundMessage *pod_result;
-
-        pod_result = lc_podomation_filter_outbound(app->podomation,
-                                                    outbound);
-        g_clear_pointer(&outbound, lc_outbound_message_free);
-        outbound = pod_result;
-
-        if (outbound == NULL) {
-            g_info("Outbound message suppressed by podomation filter");
-            turn_typing_stop(app, session, data);
-            goto out;
-        }
-    }
-
-    /*
-     * Outbound TTS runs on a worker (VENTURE #285): when it is on, the
-     * job takes @data and @outbound, and on_tts_job_done() sends the
-     * reply once the audio is written.  Nothing here waits for it.
-     */
-    if (app_start_tts(app, session, data, &outbound))
-        return;
-
-    if (app_send_reply(app, session, data, outbound)) {
-        g_steal_pointer(&outbound);
-        return;
-    }
+    /* The podomation rules, and then the audio and the room */
+    reply_filter(app, session, data, NULL, g_steal_pointer(&outbound));
+    return;
 
 out:
     /* Every exit that did not queue a final or hand the reply to TTS. */
@@ -17029,9 +17575,10 @@ on_resume_message_finish(
         goto out;
     }
 
-    /* Remove from tracker regardless of success/failure */
-    lc_message_tracker_remove(app->message_tracker,
-                               data->tracked_message_id);
+    /* Done with, however it ended; a reply is when it goes to the room */
+    if (outbound == NULL)
+        lc_message_tracker_remove(app->message_tracker,
+                                  data->tracked_message_id);
 
     if (outbound == NULL && error != NULL) {
         g_warning("Resume '%s': AI processing failed: %s",
@@ -17056,6 +17603,8 @@ on_resume_message_finish(
     if (channel == NULL) {
         g_warning("Resume '%s': channel '%s' no longer available",
                   data->tracked_message_id, data->channel_id);
+        lc_message_tracker_remove(app->message_tracker,
+                                  data->tracked_message_id);
         goto out;
     }
 
@@ -17077,8 +17626,10 @@ on_resume_message_finish(
                data->room_id ? data->room_id : "(no room)",
                strlen(lc_outbound_message_get_body(outbound)));
 
-        lc_channel_send_message_async(channel, msg, NULL, NULL, NULL);
-        lc_outbound_message_free(msg);
+        /* Through the rules like any other reply: one that waited for
+         * them when the process ended comes back this way (#1144). */
+        reply_filter(app, session, NULL, data, msg);
+        return;
     }
 
 out:

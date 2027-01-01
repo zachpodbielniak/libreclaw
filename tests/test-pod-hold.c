@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later
  *
- * test-pod-hold.c - a message waits for its podomation rules
+ * test-pod-hold.c - a message and a reply wait for their podomation rules
  *                   (VENTURE #1144)
  *
  * Copyright (C) 2026
@@ -24,6 +24,7 @@
 #include <string.h>
 
 #define NOTICE "Your message was not processed: its filter did not finish."
+#define UNSENT "The reply was not sent: its filter did not finish."
 
 static gboolean
 on_time(gpointer user_data)
@@ -563,6 +564,8 @@ rows(Fx *fx)
 
 #define HOLD_IN   "lc->on_message where event->body =~ \"hold\"\n" \
                   "    => park->hold(\"{event->body}\")"
+#define HOLD_OUT  "lc->on_response where event->body =~ \"hold\"\n" \
+                  "    => park->hold(\"{event->body}\")"
 #define BLOCK     " | lc_event->block_message(\"no\");\n"
 #define MODIFY    " | lc_event->modify_message(\"now w-changed\");\n"
 #define SHORT     "    deadline_seconds: 1\n"
@@ -646,7 +649,7 @@ test_message_order(void)
 	fx_clear(&fx);
 }
 
-/* ── Every outcome, both settings ────────────────────────────────── */
+/* ── Every outcome, both settings, both directions ───────────────── */
 
 typedef enum {
 	END_RAN,
@@ -665,6 +668,7 @@ static const gchar *const end_names[N_ENDS] = {
 	"engine-stopped-meanwhile", "one-pod-late", "block-then-late"
 };
 
+#define CASE_OUT  (1 << 8)
 #define CASE_PASS (1 << 9)
 
 static void
@@ -672,8 +676,9 @@ test_outcome(gconstpointer data)
 {
 	gint what = GPOINTER_TO_INT(data);
 	End end = what & 0xff;
+	gboolean out = (what & CASE_OUT) != 0;
 	gboolean pass = (what & CASE_PASS) != 0;
-	const gchar *on = "on_message";
+	const gchar *on = out ? "on_response" : "on_message";
 	g_autofree gchar *rules = NULL;
 	Fx fx = { 0 };
 	gboolean goes = end == END_RAN || (pass && end != END_BLOCK_THEN_LATE);
@@ -725,14 +730,14 @@ test_outcome(gconstpointer data)
 		pump_for(1500);
 		g_assert_cmpuint(cancelled, ==, 1);
 		g_assert_cmpuint(fx.sink->sent->len, ==, 0);
-		assert_turns(&fx, "");
+		assert_turns(&fx, out ? "w-a " : "");
 	} else {
 		PUMP_UNTIL(fx.sink->sent->len == 1);
 		pump_for(100);
 		g_assert_cmpuint(fx.sink->sent->len, ==, 1);
 		g_assert_cmpstr(sent(&fx, 0), ==, goes ? "r|th|re w-a"
-			: "r|th|" NOTICE);
-		assert_turns(&fx, goes ? "w-a " : "");
+			: out ? "r|th|" UNSENT : "r|th|" NOTICE);
+		assert_turns(&fx, goes || out ? "w-a " : "");
 		/* One of ours is no answer. */
 		g_assert_cmpint(*(gchar *)g_ptr_array_index(fx.sink->failed, 0)
 			== '\0', ==, goes);
@@ -800,6 +805,176 @@ test_stop_drops_held_messages(void)
 	/* Another session's is still there. */
 	answer("w-hold-other", TRUE);
 	PUMP_UNTIL(count_sent(&fx, "re w-hold-other") == 1);
+	fx_clear(&fx);
+}
+
+static void
+test_stop_drops_held_reply(void)
+{
+	Fx fx = { 0 };
+
+	fx_init(&fx, NULL, HOLD_OUT ";\n");
+	say(&fx, "r", "w-hold");
+	PUMP_UNTIL(waiting("re w-hold") == 1);
+	pump_for(100);
+	g_assert_true(fx.sink->typing);
+	g_assert_cmpuint(rows(&fx), ==, 1);
+	say(&fx, "r", "!stop");
+	PUMP_UNTIL(fx.sink->sent->len == 1);
+	g_assert_cmpstr(sent(&fx, 0), ==, "r|th|Stopped.");
+	g_assert_cmpuint(cancelled, ==, 1);
+	g_assert_cmpuint(rows(&fx), ==, 0);
+	g_assert_false(fx.sink->typing);
+	pump_for(200);
+	g_assert_cmpuint(fx.sink->sent->len, ==, 1);
+
+	say(&fx, "r", "w-next");
+	PUMP_UNTIL(count_sent(&fx, "re w-next") == 1);
+	fx_clear(&fx);
+}
+
+/* ── A reply ─────────────────────────────────────────────────────── */
+
+/*
+ * It waits with its typing indicator and its tracker row, and the next
+ * turn's reply, and why one failed, wait behind it.
+ */
+static void
+test_reply_order(void)
+{
+	Fx fx = { 0 };
+
+	fx_init(&fx, NULL, HOLD_OUT ";\n");
+	say(&fx, "r", "w-hold");
+	PUMP_UNTIL(waiting("re w-hold") == 1);
+	say(&fx, "r", "w-plain");
+	say(&fx, "r", "w-error");
+	say(&fx, "other", "w-other");
+	PUMP_UNTIL(count_sent(&fx, "re w-other") == 1);
+	PUMP_UNTIL(rows(&fx) == 2);
+	pump_for(300);
+	g_assert_cmpuint(fx.sink->sent->len, ==, 1);
+	g_assert_true(fx.sink->typing);
+
+	answer("re w-hold", TRUE);
+	PUMP_UNTIL(fx.sink->sent->len == 4);
+	g_assert_cmpstr(sent(&fx, 1), ==, "r|th|re w-hold");
+	g_assert_cmpstr(sent(&fx, 2), ==, "r|th|re w-plain");
+	g_assert_cmpstr(g_ptr_array_index(fx.sink->failed, 2), ==, "");
+	g_assert_cmpstr(g_ptr_array_index(fx.sink->failed, 3), !=, "");
+	PUMP_UNTIL(!fx.sink->typing);
+	g_assert_cmpuint(rows(&fx), ==, 0);
+	fx_clear(&fx);
+}
+
+static void
+test_reply_verdicts(void)
+{
+	Fx fx = { 0 };
+
+	fx_init(&fx, NULL,
+	        "lc->on_response where event->body =~ \"hold-b\"\n"
+	        "    => park->hold(\"{event->body}\")" BLOCK
+	        "lc->on_response where event->body =~ \"hold-m\"\n"
+	        "    => park->hold(\"{event->body}\")" MODIFY);
+	say(&fx, "r", "w-hold-b");
+	PUMP_UNTIL(waiting("hold-b") == 1);
+	answer("hold-b", TRUE);
+	PUMP_UNTIL(!fx.sink->typing);
+	g_assert_cmpuint(fx.sink->sent->len, ==, 0);
+	g_assert_cmpuint(rows(&fx), ==, 0);
+
+	say(&fx, "r", "w-hold-m");
+	PUMP_UNTIL(waiting("hold-m") == 1);
+	answer("hold-m", TRUE);
+	PUMP_UNTIL(fx.sink->sent->len == 1);
+	g_assert_cmpstr(sent(&fx, 0), ==, "r|th|now w-changed");
+	fx_clear(&fx);
+}
+
+/* The rules see who wrote it and where, and every field is there. */
+static void
+test_fields(void)
+{
+	Fx fx = { 0 };
+
+	fx_init(&fx, NULL,
+	        "lc->on_message => park->note(\"in [{event->sender}]"
+	        "[{event->channel}][{event->room}][{event->thread_id}]"
+	        "[{event->origin}]\");\n"
+	        "lc->on_response => park->note(\"out [{event->session_key}]"
+	        "[{event->channel}][{event->room}][{event->thread_id}]"
+	        "[{event->html_body}]\");\n"
+	        "lc->on_response where event->model =~ \".\"\n"
+	        "    => park->note(\"model\");\n");
+	say(&fx, "r", "w-a");
+	PUMP_UNTIL(fx.sink->sent->len == 1);
+	g_assert_cmpuint(notes->len, ==, 3);
+	g_assert_cmpstr(g_ptr_array_index(notes, 0), ==,
+	                "in [someone][sink][r][th][]");
+	g_assert_true(g_str_has_prefix(g_ptr_array_index(notes, 1),
+	                               "out [sink:r"));
+	g_assert_cmpstr(g_ptr_array_index(notes, 2), ==, "model");
+	fx_clear(&fx);
+}
+
+/* ── The app's stop, and the next start ──────────────────────────── */
+
+/*
+ * A held message starts no turn.  A held reply that was not filtered is not
+ * sent, and its message stays in the tracker: the next start asks for it
+ * again, and that reply goes through the rules as well.  With "pass" it goes
+ * out as it is.
+ */
+static void
+test_app_stop(gconstpointer data)
+{
+	gboolean pass = GPOINTER_TO_INT(data);
+	Fx fx = { 0 };
+	g_autoptr(TestSink) sink = NULL;
+
+	fx_init(&fx, pass ? PASSES : NULL,
+	        HOLD_IN ";\n"
+	        "lc->on_response => park->hold(\"reply\");\n");
+	/* A turn before, so that there is a conversation to go on with. */
+	say(&fx, "r", "w-zero");
+	PUMP_UNTIL(waiting("reply") == 1);
+	answer("reply", TRUE);
+	PUMP_UNTIL(fx.sink->sent->len == 1 && rows(&fx) == 0);
+	g_ptr_array_set_size(fx.sink->sent, 0);
+
+	say(&fx, "r", "w-a");
+	PUMP_UNTIL(waiting("reply") == 1);
+	say(&fx, "other", "w-hold");
+	PUMP_UNTIL(waiting("w-hold") == 1);
+	g_assert_cmpuint(rows(&fx), ==, 1);
+	sink = g_object_ref(fx.sink);
+	lc_app_stop_embedded(fx.app);
+	g_assert_cmpuint(cancelled, ==, 2);
+	g_assert_cmpuint(sink->sent->len, ==, pass ? 1 : 0);
+	if (pass)
+		g_assert_cmpstr(g_ptr_array_index(sink->sent, 0), ==,
+		                "r|th|re w-a");
+	pump_for(200);
+	g_assert_cmpuint(sink->sent->len, ==, pass ? 1 : 0);
+	assert_turns(&fx, "w-zero w-a ");
+	fx_stop(&fx);
+	g_ptr_array_set_size(parked, 0);
+
+	fx_start(&fx);
+	if (pass) {
+		pump_for(500);
+		g_assert_cmpuint(rows(&fx), ==, 0);
+		g_assert_cmpuint(parked->len, ==, 0);
+	} else {
+		PUMP_UNTIL(waiting("reply") == 1);
+		pump_for(200);
+		g_assert_cmpuint(fx.sink->sent->len, ==, 0);
+		g_assert_cmpuint(rows(&fx), ==, 1);
+		answer("reply", TRUE);
+		PUMP_UNTIL(fx.sink->sent->len == 1);
+		g_assert_cmpuint(rows(&fx), ==, 0);
+	}
 	fx_clear(&fx);
 }
 
@@ -1038,11 +1213,114 @@ test_rules_that_do_not_start(gconstpointer data)
 	fx_clear(&fx);
 }
 
+/* ── Audio ───────────────────────────────────────────────────────── */
+
+#define TEST_TYPE_VOICE (test_voice_get_type())
+G_DECLARE_FINAL_TYPE(TestVoice, test_voice, TEST, VOICE, GObject)
+struct _TestVoice { GObject parent_instance; };
+
+static GMutex spoken_lock;
+static gchar *spoken;
+
+static const gchar *
+voice_name(LcTtsProvider *self)
+{
+	(void)self;
+	return "voice";
+}
+
+static const gchar *
+voice_mime(LcTtsProvider *self)
+{
+	(void)self;
+	return "audio/wav";
+}
+
+static void
+voice_async(LcTtsProvider *self, const gchar *text, const gchar *voice,
+            GHashTable *options, GCancellable *cancellable,
+            GAsyncReadyCallback callback, gpointer user_data)
+{
+	g_autoptr(GTask) task = g_task_new(self, cancellable, callback,
+	                                   user_data);
+
+	(void)voice;
+	(void)options;
+	g_mutex_lock(&spoken_lock);
+	g_free(spoken);
+	spoken = g_strdup(text);
+	g_mutex_unlock(&spoken_lock);
+	g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_FAILED, "hoarse");
+}
+
+static GBytes *
+voice_finish(LcTtsProvider *self, GAsyncResult *result, GError **error)
+{
+	(void)self;
+	return g_task_propagate_pointer(G_TASK(result), error);
+}
+
+static void
+test_voice_iface_init(LcTtsProviderInterface *iface)
+{
+	iface->get_name = voice_name;
+	iface->get_output_mime_type = voice_mime;
+	iface->synthesize_async = voice_async;
+	iface->synthesize_finish = voice_finish;
+}
+
+G_DEFINE_FINAL_TYPE_WITH_CODE(TestVoice, test_voice, G_TYPE_OBJECT,
+	G_IMPLEMENT_INTERFACE(LC_TYPE_TTS_PROVIDER, test_voice_iface_init))
+
+static void
+test_voice_class_init(TestVoiceClass *klass)
+{
+	(void)klass;
+}
+
+static void
+test_voice_init(TestVoice *self)
+{
+	(void)self;
+}
+
+/* Nothing is spoken that the rules have not seen, and then their text. */
+static void
+test_audio(void)
+{
+	Fx fx = { 0 };
+	g_autoptr(TestVoice) voice = g_object_new(TEST_TYPE_VOICE, NULL);
+
+	g_clear_pointer(&spoken, g_free);
+	fx_init_ex(&fx, NULL, HOLD_OUT MODIFY,
+	           "audio:\n"
+	           "  tts:\n"
+	           "    enabled: true\n"
+	           "    provider: voice\n");
+	lc_audio_manager_register_tts(lc_app_peek_audio_manager(fx.app),
+	                              LC_TTS_PROVIDER(voice));
+	say(&fx, "r", "w-hold");
+	PUMP_UNTIL(waiting("re w-hold") == 1);
+	pump_for(200);
+	g_mutex_lock(&spoken_lock);
+	g_assert_null(spoken);
+	g_mutex_unlock(&spoken_lock);
+	answer("re w-hold", TRUE);
+	PUMP_UNTIL(fx.sink->sent->len == 1);
+	g_mutex_lock(&spoken_lock);
+	g_assert_cmpstr(spoken, ==, "now w-changed");
+	g_mutex_unlock(&spoken_lock);
+	g_assert_nonnull(strstr(sent(&fx, 0), "now w-changed"));
+	PUMP_UNTIL(!fx.sink->typing);
+	fx_clear(&fx);
+}
+
 /* ── Places, the queue behind them, and a dead rule ──────────────── */
 
 /*
- * Three of a session's messages are asked about at a time.  Thirty-two more
- * wait, and those past that are not filtered.
+ * Three of a session's messages are asked about at a time and its reply
+ * besides, so that a room cannot keep the agent from answering.  Thirty-two
+ * more wait, and those past that are not filtered.
  */
 static void
 test_places(void)
@@ -1050,7 +1328,10 @@ test_places(void)
 	Fx fx = { 0 };
 	guint i;
 
-	fx_init(&fx, NULL, HOLD_IN ";\n");
+	fx_init(&fx, NULL, HOLD_IN ";\n"
+	        "lc->on_response => park->hold(\"reply\");\n");
+	say(&fx, "r", "w-first");
+	PUMP_UNTIL(waiting("reply") == 1);
 	for (i = 0; i < 36; i++) {
 		g_autofree gchar *body = g_strdup_printf("w-hold-%u", i);
 
@@ -1345,17 +1626,28 @@ main(int argc, char *argv[])
 	                test_message_changed_after_a_wait);
 	g_test_add_func("/pod-hold/message/order", test_message_order);
 	for (end = 0; end < N_ENDS; end++) {
-		for (i = 0; i < 2; i++) {
+		for (i = 0; i < 4; i++) {
 			g_autofree gchar *path = g_strdup_printf(
-				"/pod-hold/outcome/%s/message/%s", end_names[end],
-				i == 1 ? "pass" : "block");
+				"/pod-hold/outcome/%s/%s/%s", end_names[end],
+				(i & 1) ? "reply" : "message",
+				(i & 2) ? "pass" : "block");
 
 			g_test_add_data_func(path, GINT_TO_POINTER(end |
-				(i == 1 ? CASE_PASS : 0)), test_outcome);
+				((i & 1) ? CASE_OUT : 0) |
+				((i & 2) ? CASE_PASS : 0)), test_outcome);
 		}
 	}
 	g_test_add_func("/pod-hold/notice", test_notice);
 	g_test_add_func("/pod-hold/stop/message", test_stop_drops_held_messages);
+	g_test_add_func("/pod-hold/stop/reply", test_stop_drops_held_reply);
+	g_test_add_func("/pod-hold/reply/order", test_reply_order);
+	g_test_add_func("/pod-hold/reply/verdicts", test_reply_verdicts);
+	g_test_add_func("/pod-hold/reply/audio", test_audio);
+	g_test_add_func("/pod-hold/fields", test_fields);
+	g_test_add_data_func("/pod-hold/app-stop/block", GINT_TO_POINTER(FALSE),
+	                     test_app_stop);
+	g_test_add_data_func("/pod-hold/app-stop/pass", GINT_TO_POINTER(TRUE),
+	                     test_app_stop);
 	g_test_add_data_func("/pod-hold/loop-in-the-engine/queues",
 	                     GINT_TO_POINTER(FALSE), test_loop_in_the_engine);
 	g_test_add_data_func("/pod-hold/loop-in-the-engine/stop",
@@ -1379,6 +1671,7 @@ main(int argc, char *argv[])
 #endif
 
 	rc = g_test_run();
+	g_clear_pointer(&spoken, g_free);
 	if (system(cmd) != 0)
 		g_printerr("could not remove %s\n", home);
 	return rc;

@@ -258,6 +258,11 @@ Of one conversation three messages are asked about at a time, and its reply besi
 
 =!stop= is never held. It gives up the conversation's held messages, those behind them and its held replies, and answers "Stopped.". So does =chat.cancel= from clawtilla for one message. Other commands are not held either, and so overtake a held message: after =!close_session= it lands in the new conversation.
 
+**** What a held reply keeps
+The typing indicator stays up, and a spoken reply is synthesised when the rules are done, from the text they left. With =track_messages= the message stays in the tracker until its reply is on its way, so a reply that was held when the process ended is not lost: the next start goes on with that turn, or asks the room to send the message again, and that reply goes through the rules as well.
+
+When the agent is stopped, held messages are dropped; the log says how many. They had not reached the tracker, so nothing takes them up again. A held reply is sent as it is with =pass=, as text. With =block= it is not sent, and its message stays in the tracker.
+
 **** Writing a rule that blocks
 - Block on a positive match: =where event->body =~ "..."=. With =!~= a field that is not there, or a name you mistyped, decides the other way.
 - Not inside =try=: a failure that is caught counts as if the rule had run, and the message passes. libreclaw warns about such a rule when it starts. It looks at =podomation.dsl= and =config.pods=, not into an =include=, a function that is called inside a =try=, or a host's own rules. The =on_failure= of a =retry= catches failures too.

@@ -70,7 +70,7 @@ Permanently removes a session from the archive. If the UUID matches the currentl
 *Usage:* =!rm_session a1b2c3d4-e5f6-7890-abcd-ef1234567890=
 
 *** =!stop= / =!kill=
-Cancels the in-flight AI task for the caller's current session. Sends "Stopped." if a task was running, or "No active task to stop." if the session was idle. The AI response is silently discarded -- no error message is sent to the room.
+Cancels the in-flight AI task for the caller's current session. Sends "Stopped." if a task was running, or "No active task to stop." if the session was idle. The AI response is silently discarded -- no error message is sent to the room. Messages and replies of the session that wait for a podomation rule are dropped as well (since 0.54.0).
 
 *Permission:* =session.command_allowed_users=
 
