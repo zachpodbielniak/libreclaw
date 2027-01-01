@@ -199,8 +199,10 @@ A modified inbound message keeps the sender's trust, attachments and session fie
 
 *The verdict has to be given before the filter returns.* It is not, and the message goes through unfiltered, when:
 
-- the engine is busy: a handler of any rule is waiting for an answer (=http=, =ai=, a container), so the event is queued and its rules run later
+- the engine is busy: a handler of any rule is waiting for an answer, so the event is queued and its rules run later
 - the rule itself waits for such an answer before it calls =block_message= or =modify_message=
+
+No module that comes with podomation waits in this way today (=pod_pending_wait()=); a host application's or a third party's may, and so does any handler on a shared engine whose =handler_timeout_seconds= is not 0 while it runs.
 
 The log then says that the message was NOT blocked or modified, with its channel and room and never its text: at most one line a minute for each event and call, and the next line gives the number left out. Do not rely on these rules for access control in a configuration that also has rules that wait; use the channel's own sender allow list for that.
 
