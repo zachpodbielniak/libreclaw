@@ -124,6 +124,11 @@ test_classify_none(void)
                              "wrote 14290 lines, then segfault", NULL), ==,
                     LC_FAILOVER_REASON_NONE);
 
+    /* One answer over the limit for answers; its text may say anything. */
+    g_assert_cmpint(classify(AI_ERROR_RESPONSE_TOO_LARGE,
+                             "usage limit reached", NULL), ==,
+                    LC_FAILOVER_REASON_NONE);
+
     /* One conversation is gone; the login under it is fine. */
     g_assert_cmpint(classify(AI_ERROR_SESSION_NOT_FOUND,
                              "No session found with ID: x. Run `grok login` "

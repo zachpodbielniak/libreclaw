@@ -258,6 +258,8 @@ lc_failover_classify(const GError *error,
     case AI_ERROR_SERIALIZATION_ERROR:
     case AI_ERROR_STREAMING_ERROR:
     case AI_ERROR_TOOL_ERROR:
+    /* About one answer, not the login or the service behind it. */
+    case AI_ERROR_RESPONSE_TOO_LARGE:
     /* About one conversation, not the login: LcSession starts another. */
     case AI_ERROR_SESSION_NOT_FOUND:
         reason = LC_FAILOVER_REASON_NONE;
