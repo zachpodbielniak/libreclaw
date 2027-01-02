@@ -613,6 +613,10 @@ static void reply_send_job(LcApp             *app,
 static gconstpointer receive_hold(LcApp                  *self,
                                   const LcInboundMessage *msg,
                                   gchar                 **out_key);
+static gboolean receive_hold_is_dropped(LcApp         *self,
+                                        const gchar   *key,
+                                        gconstpointer  place);
+
 static void receive_release(LcApp         *self,
                             const gchar   *key,
                             gconstpointer  place);
@@ -9244,7 +9248,10 @@ on_stt_done(
         return;
     }
 
-    process_msg_after_stt(ctx, transcript);
+    if (receive_hold_is_dropped(app, td->queue_key, td->place))
+        stt_ctx_free(ctx);
+    else
+        process_msg_after_stt(ctx, transcript);
     g_free(transcript);
 
     receive_release(app, td->queue_key, td->place);
@@ -9860,6 +9867,13 @@ on_guardian_evaluate_done(
 	}
 
 	gresult = lc_guardian_manager_evaluate_finish(manager, result, &error);
+
+	if (receive_hold_is_dropped(app, ctx->queue_key, ctx->place)) {
+		g_clear_error(&error);
+		lc_guardian_result_free(gresult);
+		guardian_dispatch_ctx_free(ctx);
+		return;
+	}
 
 	if (error != NULL) {
 		g_warning("Guardian evaluation failed: %s — allowing message",
@@ -10601,6 +10615,21 @@ receive_release(LcApp *self, const gchar *key, gconstpointer place)
     post_receive_drain(self, key);
 }
 
+/* Whether the message @place is for was given up meanwhile: whatever its
+ * worker has found out is for nobody. */
+static gboolean
+receive_hold_is_dropped(
+    LcApp         *self,
+    const gchar   *key,
+    gconstpointer  place
+){
+    GQueue *queue = key != NULL && self->post_receive_queues != NULL
+        ? g_hash_table_lookup(self->post_receive_queues, key) : NULL;
+    GList *link = queue != NULL ? g_queue_find(queue, place) : NULL;
+
+    return link != NULL && ((PostRecvCtx *)link->data)->dropped;
+}
+
 /* Whether @now has hooks to run before it goes on. */
 static gboolean
 receive_has_hooks(LcApp *self, gboolean pre, const LcInboundMessage *now)
@@ -10918,9 +10947,10 @@ receive_enqueue(
  * @failure: the mark it gets, so that it is not taken for the answer
  *
  * Tells a room that a message or a reply was not filtered, or that there was
- * no room for a message, each at most once a minute, and then how many more there were.  Never the message's words,
- * nor what rule it was or what went wrong.  Sent unreported, so that no rule
- * on on_message_delivered answers it.
+ * no room for a message, each at most once a minute, and then how many more
+ * there were.  Never the message's words, nor what rule it was or what went
+ * wrong.  Sent unreported, so that no rule on on_message_delivered answers
+ * it.
  */
 static void
 tell_unfiltered(
@@ -11278,9 +11308,14 @@ receive_filter(
 }
 
 /*
- * Drops the messages of one session, or of any, that wait for their rules,
- * and those behind them.  With @room only the clawtilla channel's for that
- * room, and with @message_id only that one.
+ * Drops all that one session has waiting before a turn: in its post_receive
+ * hooks, for a transcript, with the guardian or for its rules.  What a worker
+ * is doing for one goes on, and nobody has its result.  None of them is a
+ * command: those are carried out before this queue.
+ *
+ * Without @session_key it is the messages of any session that wait for their
+ * rules, and those behind them.  With @room only the clawtilla channel's for
+ * that room, and with @message_id only that one.
  *
  * Returns: how many
  */
@@ -11314,7 +11349,7 @@ receive_drop_held(
     for (i = 0; i < keys->len; i++) {
         GQueue *queue = g_hash_table_lookup(self->post_receive_queues,
                                             g_ptr_array_index(keys, i));
-        gboolean held = FALSE;
+        gboolean held = session_key != NULL;
         GList *l;
         GList *next;
 
@@ -11323,7 +11358,7 @@ receive_drop_held(
 
             next = l->next;
             held = held || ctx->filtering;
-            if (!held || ctx->place || ctx->dropped)
+            if (!held || ctx->dropped || (ctx->place && session_key == NULL))
                 continue;
             if (room != NULL &&
                 (g_strcmp0(lc_inbound_message_get_channel_id(ctx->msg),
@@ -11337,8 +11372,8 @@ receive_drop_held(
                 continue;
 
             n++;
-            if (ctx->running) {
-                /* Its hooks end first; on_post_receive_done() drains. */
+            if (ctx->running || ctx->place) {
+                /* Its worker ends first, and whoever hears of that drains. */
                 ctx->dropped = TRUE;
                 continue;
             }
@@ -11357,7 +11392,7 @@ receive_drop_held(
  * @msg: a !stop from somebody who may
  * @dropped: how many messages it has taken away already
  *
- * Ends the turn of @msg's session and gives up what waits for its rules.
+ * Ends the turn of @msg's session and gives up what has not got to one.
  */
 static void
 stop_session(
@@ -11370,7 +11405,7 @@ stop_session(
     g_autoptr(LcOutboundMessage) response = NULL;
     GCancellable *pending;
 
-    /* What waits for its rules, before the turn ends and lets the next of it
+    /* What waits before a turn, before this one ends and lets the next of it
      * go. */
     dropped += receive_drop_held(self, s_key, NULL, NULL);
     dropped += reply_drop_held(self, s_key, NULL, NULL);

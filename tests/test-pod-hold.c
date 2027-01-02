@@ -2169,6 +2169,37 @@ test_hook_stop_when_full(void)
 	fx_clear(&fx);
 }
 
+/* One whose post_receive hooks run has no turn yet, and is stopped all the
+ * same, with what is behind it. */
+static void
+test_hook_stop_post(void)
+{
+	Fx fx = { 0 };
+	g_autofree gchar *seen = NULL;
+
+	fx_init_gate(&fx, "post_receive", "");
+	seen = g_build_filename(fx.dir, "seen", NULL);
+	say(&fx, "r", "w-1");
+	say(&fx, "r", "w-2");
+	say(&fx, "other", "w-other");
+	PUMP_UNTIL(g_file_test(seen, G_FILE_TEST_EXISTS));
+	say(&fx, "r", "!stop");
+	PUMP_UNTIL(fx.sink->sent->len == 1);
+	g_assert_cmpstr(sent(&fx, 0), ==, "r|th|Stopped.");
+	say(&fx, "r", "!stop");
+	PUMP_UNTIL(fx.sink->sent->len == 2);
+	g_assert_cmpstr(sent(&fx, 1), ==, "r|th|No active task to stop.");
+	say(&fx, "r", "w-3");
+
+	open_gate(&fx);
+	PUMP_UNTIL(count_sent(&fx, "re w-3") == 1 &&
+	           count_sent(&fx, "re w-other") == 1);
+	pump_for(100);
+	g_assert_cmpuint(count_sent(&fx, "re w-"), ==, 2);
+	g_assert_cmpuint(lc_app_test_count_received(fx.app), ==, 0);
+	fx_clear(&fx);
+}
+
 /* Not for who may not, nor for a word that only begins like it. */
 static void
 test_hook_stop_refused(void)
@@ -3691,6 +3722,34 @@ test_voice_app_stop_without_rules(void)
 	fx_clear(&fx);
 }
 
+/* With no rule, !stop takes one that is being transcribed, and what is
+ * behind it; the transcript is thrown away when it comes. */
+static void
+test_voice_stop_without_rules(void)
+{
+	Fx fx = { 0 };
+
+	ear_init(&fx, "", NULL);
+	g_atomic_int_set(&ear_closed, 1);
+	speak(&fx, "r", "", "w-heard");
+	say(&fx, "r", "w-behind");
+	PUMP_UNTIL(g_atomic_int_get(&ears_busy) == 1);
+	say(&fx, "r", "!stop");
+	PUMP_UNTIL(fx.sink->sent->len == 1);
+	g_assert_cmpstr(sent(&fx, 0), ==, "r|th|Stopped.");
+	pump_for(100);
+	g_assert_cmpint(g_atomic_int_get(&ears_busy), ==, 1);
+
+	say(&fx, "r", "w-after");
+	g_atomic_int_set(&ear_closed, 0);
+	PUMP_UNTIL(count_sent(&fx, "re w-after") == 1);
+	pump_for(100);
+	assert_turns(&fx, "w-after ");
+	g_assert_cmpuint(fx.sink->sent->len, ==, 2);
+	g_assert_cmpuint(lc_app_test_count_received(fx.app), ==, 0);
+	fx_clear(&fx);
+}
+
 /*
  * transcribed says whether a voice message was understood: not one that
  * failed, held no words or is too large.  The first audio there is a file
@@ -4310,6 +4369,57 @@ test_guardian_words(void)
 	fx_clear(&fx);
 }
 
+/* !stop takes one the guardian's model is judging, and what is behind it: no
+ * turn and no word of the verdict, whichever it is. */
+static void
+test_guardian_stop(gconstpointer data)
+{
+	Fx fx = { 0 };
+	g_autofree gchar *cli = NULL;
+	g_autofree gchar *script = NULL;
+	g_autofree gchar *at_work = NULL;
+	g_autofree gchar *go = NULL;
+
+	fx.dir = g_dir_make_tmp("lc-hold-XXXXXX", NULL);
+	at_work = g_build_filename(fx.dir, "judging", NULL);
+	go = g_build_filename(fx.dir, "go", NULL);
+	cli = g_build_filename(fx.dir, "grok", NULL);
+	script = g_strdup_printf(
+		"#!/bin/sh\n"
+		"verdict=allow\n"
+		"case \"$* $(cat)\" in *w-slow*) verdict=%s; touch '%s'\n"
+		"while [ ! -e '%s' ]; do sleep 0.02; done ;; esac\n"
+		"echo '{\"text\":\"{\\\"verdict\\\": \\\"'$verdict'\\\"}\","
+		"\"sessionId\":\"g\",\"stopReason\":\"end_turn\"}'\n",
+		(const gchar *)data, at_work, go);
+	g_assert_true(g_file_set_contents(cli, script, -1, NULL));
+	g_assert_cmpint(g_chmod(cli, 0700), ==, 0);
+	g_setenv("GROK_PATH", cli, TRUE);
+	fx_init_ex(&fx, NULL, "",
+	           "guardian:\n"
+	           "  enabled: \"true\"\n"
+	           "  model:\n"
+	           "    enabled: \"true\"\n"
+	           "    provider: grok-build\n"
+	           "    model: judge\n"
+	           "    timeout: \"60\"\n");
+	say(&fx, "r", "w-slow");
+	say(&fx, "r", "w-behind");
+	PUMP_UNTIL(g_file_test(at_work, G_FILE_TEST_EXISTS));
+	say(&fx, "r", "!stop");
+	PUMP_UNTIL(fx.sink->sent->len == 1);
+	g_assert_cmpstr(sent(&fx, 0), ==, "r|th|Stopped.");
+	say(&fx, "r", "w-after");
+	g_assert_true(g_file_set_contents(go, "", -1, NULL));
+	PUMP_UNTIL(count_sent(&fx, "re w-after") == 1);
+	pump_for(100);
+	assert_turns(&fx, "w-after ");
+	g_assert_cmpuint(fx.sink->sent->len, ==, 2);
+	g_assert_cmpuint(lc_app_test_count_received(fx.app), ==, 0);
+	g_unsetenv("GROK_PATH");
+	fx_clear(&fx);
+}
+
 /* ── Names and files, in fields of their own (VENTURE #1163) ─────── */
 
 /* @files: a name, a type and a path for each, "" for none, and NULL */
@@ -4573,6 +4683,7 @@ main(int argc, char *argv[])
 	g_test_add_func("/pod-hold/hooks/stop-when-full",
 	                test_hook_stop_when_full);
 	g_test_add_func("/pod-hold/hooks/stop-refused", test_hook_stop_refused);
+	g_test_add_func("/pod-hold/hooks/stop-post", test_hook_stop_post);
 	g_test_add_func("/pod-hold/reply/notice", test_reply_notice);
 	g_test_add_func("/pod-hold/stop/daemon", test_daemon_cancel);
 #ifndef HOLD_BASE
@@ -4642,6 +4753,12 @@ main(int argc, char *argv[])
 
 	g_test_add_func("/pod-hold/error-words", test_error_words);
 	g_test_add_func("/pod-hold/guardian-words", test_guardian_words);
+	g_test_add_data_func("/pod-hold/guardian-stop/allowed", "allow",
+	                     test_guardian_stop);
+	g_test_add_data_func("/pod-hold/guardian-stop/blocked", "block",
+	                     test_guardian_stop);
+	g_test_add_func("/pod-hold/voice/stop/no-rule",
+	                test_voice_stop_without_rules);
 	for (i = 0; i < N_JOBS; i++) {
 		static const struct {
 			const gchar  *name;
