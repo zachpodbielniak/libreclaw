@@ -2800,6 +2800,60 @@ test_dead_rule_inside(void)
 }
 
 /*
+ * A rule the engine waited for, and that ended in time, is an answer: slow
+ * ones with such in between do not add up.  One that waits for nothing, and
+ * one that failed, are none.
+ */
+static void
+test_answer_inside(gconstpointer data)
+{
+	const gchar *between = data;
+	gboolean counts = strcmp(between, "nest") == 0;
+	Fx fx = { 0 };
+	g_autoptr(PodEngine) engine = pod_engine_new();
+	g_autoptr(LcPodomation) pod = NULL;
+	LcPodFilter *request = NULL;
+	Told told;
+	guint i;
+
+	fx_init(&fx, NULL, "");
+	pod = own_pod(&fx, engine,
+	              "lc->on_message where event->body =~ \"nest\"\n"
+	              "    => park->nest();\n"
+	              "lc->on_message where event->body =~ \"fail\"\n"
+	              "    => park->fail();\n");
+	lc_podomation_set_filter_times(pod, 200, 10 * G_USEC_PER_SEC);
+	for (i = 0; i < 3; i++) {
+		g_autofree gchar *name = g_strdup_printf("foe%u", i);
+
+		nest_go = FALSE;
+		g_timeout_add(250, on_time, &nest_go);
+		(void)begin(pod, name, "nest", &request, &told);
+		PUMP_UNTIL(told.told);
+		g_assert_cmpint(told.verdict, ==, LC_POD_FILTER_UNDECIDED);
+		if (i == 2)
+			break;
+
+		nest_go = FALSE;
+		g_timeout_add(10, on_time, &nest_go);
+		(void)begin(pod, "v", between, &request, &told);
+		PUMP_UNTIL(told.told && nest_go);
+		g_assert_cmpint(told.verdict, ==, strstr(between, "fail") != NULL
+			? LC_POD_FILTER_UNDECIDED : LC_POD_FILTER_PASS);
+	}
+	nest_go = TRUE;
+	(void)begin(pod, "v", "nest", &request, &told);
+	g_assert_true(told.told);
+	g_assert_cmpint(told.verdict, ==, counts ? LC_POD_FILTER_PASS
+	                                         : LC_POD_FILTER_UNDECIDED);
+
+	lc_podomation_stop(pod);
+	g_clear_object(&pod);
+	pod_engine_stop(engine);
+	fx_clear(&fx);
+}
+
+/*
  * One that waited for its place has less than its time for its rules, and
  * that it ran out says nothing about them.
  */
@@ -4788,6 +4842,12 @@ main(int argc, char *argv[])
 	g_test_add_data_func("/pod-hold/dead-rule/forgotten/own",
 	                     GINT_TO_POINTER(TRUE), test_dead_rule_is_forgotten);
 	g_test_add_func("/pod-hold/dead-rule/inside", test_dead_rule_inside);
+	g_test_add_data_func("/pod-hold/dead-rule/answer-inside/waited", "nest",
+	                     test_answer_inside);
+	g_test_add_data_func("/pod-hold/dead-rule/answer-inside/plain", "hello",
+	                     test_answer_inside);
+	g_test_add_data_func("/pod-hold/dead-rule/answer-inside/failed",
+	                     "nest fail", test_answer_inside);
 	g_test_add_func("/pod-hold/dead-rule/late-start",
 	                test_late_start_is_no_deadline);
 	g_test_add_func("/pod-hold/dead-rule/busy-room",

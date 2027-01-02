@@ -113,6 +113,7 @@ struct _LcPodFilter {
 	gboolean          at_once;     /* they began as it came */
 	gint64            started_at;
 	gboolean          waited;      /* its rules did not end at once */
+	gboolean          looped;      /* the engine waited for one in there */
 	gboolean          given_up;
 	gboolean          cancelled;   /* by its owner, who says what of it */
 	gboolean          ended;
@@ -316,10 +317,13 @@ request_end(LcPodFilter *self)
 		g_clear_pointer(&self->deadline, g_source_unref);
 	}
 
-	/* An answer came, whatever it was. */
+	/* An answer came, whatever it was.  Where the engine waits itself only a
+	 * rule that ran to its end had one: a failure may be a handler's own
+	 * timeout. */
 	breaker_forget(self);
-	if (self->waited && !self->given_up &&
-	    self->worst != POD_FILTER_ABORTED)
+	if (!self->given_up &&
+	    ((self->waited && self->worst != POD_FILTER_ABORTED) ||
+	     (self->looped && self->worst == POD_FILTER_RAN)))
 		breaker_answer(self);
 
 	request_settle(self);
@@ -782,6 +786,13 @@ request_ask(
 	run_unref(run);
 }
 
+static gboolean
+on_loop_in_there(gpointer user_data)
+{
+	((LcPodFilter *)user_data)->looped = TRUE;
+	return G_SOURCE_REMOVE;
+}
+
 /*
  * Runs the rules for @self, which is on no list.  When this returns it has
  * ended, or it is waiting for an answer; with @no_wait, which says why it
@@ -794,6 +805,7 @@ request_start(
 ){
 	LcPodFilters *set = self->set;
 	g_autoptr(GPtrArray) sources = NULL;
+	g_autoptr(GSource) inside = NULL;
 	gboolean broken = FALSE;
 	guint i;
 
@@ -815,12 +827,23 @@ request_start(
 	}
 	self->started_at = filters_now(set);
 
+	/* Whether it is a loop of the engine's that waits in there is seen by its
+	 * running this.  A message no rule waits for says nothing about them. */
+	if (set->blind) {
+		inside = g_idle_source_new();
+		g_source_set_priority(inside, G_PRIORITY_HIGH);
+		g_source_set_callback(inside, on_loop_in_there, self, NULL);
+		g_source_attach(inside, set->context);
+	}
+
 	self->dispatching = TRUE;
 	set->on_stack++;
 	for (i = 0; i < sources->len && !self->given_up; i++)
 		request_ask(self, g_ptr_array_index(sources, i));
 	set->on_stack--;
 	self->dispatching = FALSE;
+	if (inside != NULL)
+		g_source_destroy(inside);
 
 	if (self->left == 0 || self->given_up) {
 		request_end(self);
