@@ -3143,6 +3143,7 @@ test_flood_ceiling(void)
 	g_autoptr(LcPodomation) pod = NULL;
 	LcPodFilter *request = NULL;
 	Told told[40 + 192];
+	Told more[11];
 	Told one;
 	guint i;
 
@@ -3168,6 +3169,20 @@ test_flood_ceiling(void)
 		;
 	for (i = 0; i < G_N_ELEMENTS(told); i++)
 		g_assert_false(told[i].told);
+
+	/* Ten are answered, and as many as that have room; no more. */
+	for (i = 0; i < 10; i++)
+		answer("hold", TRUE);
+	while (g_main_context_iteration(NULL, FALSE))
+		;
+	for (i = 0; i < 10; i++)
+		g_assert_true(told[i].told);
+	for (i = 0; i < 11; i++) {
+		g_autofree gchar *name = g_strdup_printf("more%u", i);
+
+		g_assert_cmpint(begin(pod, name, "hold", &request, &more[i]), ==,
+		                i == 10);
+	}
 
 	lc_podomation_stop(pod);
 	while (g_main_context_iteration(NULL, FALSE))

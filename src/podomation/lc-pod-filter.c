@@ -72,6 +72,8 @@ struct _LcPodFilters {
 
 	GPtrArray    *active;       /* LcPodFilter*, owned: rules running */
 	GQueue        waiting;      /* LcPodFilter*, owned: for a place */
+	GHashTable   *n_waiting[2]; /* session -> how many of those it has */
+	guint         all_waiting[2];
 	GQueue        finished;     /* LcPodFilter*, owned: to be told of */
 	guint         places[2];    /* dispatches the engine has of ours */
 	guint         on_stack;     /* calls of the engine that have not returned */
@@ -161,6 +163,8 @@ filters_unref(LcPodFilters *self)
 		return;
 
 	g_ptr_array_unref(self->active);
+	g_hash_table_unref(self->n_waiting[LC_POD_FILTER_INBOUND]);
+	g_hash_table_unref(self->n_waiting[LC_POD_FILTER_OUTBOUND]);
 	g_hash_table_unref(self->sessions[LC_POD_FILTER_INBOUND]);
 	g_hash_table_unref(self->sessions[LC_POD_FILTER_OUTBOUND]);
 	g_hash_table_unref(self->causes[LC_POD_FILTER_INBOUND]);
@@ -220,6 +224,51 @@ static gint64
 filters_now(const LcPodFilters *self)
 {
 	return self->by_hand != 0 ? self->by_hand : g_get_monotonic_time();
+}
+
+/* ── What waits for a place ──────────────────────────────────────── */
+
+/* How many of @self's session wait, of its kind. */
+static guint
+waiting_of(const LcPodFilter *self)
+{
+	return GPOINTER_TO_UINT(g_hash_table_lookup(
+		self->set->n_waiting[self->kind], self->session));
+}
+
+static void
+waiting_push(
+	LcPodFilters *self,
+	LcPodFilter  *request
+){
+	g_hash_table_insert(self->n_waiting[request->kind],
+	                    g_strdup(request->session),
+	                    GUINT_TO_POINTER(waiting_of(request) + 1));
+	self->all_waiting[request->kind]++;
+	g_queue_push_tail(&self->waiting, request_ref(request));
+}
+
+/* Takes @request off the list, whose reference is then the caller's.
+ * Returns whether it was there. */
+static gboolean
+waiting_remove(
+	LcPodFilters *self,
+	LcPodFilter  *request
+){
+	guint left = waiting_of(request);
+
+	if (!g_queue_remove(&self->waiting, request))
+		return FALSE;
+
+	self->all_waiting[request->kind]--;
+	if (left > 1)
+		g_hash_table_insert(self->n_waiting[request->kind],
+		                    g_strdup(request->session),
+		                    GUINT_TO_POINTER(left - 1));
+	else
+		g_hash_table_remove(self->n_waiting[request->kind],
+		                    request->session);
+	return TRUE;
 }
 
 /* ── Its end ─────────────────────────────────────────────────────── */
@@ -329,7 +378,7 @@ request_end(LcPodFilter *self)
 	request_settle(self);
 	if (self->done != NULL)
 		g_queue_push_tail(&set->finished, request_ref(self));
-	if (g_queue_remove(&set->waiting, self))
+	if (waiting_remove(set, self))
 		request_unref(self);
 	else
 		g_ptr_array_remove(set->active, self);
@@ -898,24 +947,13 @@ request_may_start(LcPodFilter *self)
 	    (all > 0 && all + self->n_sources > PLACES_ALL))
 		return FALSE;
 
-	for (l = set->waiting.head; l != NULL && l->data != self; l = l->next)
+	for (l = waiting_of(self) > 0 ? set->waiting.head : NULL;
+	     l != NULL && l->data != self; l = l->next)
 		if (same_queue(l->data, self))
 			return FALSE;
 	taken = session_taken(self);
 	return taken == 0 ||
 	       taken + self->n_sources <= session_places[self->kind];
-}
-
-/* Whether a message of @self's session waits for a place already. */
-static gboolean
-session_waits(const LcPodFilter *self)
-{
-	GList *l;
-
-	for (l = self->set->waiting.head; l != NULL; l = l->next)
-		if (same_queue(l->data, self))
-			return TRUE;
-	return FALSE;
 }
 
 /*
@@ -928,42 +966,31 @@ session_waits(const LcPodFilter *self)
 static gboolean
 request_may_wait(LcPodFilter *self)
 {
-	g_autoptr(GHashTable) counts = NULL;
-	guint own;
-	guint all = 0;
+	LcPodFilters *set = self->set;
+	guint own = waiting_of(self);
 	guint most = 0;
+	GHashTableIter iter;
+	gpointer n;
 	GList *l;
 
 	if (self->kind == LC_POD_FILTER_OUTBOUND)
 		return TRUE;
 
-	counts = g_hash_table_new(g_str_hash, g_str_equal);
-	for (l = self->set->waiting.head; l != NULL; l = l->next) {
-		const LcPodFilter *other = l->data;
-		guint n;
-
-		if (other->kind != self->kind)
-			continue;
-		n = 1 + GPOINTER_TO_UINT(g_hash_table_lookup(counts,
-		                                             other->session));
-		g_hash_table_insert(counts, other->session, GUINT_TO_POINTER(n));
-		most = MAX(most, n);
-		all++;
-	}
-	own = GPOINTER_TO_UINT(g_hash_table_lookup(counts, self->session));
 	if (own >= WAITING_SESSION)
 		return FALSE;
-	if (all < WAITING_ALL)
+	if (set->all_waiting[self->kind] < WAITING_ALL)
 		return TRUE;
+
+	g_hash_table_iter_init(&iter, set->n_waiting[self->kind]);
+	while (g_hash_table_iter_next(&iter, NULL, &n))
+		most = MAX(most, GPOINTER_TO_UINT(n));
 	if (most <= own + 1)
 		return FALSE;
 
-	for (l = self->set->waiting.tail; l != NULL; l = l->prev) {
+	for (l = set->waiting.tail; l != NULL; l = l->prev) {
 		LcPodFilter *last = l->data;
 
-		if (last->kind == self->kind &&
-		    GPOINTER_TO_UINT(g_hash_table_lookup(counts,
-		                                         last->session)) == most) {
+		if (last->kind == self->kind && waiting_of(last) == most) {
 			request_give_up(last, TOO_MANY);
 			break;
 		}
@@ -1015,7 +1042,7 @@ on_pump(gpointer user_data)
 			l = first;
 		if (l != NULL) {
 			request = l->data;
-			g_queue_delete_link(&self->waiting, l);
+			waiting_remove(self, request);
 			request_start(request, NULL);
 			request_unref(request);
 			filters_schedule(self);
@@ -1066,6 +1093,8 @@ lc_pod_filters_new(
 	self->pause_us = PAUSE_US;
 
 	for (kind = 0; kind < G_N_ELEMENTS(self->expected); kind++) {
+		self->n_waiting[kind] = g_hash_table_new_full(
+			g_str_hash, g_str_equal, g_free, NULL);
 		self->sessions[kind] = g_hash_table_new_full(
 			g_str_hash, g_str_equal, g_free, g_free);
 		self->causes[kind] = g_hash_table_new_full(
@@ -1217,7 +1246,7 @@ lc_pod_filters_begin(
 		/* The engine has places beside ours, and rules that end at once
 		 * give theirs back at once.  Not before one that came earlier,
 		 * and not where the whole agent would wait for them. */
-		if (self->on_stack == 0 && !self->blind && !session_waits(one)) {
+		if (self->on_stack == 0 && !self->blind && waiting_of(one) == 0) {
 			request_start(one, TOO_MANY);
 		} else {
 			one->why = TOO_MANY;
@@ -1230,7 +1259,7 @@ lc_pod_filters_begin(
 		if (one->at_once)
 			request_start(one, NULL);
 		else
-			g_queue_push_tail(&self->waiting, request_ref(one));
+			waiting_push(self, one);
 
 		if (!one->ended) {
 			one->done = done;
