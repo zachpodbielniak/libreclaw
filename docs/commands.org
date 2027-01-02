@@ -192,13 +192,13 @@ commands:
 
 *Behavior:*
 
-1. *Prefers gdb*: If =gdb= is found in PATH, it spawns =gdb --batch -q= to attach to the LibreClaw process and runs =thread apply all bt full= to get a full stack backtrace of all threads.
+1. *Prefers gdb*: If =gdb= is found in PATH, it spawns =gdb --batch -q= to attach to the LibreClaw process and runs =thread apply all bt full= to get a full stack backtrace of all threads. The whole process stands still while gdb is attached: 75 to 190 ms in a program of 1 to 40 threads, longer where gdb has many debug symbols to read. Until 0.56.0 (VENTURE #1178) gdb wrote into a pipe that only the stopped process read, and a dump of more than such a pipe holds -- a dozen threads were enough -- froze LibreClaw for good; a shell takes the dump now and hands it on when gdb is done.
 
-2. *Fallback to backtrace()*: If gdb is not available or fails to spawn, LibreClaw falls back to the in-process =backtrace()= function from libc. This captures only the current thread's stack.
+2. *Fallback to backtrace()*: If gdb is not available or fails, LibreClaw falls back to the in-process =backtrace()= function from libc. This captures only the main thread's stack, which is that of the callback that asks for it, and takes less than half a millisecond.
 
 3. *Ptrace permissions*: On systems with Yama LSM (ptrace_scope=1), gdb normally requires =sudo= or CAP_SYS_PTRACE. The thread_dump command uses =prctl(PR_SET_PTRACER, PR_SET_PTRACER_ANY)= to allow gdb to attach without elevated privileges.
 
-4. *Output*: The result is formatted as a markdown codeblock and posted back to the channel where the command was requested.
+4. *Output*: The result is formatted as a markdown codeblock and posted back to the channel where the command was requested, the first 32 KiB of it (Since 0.56.0).
 
 *Journalctl logging:*
 

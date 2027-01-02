@@ -4162,9 +4162,13 @@ cron_when(gint minute)
 	return (gint64)mktime(&when);
 }
 
+/* What the shell job and the subagent run, when it is not NULL. */
+static const gchar *job_command;
+
 static void
 jobs_init(Fx *fx, const gchar *settings, const gchar *rules)
 {
+	g_autofree gchar *config = NULL;
 	g_autofree gchar *tokens = NULL;
 	g_autofree gchar *beat = NULL;
 
@@ -4200,7 +4204,7 @@ jobs_init(Fx *fx, const gchar *settings, const gchar *rules)
 	more_ai = g_strdup_printf("  subagent:\n"
 	                          "    enabled: true\n"
 	                          "    state_dir: %s/subagent\n", fx->dir);
-	fx_init_ex(fx, settings, rules,
+	config = g_strdup_printf(
 	           "cron:\n"
 	           "  - name: ai\n"
 	           "    schedule: \"0-9 23 31 12 *\"\n"
@@ -4212,7 +4216,7 @@ jobs_init(Fx *fx, const gchar *settings, const gchar *rules)
 	           "  - name: shell\n"
 	           "    schedule: \"30-39 23 31 12 *\"\n"
 	           "    payload_kind: shell_command\n"
-	           "    command: \"echo cron-shell\"\n"
+	           "    command: \"%s\"\n"
 	           "    output:\n"
 	           "      channel: sink\n"
 	           "      room: r\n"
@@ -4230,7 +4234,9 @@ jobs_init(Fx *fx, const gchar *settings, const gchar *rules)
 	           "    prompt: w-command\n"
 	           "  - name: run\n"
 	           "    payload_kind: shell_command\n"
-	           "    command: \"echo command-shell\"\n");
+	           "    command: \"echo command-shell\"\n",
+	           job_command != NULL ? job_command : "echo cron-shell");
+	fx_init_ex(fx, settings, rules, config);
 }
 
 static void
@@ -4332,7 +4338,9 @@ fire(Fx *fx, Job job)
 		g_autoptr(LcSubagent) agent = lc_subagent_new(TRUE, state, 0);
 		g_autoptr(GError) error = NULL;
 		g_autofree gchar *id = lc_subagent_dispatch_full(agent,
-			"echo subagent-shell", "a label", "sink", "r", NULL,
+			job_command != NULL ? job_command
+			                    : "echo subagent-shell",
+			"a label", "sink", "r", NULL,
 			"sink:r:someone", &error);
 
 		g_assert_no_error(error);
@@ -4366,6 +4374,41 @@ test_job_passes(gconstpointer data)
 	g_test_message("%s", (gchar *)g_ptr_array_index(notes, 0));
 	g_assert_true(g_str_has_prefix(g_ptr_array_index(notes, 0), begin));
 	g_assert_nonnull(strstr(g_ptr_array_index(notes, 0), jobs[job].says));
+	jobs_clear(&fx);
+}
+
+/*
+ * The rules see the text that is sent, to the letter: cut, with the note
+ * that says so, and not rendered (VENTURE #1178).
+ */
+static void
+test_job_cut(gconstpointer data)
+{
+	Job job = GPOINTER_TO_INT(data);
+	Fx fx = { 0 };
+	const gchar *seen = NULL;
+	const gchar *html = NULL;
+
+	job_command = "yes '*a word*' | head -50000";
+	jobs_init(&fx, NULL,
+	          "lc->on_response => park->note(\"{event->body}\");\n");
+	fire(&fx, job);
+	PUMP_UNTIL(fx.sink->sent->len == 1);
+	g_assert_cmpuint(notes->len, ==, 1);
+	g_assert_cmpuint(strlen(sent(&fx, 0)), <, 33 * 1024);
+	g_assert_nonnull(strstr(sent(&fx, 0),
+	                        job == JOB_SUBAGENT ? "omitted" : "cut here"));
+
+	g_assert_true(g_variant_lookup(g_ptr_array_index(events, 0), "body",
+	                               "&s", &seen));
+	g_assert_true(g_str_has_suffix(sent(&fx, 0), seen));
+	g_assert_cmpstr(strchr(strchr(sent(&fx, 0), '|') + 1, '|') + 1, ==,
+	                seen);
+	g_assert_null(strstr(seen, "<em>"));
+	g_assert_true(g_variant_lookup(g_ptr_array_index(events, 0),
+	                               "html_body", "&s", &html));
+	g_assert_nonnull(strstr(html, "<em>a word</em>"));
+	job_command = NULL;
 	jobs_clear(&fx);
 }
 
@@ -5060,6 +5103,10 @@ main(int argc, char *argv[])
 	                     test_job_stop);
 	g_test_add_data_func("/pod-hold/job/stop/pass", GINT_TO_POINTER(TRUE),
 	                     test_job_stop);
+	g_test_add_data_func("/pod-hold/job/cut/cron-shell",
+	                     GINT_TO_POINTER(JOB_CRON_SHELL), test_job_cut);
+	g_test_add_data_func("/pod-hold/job/cut/subagent",
+	                     GINT_TO_POINTER(JOB_SUBAGENT), test_job_cut);
 	g_test_add_func("/pod-hold/job/no-loop", test_job_no_loop);
 	g_test_add_func("/pod-hold/job/flood", test_job_flood);
 	g_test_add_func("/pod-hold/webhook/body", test_hook_body);

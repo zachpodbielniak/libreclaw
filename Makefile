@@ -152,6 +152,7 @@ LIB_SOURCES = \
 	$(SRCDIR)/core/lc-reply-delta.c \
 	$(SRCDIR)/core/lc-router.c \
 	$(SRCDIR)/core/lc-app.c \
+	$(SRCDIR)/core/lc-job-work.c \
 	$(SRCDIR)/core/lc-audio-manager.c \
 	$(SRCDIR)/channel/lc-channel.c \
 	$(SRCDIR)/channel/lc-channel-manager.c \
@@ -250,6 +251,7 @@ LIB_SOURCES = \
 	$(SRCDIR)/util/lc-secret.c \
 	$(SRCDIR)/util/lc-source.c \
 	$(SRCDIR)/util/lc-spawn.c \
+	$(SRCDIR)/util/lc-output.c \
 	$(SRCDIR)/util/lc-http.c \
 	$(SRCDIR)/util/lc-text-transform.c \
 	$(SRCDIR)/util/lc-text-split.c \

@@ -407,8 +407,8 @@ lc_app_subagent_verbs_text(gboolean markdown);
  * @output: (nullable): the job's captured output
  *
  * Formats the report posted back to the originating room: a status line
- * and the output in a fenced code block, truncated from the *front* when
- * long, because a failing job's error is at the end.
+ * and the output as markdown, truncated from the *front* when long, because
+ * a failing job's error is at the end.
  *
  * The result is markdown. Delivery renders it with cmark -- Matrix only
  * emits formatted_body when an HTML body is supplied, so a caller that

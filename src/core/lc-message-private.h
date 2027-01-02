@@ -141,6 +141,15 @@ LcMessageHold *lc_inbound_message_get_hold(const LcInboundMessage *msg);
 
 G_DEFINE_AUTOPTR_CLEANUP_FUNC(LcMessageHold, lc_message_hold_unref)
 
+/*
+ * lc_outbound_message_take_html:
+ * @html: (transfer full) (nullable): the body as HTML
+ *
+ * lc_outbound_message_set_body() for the HTML alone, which may be many
+ * megabytes: nothing is copied, and the body stays.
+ */
+void lc_outbound_message_take_html(LcOutboundMessage *msg, gchar *html);
+
 #endif /* __GI_SCANNER__ */
 
 G_END_DECLS

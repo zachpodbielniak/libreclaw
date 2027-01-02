@@ -65,6 +65,56 @@ void lc_spawn_communicate_utf8_async(GSubprocessLauncher *launcher,
                                      LcSpawnFailedFunc    failed,
                                      gpointer             user_data);
 
+/* What a child wrote, and how it ended: lc_spawn_capture_async(). */
+typedef struct {
+	gchar    *text;        /* stdout and stderr, valid UTF-8 */
+	gboolean  cut;         /* there was more */
+	gboolean  successful;  /* it exited with 0 */
+} LcSpawnOutput;
+
+G_GNUC_INTERNAL
+void lc_spawn_output_free(LcSpawnOutput *self);
+
+G_DEFINE_AUTOPTR_CLEANUP_FUNC(LcSpawnOutput, lc_spawn_output_free)
+
+/*
+ * lc_spawn_capture_async:
+ * @what: for the log, whose child it is
+ * @argv: the command (copied)
+ * @max_bytes: the most of its output that is read and kept
+ *
+ * Runs a child to its end and keeps the start of what it writes, stdout and
+ * stderr in one (VENTURE #1178).  For a child nobody stands behind, which
+ * may write without end: lc_spawn_communicate_utf8_async() reads all of it,
+ * on the loop.
+ *
+ * Nothing after @max_bytes is read.  It is thrown away inside the kernel,
+ * pipe to /dev/null, and the child goes on to its end: closing the pipe
+ * would kill a backup in the middle for talking much, and its exit status
+ * would be that.  One that never ends is waited for, in little memory, and
+ * the log says so once.
+ *
+ * All of it is on a thread of the child's own, not one of GTask's few: a
+ * child may take hours.  @callback is called on the thread-default context
+ * of now, without a source object.
+ */
+G_GNUC_INTERNAL
+void lc_spawn_capture_async(const gchar         *what,
+                            const gchar * const *argv,
+                            gsize                max_bytes,
+                            GAsyncReadyCallback  callback,
+                            gpointer             user_data);
+
+/*
+ * lc_spawn_capture_finish:
+ *
+ * Returns: (transfer full) (nullable): the output, or %NULL with @error set
+ *   when the child was not started or its output not read
+ */
+G_GNUC_INTERNAL
+LcSpawnOutput *lc_spawn_capture_finish(GAsyncResult  *result,
+                                       GError       **error);
+
 /*
  * lc_spawn_source_launcher_new:
  * @source_root: libreclaw's own checkout

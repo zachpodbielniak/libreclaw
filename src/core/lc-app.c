@@ -11,6 +11,7 @@
 #include "util/lc-guarded-file.h"
 #include "util/lc-source.h"
 #include "util/lc-spawn.h"
+#include "util/lc-output.h"
 #include "channel/lc-webhook-channel-private.h"
 #include "channel/lc-email-channel-private.h"
 #include "session/lc-session-manager-private.h"
@@ -19,6 +20,8 @@
 #include "session/lc-message-tracker-private.h"
 #include "core/lc-message-private.h"
 #include "core/lc-app-private.h"
+#include "core/lc-job-work.h"
+#include "agent/lc-subagent-private.h"
 #include "channel/lc-channel-private.h"
 #include "core/lc-audio-manager-private.h"
 #include "hooks/lc-hooks-private.h"
@@ -487,6 +490,8 @@ struct _LcApp {
     GHashTable       *filter_notices;     /* what, where -> FilterNotice */
     GHashTable       *held_replies;       /* session key -> GQueue of HeldReply */
     GHashTable       *jobs_told;          /* set: see job_tell_unfiltered() */
+    GQueue            job_reads;          /* JobRead*, borrowed: on a worker */
+    guint64           job_serial;         /* of the last job's HeldReply */
     gboolean          rules_gone;         /* a reply had rules, and podomation
                                            * was stopped */
     LcCostBudget     *cost_budget;        /* nullable: cost tracking */
@@ -608,7 +613,21 @@ static void reply_send_job(LcApp             *app,
                            LcPodOrigin        origin,
                            const gchar       *key,
                            const gchar       *model,
+                           gboolean           markdown,
                            LcOutboundMessage *outbound);
+static void lc_app_record_usage(LcApp       *self,
+                                const gchar *session_key,
+                                const gchar *channel_id,
+                                const gchar *room_id,
+                                const gchar *provider,
+                                const gchar *model,
+                                const gchar *asked_model,
+                                gint64       input_tokens,
+                                gint64       output_tokens,
+                                gint64       reported_cost_micros,
+                                const gchar *provider_session,
+                                gint64       provider_total_micros,
+                                LcSession   *turn);
 
 static gconstpointer receive_hold(LcApp                  *self,
                                   const LcInboundMessage *msg,
@@ -736,19 +755,15 @@ static void on_upgrade_pull_spawn_failed(const GError *error,
                                          gpointer      user_data);
 static void on_upgrade_build_spawn_failed(const GError *error,
                                           gpointer      user_data);
-static void on_cron_shell_spawn_failed(const GError *error,
-                                       gpointer      user_data);
 static void on_webhook_shell_spawn_failed(const GError *error,
                                           gpointer      user_data);
 
 static gboolean on_signal_quit(gpointer user_data);
 static gboolean on_signal_thread_dump(gpointer user_data);
 static gchar       *capture_thread_dump(void);
-static gboolean try_spawn_gdb_thread_dump(GAsyncReadyCallback callback,
-                                          LcSpawnFailedFunc   failed,
-                                          gpointer            data);
-static void on_cron_thread_dump_spawn_failed(const GError *error,
-                                             gpointer      user_data);
+static void spawn_gdb_thread_dump(const gchar         *what,
+                                  GAsyncReadyCallback  callback,
+                                  gpointer             data);
 
 static void on_cmd_thread_dump_gdb_finish(GObject      *source,
                                           GAsyncResult *result,
@@ -965,9 +980,16 @@ command_send_response(
         return;
     }
 
-    html_body = cmark_markdown_to_html(body, strlen(body),
-                                       CMARK_OPT_DEFAULT);
+    if (data->session_key != NULL) {
+        msg = lc_outbound_message_new(data->channel_id, data->room_id, NULL,
+                                      body, NULL, data->thread_id);
+        reply_send_job(app, LC_POD_ORIGIN_COMMAND, data->session_key,
+                       data->answered_by, TRUE, msg);
+        return;
+    }
 
+    /* !upgrade and !check-upgrade, which say what git said: no rules */
+    html_body = lc_job_render(body);
     msg = lc_outbound_message_new(
         data->channel_id,
         data->room_id,
@@ -976,13 +998,6 @@ command_send_response(
         html_body,
         data->thread_id
     );
-
-    if (data->session_key != NULL) {
-        reply_send_job(app, LC_POD_ORIGIN_COMMAND, data->session_key,
-                       data->answered_by, msg);
-        return;
-    }
-
     lc_channel_send_message_async(channel, msg, NULL, NULL, NULL);
     lc_outbound_message_free(msg);
 }
@@ -1194,6 +1209,7 @@ handle_subagent_command(
     if (verb_len == 6 && strncmp(verb, "result", 6) == 0) {
         g_autoptr(LcSubagentJob) job = NULL;
         g_autofree gchar        *output = NULL;
+        guint64                  omitted = 0;
 
         if (rest == NULL || rest[0] == '\0')
             return g_strdup("Usage: `!subagent result <id>`");
@@ -1204,13 +1220,14 @@ handle_subagent_command(
                                    error != NULL ? error->message
                                                  : "unknown error");
         }
-        output = lc_subagent_result(self->subagent, rest, &error);
+        output = lc_subagent_read_tail(self->subagent, rest, &omitted,
+                                       &error);
         if (output == NULL) {
             return g_strdup_printf("Subagent: cannot read output: %s",
                                    error != NULL ? error->message
                                                  : "unknown error");
         }
-        return lc_app_subagent_report_text(job, output);
+        return lc_job_report_text(job, output, omitted, NULL);
     }
 
     /* ---- reap ---- */
@@ -7363,9 +7380,17 @@ on_signal_quit(gpointer user_data)
 /**
  * capture_thread_dump:
  *
- * Captures a backtrace of the current thread using backtrace() and
- * backtrace_symbols() from execinfo.h. Returns the result as a
- * markdown-formatted string suitable for posting to a chat channel.
+ * The stack of the calling thread, as markdown for a room: what a
+ * thread_dump job or command answers with when gdb, which shows every
+ * thread, is not there or may not attach.
+ *
+ * It runs on the main loop, and has to: backtrace() shows the thread it is
+ * called on, and a worker's stack would say nothing of the loop.  Of the
+ * loop it says little too -- that it is dispatching a callback, this one --
+ * but for who embeds us and how deep.  Nothing of it reads a file but the
+ * first backtrace() of a process, which loads libgcc: 0.3 ms then and 0.05
+ * after, symbols and all (VENTURE #1178).  They are looked up in tables
+ * that are in memory.
  *
  * Returns: (transfer full): a newly allocated string; free with g_free()
  */
@@ -7399,131 +7424,97 @@ capture_thread_dump(void)
     return g_string_free(buf, FALSE);
 }
 
-static void on_cmd_thread_dump_gdb_finish(GObject      *source,
-                                          GAsyncResult *result,
-                                          gpointer      user_data);
-
-/* gdb could not be started: the backtrace() fallback, as before. */
-static void
-on_thread_dump_spawn_failed(
-    const GError *error,
-    gpointer      user_data
-){
-    CommandDispatchData *data = (CommandDispatchData *)user_data;
-    g_autofree gchar    *dump = NULL;
-
-    g_warning("thread_dump: gdb spawn failed: %s", error->message);
-    LC_SET_PTRACER(0);
-    dump = capture_thread_dump();
-    command_send_response(data, dump);
-    command_dispatch_data_free(data);
-}
-
-/**
- * try_spawn_gdb_thread_dump:
- * @callback: gdb's communicate callback
- * @failed: the backtrace() fallback when gdb cannot be started
- * @data: (transfer full): for one of the two, once this returns %TRUE
+/*
+ * spawn_gdb_thread_dump:
+ * @what: whose dump it is, for the log
+ * @callback: gets the dump, or the error
+ * @data: for @callback
  *
- * Attempts to spawn gdb to capture a full thread dump (all threads)
- * of the current process. Uses LC_SET_PTRACER (prctl PR_SET_PTRACER) to allow gdb
- * to attach without sudo on systems with Yama LSM (ptrace_scope=1).
- * gdb is started on a worker (#596); if that fails the backtrace()
- * fallback answers.
+ * Starts gdb on a worker for a dump of all threads.  Uses LC_SET_PTRACER
+ * (prctl PR_SET_PTRACER) to let it attach without sudo on systems with Yama
+ * LSM (ptrace_scope=1); @callback takes that back.
  *
- * Returns: %TRUE when gdb is being started (@data is taken), %FALSE
- *   when gdb is not in PATH (@data is still the caller's).
+ * While gdb is attached every thread of this process stands still, the main
+ * loop too: a tenth to a third of a second.  So does the one that reads
+ * gdb's output, and gdb, with more to say than a pipe holds, waited for it
+ * for ever -- a dozen threads were enough to freeze the process for good.
+ * So a shell takes the output, and hands it on when gdb has let go of us.
+ * With "bt full" it is more than a room can take, and no more than
+ * LC_JOB_OUTPUT_MAX of it is read.
  */
-static gboolean
-try_spawn_gdb_thread_dump(
-    GAsyncReadyCallback callback,
-    LcSpawnFailedFunc   failed,
-    gpointer            data
+static void
+spawn_gdb_thread_dump(
+    const gchar         *what,
+    GAsyncReadyCallback  callback,
+    gpointer             data
 ){
-    g_autofree gchar *gdb_path = NULL;
-    g_autofree gchar *pid_str  = NULL;
-    const gchar      *argv[] = { NULL, "--batch", "-q", "-p", NULL,
-                                 "-ex", "thread apply all bt full", NULL };
+    g_autofree gchar *pid_str = g_strdup_printf("%d", (int)getpid());
+    const gchar      *argv[] = {
+        "/bin/sh", "-c",
+        "out=$(gdb --batch -q -p \"$1\" -ex 'thread apply all bt full' 2>&1)"
+        " || exit 1; printf '%s\\n' \"$out\"",
+        "sh", NULL, NULL };
 
-    gdb_path = g_find_program_in_path("gdb");
-    if (gdb_path == NULL)
-        return FALSE;
-
-    pid_str = g_strdup_printf("%d", (int)getpid());
-    argv[0] = gdb_path;
     argv[4] = pid_str;
 
-    /* Allow gdb to attach without sudo (Yama ptrace_scope=1).
-     * Re-restricted in the finish callback after gdb detaches. */
+    /* Allow gdb to attach without sudo (Yama ptrace_scope=1). */
     LC_SET_PTRACER(PR_SET_PTRACER_ANY);
-
-    lc_spawn_communicate_utf8_async(
-        NULL,
-        G_SUBPROCESS_FLAGS_STDOUT_PIPE | G_SUBPROCESS_FLAGS_STDERR_MERGE,
-        argv, NULL,
-        callback,
-        failed,
-        data);
-    return TRUE;
+    lc_spawn_capture_async(what, argv, LC_JOB_OUTPUT_MAX, callback, data);
 }
 
-/**
- * on_cmd_thread_dump_gdb_finish:
- * @source: the gdb #GSubprocess
- * @result: the async result
- * @user_data: a #CommandDispatchData (owned, must be freed)
- *
- * Completion callback for gdb-based thread dump from a command.
- * Falls back to backtrace() if gdb failed.
+/* Said at the end of a text that is the start of a longer one. */
+static gchar *
+output_note_cut(const gchar *text)
+{
+    return g_strdup_printf("%s\n\n[... cut here: no more than %"
+                           G_GSIZE_FORMAT " KiB of an output is read, and "
+                           "the rest is not kept ...]", text,
+                           LC_JOB_OUTPUT_MAX / 1024);
+}
+
+/*
+ * What spawn_gdb_thread_dump() came to, as text for a room: gdb's dump, or
+ * that of backtrace() when there is none.
  */
+static gchar *
+thread_dump_finish(GAsyncResult *result)
+{
+    g_autoptr(LcSpawnOutput) output = NULL;
+    g_autoptr(GError)        error = NULL;
+    g_autofree gchar        *dump = NULL;
+
+    output = lc_spawn_capture_finish(result, &error);
+
+    /* Re-restrict ptrace now that gdb has detached */
+    LC_SET_PTRACER(0);
+
+    if (output == NULL)
+        g_warning("thread_dump: gdb failed: %s, using backtrace() fallback",
+                  error->message);
+    else if (!output->successful)
+        g_warning("thread_dump: no gdb, or it exited non-zero, using "
+                  "backtrace() fallback");
+    if (output == NULL || !output->successful || output->text[0] == '\0')
+        return capture_thread_dump();
+
+    dump = g_strdup_printf("**Thread dump** (gdb, PID %d)\n\n```\n%s\n```",
+                           (int)getpid(), g_strstrip(output->text));
+    return output->cut ? output_note_cut(dump) : g_steal_pointer(&dump);
+}
+
+/* on_cmd_thread_dump_gdb_finish: @user_data is a #CommandDispatchData,
+ * owned. */
 static void
 on_cmd_thread_dump_gdb_finish(
     GObject      *source,
     GAsyncResult *result,
     gpointer      user_data
 ){
-    GSubprocess         *proc = G_SUBPROCESS(source);
     CommandDispatchData *data = (CommandDispatchData *)user_data;
-    g_autofree gchar    *stdout_buf = NULL;
-    GError              *error = NULL;
+    g_autofree gchar    *dump = thread_dump_finish(result);
 
-    /* Re-restrict ptrace now that gdb has detached */
-    LC_SET_PTRACER(0);
-
-    g_subprocess_communicate_utf8_finish(proc, result,
-                                         &stdout_buf, NULL, &error);
-
-    if (error != NULL) {
-        g_autofree gchar *dump = NULL;
-
-        g_warning("thread_dump: gdb failed: %s, using backtrace() fallback",
-                  error->message);
-        g_error_free(error);
-        dump = capture_thread_dump();
-        command_send_response(data, dump);
-
-    } else if (!g_subprocess_get_successful(proc)) {
-        g_autofree gchar *dump = NULL;
-
-        g_warning("thread_dump: gdb exited non-zero, using backtrace() fallback");
-        dump = capture_thread_dump();
-        command_send_response(data, dump);
-
-    } else if (stdout_buf != NULL && stdout_buf[0] != '\0') {
-        g_autofree gchar *formatted = NULL;
-
-        formatted = g_strdup_printf(
-            "**Thread dump** (gdb, PID %d)\n\n```\n%s\n```",
-            (int)getpid(), g_strstrip(stdout_buf));
-        command_send_response(data, formatted);
-
-    } else {
-        g_autofree gchar *dump = NULL;
-
-        dump = capture_thread_dump();
-        command_send_response(data, dump);
-    }
-
+    (void)source;
+    command_send_response(data, dump);
     command_dispatch_data_free(data);
 }
 
@@ -12733,19 +12724,9 @@ process_msg_after_hooks(
                                 on_command_shell_spawn_failed,
                                 ddata);
                         } else if (kind == LC_CRON_PAYLOAD_THREAD_DUMP) {
-                            /* Try gdb for all-thread dump; fall back to
-                             * backtrace() if gdb is unavailable or fails. */
                             g_info("Command '!%s': capturing thread dump", name);
-                            if (!try_spawn_gdb_thread_dump(
-                                    on_cmd_thread_dump_gdb_finish,
-                                    on_thread_dump_spawn_failed,
-                                    ddata)) {
-                                g_autofree gchar *dump = NULL;
-
-                                dump = capture_thread_dump();
-                                command_send_response(ddata, dump);
-                                command_dispatch_data_free(ddata);
-                            }
+                            spawn_gdb_thread_dump(
+                                name, on_cmd_thread_dump_gdb_finish, ddata);
 
                         } else {
                             /* AI prompt command */
@@ -15233,6 +15214,8 @@ app_send_reply(
 #define JOB_UNFILTERED_TEXT \
     "An automatic message was not sent: its filter did not finish."
 
+typedef struct _JobRead JobRead;
+
 /*
  * HeldReply:
  *
@@ -15252,6 +15235,10 @@ typedef struct {
     MessageHandlerData *data;       /* owned, or NULL */
     ResumeData         *resume;     /* owned, or NULL */
     LcOutboundMessage  *outbound;   /* owned */
+    JobRead            *read;       /* a job's, till its text is complete */
+    guint64             serial;     /* a job's: in the order they came */
+    gchar              *model;      /* a job's: what wrote it, or NULL */
+    gboolean            asked;      /* its rules were begun */
     gboolean            notice;     /* says why a turn failed: no rules */
     LcPodFilter        *filter;     /* borrowed: on its way */
     gboolean            decided;
@@ -15301,12 +15288,15 @@ reply_finish(LcSession *session, MessageHandlerData *data)
     message_handler_data_free(data);
 }
 
+static void job_read_forget(HeldReply *held);
+
 /* Frees @held, and ends what it still has. */
 static void
 held_reply_free(gpointer ptr)
 {
     HeldReply *held = ptr;
 
+    job_read_forget(held);
     if (held->filter != NULL)
         lc_pod_filter_cancel(g_steal_pointer(&held->filter), NULL, NULL);
     if (held->data != NULL)
@@ -15317,6 +15307,7 @@ held_reply_free(gpointer ptr)
     g_clear_object(&held->session);
     g_weak_ref_clear(&held->app);
     g_free(held->body);
+    g_free(held->model);
     g_free(held->key);
     g_slice_free(HeldReply, held);
 }
@@ -15431,14 +15422,16 @@ reply_tell_unfiltered(LcApp *app, HeldReply *held)
                     "the reply's filter did not finish");
 }
 
-/* A job's output goes out as it is. */
+/* A job's output goes out as it is, but not after the stop: a cron job's
+ * command may end at any time. */
 static void
 reply_release_job(LcApp *app, HeldReply *held)
 {
     LcChannel *channel = lc_channel_manager_get_channel(app->channel_manager,
         lc_outbound_message_get_channel_id(held->outbound));
 
-    if (held->verdict == LC_POD_FILTER_PASS && channel != NULL)
+    if (held->verdict == LC_POD_FILTER_PASS && channel != NULL &&
+        !app->channels_stopped)
         lc_channel_send_message_async(channel, held->outbound, NULL, NULL,
                                       NULL);
     held_reply_free(held);
@@ -15659,6 +15652,7 @@ reply_ask(LcApp *app, HeldReply *held, const gchar *model)
     LcPodFilterVerdict verdict = LC_POD_FILTER_PASS;
     gboolean           decided = TRUE;
 
+    held->asked = TRUE;
     if (app->podomation != NULL) {
         held->starting = TRUE;
         decided = lc_podomation_filter_begin_outbound(
@@ -15688,23 +15682,363 @@ reply_ask(LcApp *app, HeldReply *held, const gchar *model)
  * no more of a job's is taken. */
 #define JOBS_SIZE_MAX (16 * 1024 * 1024)
 
-/* Whether @key's queue has no room for one more that nobody waits for. */
+/* Whether @key's queue has no room for one more that nobody waits for.  One
+ * whose text is still read has no weight yet, and is asked for again then. */
 static gboolean
 reply_queue_is_full(LcApp *app, const gchar *key)
 {
     GQueue *queue = app->held_replies != NULL
         ? g_hash_table_lookup(app->held_replies, key) : NULL;
     gsize size = 0;
+    guint n = 0;
     GList *l;
 
     for (l = queue != NULL ? queue->head : NULL; l != NULL; l = l->next) {
-        const gchar *body = lc_outbound_message_get_body(
-            ((HeldReply *)l->data)->outbound);
+        const HeldReply *held = l->data;
+        gsize text = strlen(lc_outbound_message_get_body(held->outbound));
 
-        size += body != NULL ? strlen(body) : 0;
+        size += text;
+        n += held->read == NULL || text > 0;
     }
-    return queue != NULL && (g_queue_get_length(queue) >= RECEIVE_HELD_MAX ||
-                             size >= JOBS_SIZE_MAX);
+    return n >= RECEIVE_HELD_MAX || size >= JOBS_SIZE_MAX;
+}
+
+static void
+job_log_dropped(const gchar *key, const LcOutboundMessage *outbound)
+{
+    g_message("Dropping a message for channel '%s': too many of '%s' "
+              "wait for their rules",
+              lc_outbound_message_get_channel_id(outbound), key);
+}
+
+/* ── A job's text, which a worker reads and renders (VENTURE #1178) ── */
+
+/* How long a report waits for its job's output before it goes without.  The
+ * replies of the conversation wait behind it, and a disk that does not
+ * answer is no reason to answer nobody. */
+#define JOB_READ_SECONDS 10
+
+/* How long a stop waits for what is being read and rendered, all of it. */
+#define JOB_STOP_MS 2000
+
+/*
+ * JobRead:
+ *
+ * One LcJobWork on its way.  It is on app->job_reads, and its result wanted,
+ * till job_read_settle(); the task's callback owns it.  All of it is the
+ * loop's: the worker has the LcJobWork only.
+ */
+struct _JobRead {
+    GWeakRef       app;
+    LcJobWork     *work;       /* owned */
+    LcSubagentJob *job;        /* owned; NULL when it only renders */
+    LcSubagent    *reap_held;  /* owned, while it keeps the files there */
+    HeldReply     *held;       /* borrowed: the message, or NULL */
+    guint          late_id;
+};
+
+/* Nothing waits for @read any more: no clock, and the files may go. */
+static void
+job_read_let_go(JobRead *read)
+{
+    lc_source_remove(read->late_id);
+    read->late_id = 0;
+    if (read->reap_held != NULL)
+        lc_subagent_release_reap(read->reap_held);
+    g_clear_object(&read->reap_held);
+    if (read->held != NULL)
+        read->held->read = NULL;
+    read->held = NULL;
+}
+
+/* @held is given up; its job is billed all the same. */
+static void
+job_read_forget(HeldReply *held)
+{
+    if (held->read != NULL)
+        held->read->held = NULL;
+    held->read = NULL;
+}
+
+/* Bills @read's job, which its work allows once. */
+static void
+job_read_bill(LcApp *app, JobRead *read)
+{
+    LcJobUsage usage;
+
+    switch (lc_job_work_take_usage(read->work, &usage)) {
+    case LC_JOB_USAGE_READ:
+        /* The file has tokens and no cost: that is the price table's */
+        lc_app_record_usage(app, lc_subagent_job_get_session_key(read->job),
+                            lc_subagent_job_get_origin_channel(read->job),
+                            lc_subagent_job_get_origin_room(read->job),
+                            usage.provider, usage.model, usage.asked_model,
+                            usage.input_tokens, usage.output_tokens,
+                            -1, NULL, -1, NULL);
+        break;
+    case LC_JOB_USAGE_UNREAD:
+        g_warning("Subagent job %s: what it spent could not be read before "
+                  "the stop, and is not in the usage",
+                  lc_subagent_job_get_id(read->job));
+        break;
+    case LC_JOB_USAGE_NONE:
+        break;
+    }
+    lc_job_usage_clear(&usage);
+}
+
+/* Whether @a and @b go to the same place. */
+static gboolean
+same_target(const LcOutboundMessage *a, const LcOutboundMessage *b)
+{
+    return g_strcmp0(lc_outbound_message_get_channel_id(a),
+                     lc_outbound_message_get_channel_id(b)) == 0 &&
+           g_strcmp0(lc_outbound_message_get_target_room(a),
+                     lc_outbound_message_get_target_room(b)) == 0 &&
+           g_strcmp0(lc_outbound_message_get_target_user(a),
+                     lc_outbound_message_get_target_user(b)) == 0;
+}
+
+/*
+ * The first job's message whose rules can begin: its text is complete, and
+ * of those before it in the same session, or for the same room, none waits
+ * for its own.  A small output is ready before a large one that came first,
+ * and one cron job's before another's; the room gets them as they came.
+ */
+static HeldReply *
+job_next(LcApp *app)
+{
+    g_autoptr(GPtrArray) waiting = g_ptr_array_new();
+    HeldReply *first = NULL;
+    GHashTableIter iter;
+    gpointer value;
+    guint i;
+    guint j;
+
+    if (app->held_replies == NULL)
+        return NULL;
+
+    g_hash_table_iter_init(&iter, app->held_replies);
+    while (g_hash_table_iter_next(&iter, NULL, &value)) {
+        GList *l;
+
+        for (l = ((GQueue *)value)->head; l != NULL; l = l->next) {
+            HeldReply *held = l->data;
+
+            if (held->serial != 0 && !held->asked)
+                g_ptr_array_add(waiting, held);
+        }
+    }
+
+    for (i = 0; i < waiting->len; i++) {
+        HeldReply *held = g_ptr_array_index(waiting, i);
+
+        if (held->read != NULL ||
+            (first != NULL && first->serial < held->serial))
+            continue;
+        for (j = 0; j < waiting->len; j++) {
+            HeldReply *other = g_ptr_array_index(waiting, j);
+
+            if (other->serial < held->serial &&
+                (strcmp(other->key, held->key) == 0 ||
+                 same_target(other->outbound, held->outbound)))
+                break;
+        }
+        if (j == waiting->len)
+            first = held;
+    }
+    return first;
+}
+
+/* Begins the rules of every job's message that can go on. */
+static void
+jobs_go_on(LcApp *app)
+{
+    HeldReply *held;
+
+    while ((held = job_next(app)) != NULL)
+        reply_ask(app, held, held->model);
+}
+
+/* The text of @held is complete.  @text, NULL for the one it has; @html
+ * (transfer full) may be NULL too. */
+static void
+job_text_ready(
+    LcApp       *app,
+    HeldReply   *held,
+    const gchar *text,
+    gchar       *html_in
+){
+    g_autofree gchar *html = html_in;
+    g_autofree gchar *key = g_strdup(held->key);
+
+    if (text != NULL && reply_queue_is_full(app, key)) {
+        GQueue *queue = g_hash_table_lookup(app->held_replies, key);
+
+        job_log_dropped(key, held->outbound);
+        g_queue_remove(queue, held);
+        held_reply_free(held);
+        reply_drain(app, key);
+    } else {
+        if (text != NULL)
+            lc_outbound_message_set_body(held->outbound, text, NULL);
+        lc_outbound_message_take_html(held->outbound, g_steal_pointer(&html));
+    }
+    jobs_go_on(app);
+    reply_sessions_free(app);
+}
+
+/* @read is over, done or not in time: bills its job, and its message goes on
+ * with what there is. */
+static void
+job_read_settle(LcApp *app, JobRead *read, gboolean done)
+{
+    g_autofree gchar *text = NULL;
+    g_autofree gchar *html = NULL;
+    HeldReply *held = read->held;
+
+    g_queue_remove(&app->job_reads, read);
+    job_read_bill(app, read);
+    job_read_let_go(read);
+    if (done)
+        lc_job_work_take_text(read->work, &text, &html);
+    if (held == NULL)
+        return;
+
+    if (!done && read->job != NULL)
+        text = lc_job_report_text(read->job, NULL, 0,
+                                  "(its output was not read in time)");
+    job_text_ready(app, held, text, g_steal_pointer(&html));
+}
+
+static void
+on_job_read_done(GObject *source, GAsyncResult *result, gpointer user_data)
+{
+    JobRead *read = user_data;
+    g_autoptr(LcApp) app = g_weak_ref_get(&read->app);
+
+    (void)source;
+    (void)result;
+
+    /* Not one that the stop settled, nor one whose app is gone */
+    if (app != NULL && g_queue_find(&app->job_reads, read) != NULL)
+        job_read_settle(app, read, TRUE);
+
+    job_read_let_go(read);
+    g_weak_ref_clear(&read->app);
+    g_clear_pointer(&read->work, lc_job_work_unref);
+    g_clear_pointer(&read->job, lc_subagent_job_free);
+    g_free(read);
+}
+
+/* The output is not read yet: the report goes without it.  What the job
+ * spent is still waited for. */
+static gboolean
+on_job_read_late(gpointer user_data)
+{
+    JobRead *read = user_data;
+    g_autoptr(LcApp) app = g_weak_ref_get(&read->app);
+    HeldReply *held = read->held;
+    g_autofree gchar *text = NULL;
+
+    read->late_id = 0;
+    g_warning("Subagent job %s: its output was not read in %d seconds",
+              lc_subagent_job_get_id(read->job), JOB_READ_SECONDS);
+    job_read_let_go(read);
+    if (app != NULL && held != NULL) {
+        text = lc_job_report_text(read->job, NULL, 0,
+                                  "(its output was not read in time)");
+        job_text_ready(app, held, text, NULL);
+    }
+    return G_SOURCE_REMOVE;
+}
+
+/* @work (transfer full), for @held if it is not NULL. */
+static JobRead *
+job_read_new(LcApp *app, LcJobWork *work, HeldReply *held)
+{
+    JobRead *read = g_new0(JobRead, 1);
+
+    g_weak_ref_init(&read->app, app);
+    read->work = work;
+    read->held = held;
+    if (held != NULL)
+        held->read = read;
+    g_queue_push_tail(&app->job_reads, read);
+    return read;
+}
+
+/* A job's message, whose text may come later, in its place. */
+static HeldReply *
+job_push(
+    LcApp             *app,
+    LcPodOrigin        origin,
+    const gchar       *key,
+    const gchar       *model,
+    LcOutboundMessage *outbound
+){
+    HeldReply *held = reply_push(app, key, NULL, NULL, NULL, outbound);
+
+    held->origin = origin;
+    held->model  = g_strdup(model);
+    held->serial = ++app->job_serial;
+    return held;
+}
+
+/*
+ * Reads what @job spent, and, for @channel if it is not NULL, its report.
+ * The files stay till then: the sweep that announced the job deletes the
+ * old ones next.
+ */
+static void
+job_read_start(
+    LcApp         *app,
+    LcSubagent    *subagent,
+    LcSubagentJob *job,
+    const gchar   *channel
+){
+    HeldReply *held = NULL;
+    JobRead *read;
+
+    if (channel != NULL) {
+        const gchar *session = lc_subagent_job_get_session_key(job);
+        g_autofree gchar *own = g_strdup_printf(
+            "subagent:%s", lc_subagent_job_get_id(job));
+
+        /* In the conversation that asked for the job */
+        held = job_push(app, LC_POD_ORIGIN_SUBAGENT,
+                        session != NULL ? session : own, NULL,
+                        lc_outbound_message_new(
+                            channel, lc_subagent_job_get_origin_room(job),
+                            NULL, "", NULL,
+                            lc_subagent_job_get_origin_thread(job)));
+    }
+
+    read = job_read_new(app, lc_job_work_new_report(subagent, job,
+                                                    channel != NULL), held);
+    read->job = lc_subagent_job_copy(job);
+    read->reap_held = g_object_ref(subagent);
+    lc_subagent_hold_reap(subagent);
+    read->late_id = lc_timeout_add_seconds(JOB_READ_SECONDS,
+                                           on_job_read_late, read);
+    lc_job_work_start(read->work, on_job_read_done, read);
+}
+
+/*
+ * The app stops: no callback settles anything any more.  What is read and
+ * rendered is waited for, for a moment, and goes on as if it had come in
+ * time, while there are rules and channels.  It takes a millisecond, and a
+ * job that was announced is not announced again.
+ */
+static void
+jobs_finish(LcApp *app)
+{
+    gint64 end = g_get_monotonic_time() +
+                 JOB_STOP_MS * G_TIME_SPAN_MILLISECOND;
+    JobRead *read;
+
+    while ((read = g_queue_peek_head(&app->job_reads)) != NULL)
+        job_read_settle(app, read, lc_job_work_wait(read->work, end));
 }
 
 /*
@@ -15712,6 +16046,8 @@ reply_queue_is_full(LcApp *app, const gchar *key)
  * @origin: whose output it is
  * @key: the session it came from, or the conversation that asked for it
  * @model: (nullable): what wrote it, if a model did
+ * @markdown: whether to render it: a long one on a worker, and it has its
+ *   place meanwhile
  * @outbound: (transfer full): the message
  *
  * Sends what is no reply of a turn, through the same rules and the same
@@ -15724,22 +16060,28 @@ reply_send_job(
     LcPodOrigin        origin,
     const gchar       *key,
     const gchar       *model,
+    gboolean           markdown,
     LcOutboundMessage *outbound
 ){
     g_autoptr(LcApp) alive = g_object_ref(app);
+    const gchar *body = lc_outbound_message_get_body(outbound);
     HeldReply *held;
 
     if (reply_queue_is_full(app, key)) {
-        g_message("Dropping a message for channel '%s': too many of '%s' "
-                  "wait for their rules",
-                  lc_outbound_message_get_channel_id(outbound), key);
+        job_log_dropped(key, outbound);
         lc_outbound_message_free(outbound);
         return;
     }
 
-    held = reply_push(app, key, NULL, NULL, NULL, outbound);
-    held->origin = origin;
-    reply_ask(app, held, model);
+    held = job_push(app, origin, key, model, outbound);
+    if (markdown && strlen(body) > LC_JOB_RENDER_INLINE_MAX) {
+        JobRead *read = job_read_new(app, lc_job_work_new_render(body), held);
+
+        lc_job_work_start(read->work, on_job_read_done, read);
+    } else if (markdown) {
+        lc_outbound_message_take_html(outbound, lc_job_render(body));
+    }
+    jobs_go_on(app);
 }
 
 /*
@@ -15852,8 +16194,11 @@ reply_drop_held(
     }
     for (i = 0; i < keys->len; i++)
         reply_drain(self, g_ptr_array_index(keys, i));
-    if (dropped->len > 0)
+    if (dropped->len > 0) {
+        /* Another session's job may have waited behind one of them */
+        jobs_go_on(self);
         reply_sessions_free(self);
+    }
     return dropped->len;
 }
 
@@ -15872,6 +16217,11 @@ app_stop_filters(LcApp *self)
     guint messages;
     guint replies = 0;
     guint i;
+
+    /* A job that ends from now on is announced by the next start */
+    if (self->subagent != NULL)
+        lc_subagent_stop_watch(self->subagent);
+    jobs_finish(self);
 
     messages = receive_drop_held(self, NULL, NULL, NULL);
     /* And those that no rule is on, which are transcribed after */
@@ -16501,7 +16851,6 @@ cron_send_to_channel(
     g_autoptr(LcApp)         app = NULL;
     LcChannel               *channel;
     LcOutboundMessage       *msg;
-    g_autofree gchar        *html_body = NULL;
 
     if (data->out_channel == NULL)
         return;
@@ -16521,26 +16870,19 @@ cron_send_to_channel(
         return;
     }
 
-    /*
-     * Render the markdown.  Matrix only emits formatted_body when
-     * html_body is set, so passing NULL here meant a subagent report's
-     * ``` fences arrived as literal backticks with no code block --
-     * command replies already went through cmark, cron and subagent
-     * output did not.
-     */
-    html_body = cmark_markdown_to_html(body, strlen(body),
-                                       CMARK_OPT_DEFAULT);
-
+    /* As markdown: Matrix shows a text without HTML as it is written, code
+     * fences and all. */
     msg = lc_outbound_message_new(
         data->out_channel,
         data->out_room,
         NULL,               /* target_user */
         body,
-        html_body,
+        NULL,
         data->out_thread
     );
 
-    reply_send_job(app, data->origin, data->key, data->answered_by, msg);
+    reply_send_job(app, data->origin, data->key, data->answered_by, TRUE,
+                   msg);
 }
 
 /* ------------------------------------------------------------------ */
@@ -16644,8 +16986,9 @@ lc_app_record_usage(
     }
 
     /* Budget enforcement is opt-in per channel/room; record_usage is a
-     * no-op for anything without a configured limit. */
-    if (self->cost_budget != NULL) {
+     * no-op for anything without a configured limit.  A job asked for over
+     * REST or from a shell has no channel, and so no budget. */
+    if (self->cost_budget != NULL && channel_id != NULL) {
         lc_cost_budget_record_usage(self->cost_budget,
                                     channel_id, room_id,
                                     input_tokens + output_tokens);
@@ -16739,113 +17082,21 @@ on_session_created_accounting(LcSessionManager *manager,
 /* Subagent job completion                                             */
 /* ------------------------------------------------------------------ */
 
-/* Worker output is unbounded (a build log, a `find /`, …) while chat
- * transports are not.  Truncate the tail we send and say so. */
-#define LC_SUBAGENT_REPORT_MAX_BYTES 6000
-
-/**
- * subagent_format_report:
- * @job: the finished job
- * @output: (nullable): captured stdout+stderr
- *
- * Builds the chat-facing completion report.  Output is wrapped in a
- * fenced block because it is console text, not markdown -- rendering it
- * as markdown would mangle backslashes, asterisks and leading hashes.
- *
- * Returns: (transfer full): the formatted report
- */
+/* Exported for tests: see lc_job_report_text(). */
 gchar *
 lc_app_subagent_report_text(
     LcSubagentJob *job,
     const gchar   *output
 ){
-    GString     *out;
-    const gchar *label;
-    const gchar *body;
-    gsize        len;
+    g_autofree gchar *tail = NULL;
+    guint64           omitted = 0;
 
-    label = lc_subagent_job_get_label(job);
-    if (label == NULL || label[0] == '\0')
-        label = lc_subagent_job_get_command(job);
-
-    out = g_string_new(NULL);
-    g_string_append_printf(out, "Subagent job %s: %s",
-                           lc_subagent_job_get_id(job),
-                           lc_subagent_status_to_string(
-                               lc_subagent_job_get_status(job)));
-
-    if (lc_subagent_job_get_status(job) == LC_SUBAGENT_STATUS_DONE) {
-        g_string_append_printf(out, " (exit %d)",
-                               lc_subagent_job_get_exit_code(job));
-    } else {
-        g_string_append(out, " (killed or host restarted; no exit code)");
-    }
-
-    if (label != NULL && label[0] != '\0')
-        g_string_append_printf(out, "\n%s", label);
-
-    body = (output != NULL) ? output : "";
-    len  = strlen(body);
-
-    if (len == 0) {
-        g_string_append(out, "\n\n(no output)");
-        return g_string_free(out, FALSE);
-    }
-
-    /*
-     * The output is NOT fenced.
-     *
-     * It used to be wrapped in ```, which inverts the moment the job's
-     * own output contains a fence -- and a prompt job's output is
-     * markdown, so it usually does. The inner fence closes the outer one
-     * and everything after it renders as prose while the prose renders
-     * as code.
-     *
-     * So the output is appended as-is and rendered as markdown, which is
-     * what an agent's answer wants anyway. cmark omits raw HTML, so a
-     * job printing markup cannot inject into the room.
-     *
-     * The cost is that raw shell output is no longer preformatted: a
-     * job whose stdout contains markdown-active characters will have
-     * them interpreted. That is the trade the fence was paying for, and
-     * inverted rendering is the worse of the two.
-     */
-    g_string_append(out, "\n\n");
-    if (len > LC_SUBAGENT_REPORT_MAX_BYTES) {
-        /* Keep the tail: for a failing job the error is at the end. */
-        const gchar *tail = body + (len - LC_SUBAGENT_REPORT_MAX_BYTES);
-
-        /* From the start of a character, not the middle of one */
-        while (((guchar)*tail & 0xC0) == 0x80)
-            tail++;
-
-        g_string_append_printf(out,
-            "[... %" G_GSIZE_FORMAT " earlier bytes omitted ...]\n",
-            (gsize)(tail - body));
-        g_string_append(out, tail);
-    } else {
-        g_string_append(out, body);
-    }
-    if (out->str[out->len - 1] != '\n')
-        g_string_append_c(out, '\n');
-
-    return g_string_free(out, FALSE);
+    if (output != NULL)
+        tail = lc_output_tail(output, strlen(output), LC_JOB_REPORT_MAX,
+                              &omitted);
+    return lc_job_report_text(job, tail, omitted, NULL);
 }
 
-/**
- * on_subagent_job_completed:
- * @subagent: the #LcSubagent that emitted the signal
- * @job: the finished job
- * @user_data: the #LcApp
- *
- * Delivers a finished job's output back to the channel and room it was
- * dispatched from.  Jobs dispatched without an origin (from the CLI, or
- * before 0.24.0) carry no routing metadata and are only logged.
- *
- * Routing reuses #CronFinishData and cron_send_to_channel() -- the
- * semantics are identical to a cron job's output, right down to sending
- * plain text with no HTML body.
- */
 /*
  * Provision a freshly created session.
  *
@@ -16886,21 +17137,29 @@ on_session_removed_revoke(LcSessionManager *manager,
         lc_session_mcp_revoke(self->mcp_provisioner, session_key);
 }
 
+/**
+ * on_subagent_job_completed:
+ * @subagent: the #LcSubagent that emitted the signal
+ * @job: the finished job
+ * @user_data: the #LcApp
+ *
+ * Bills a finished job, and delivers the end of its output to the channel
+ * and room it was asked for in.  One without an origin (from the CLI, or
+ * REST) is only billed and logged.
+ *
+ * Both are in files, which a worker reads (VENTURE #1178).  The report has
+ * its place among the replies of its conversation from now on, so jobs are
+ * reported in the order in which they ended, whichever is read first.
+ */
 static void
 on_subagent_job_completed(
     LcSubagent    *subagent,
     LcSubagentJob *job,
     gpointer       user_data
 ){
-    LcApp             *self = LC_APP(user_data);
-    CronFinishData    *data;
-    g_autofree gchar  *output = NULL;
-    g_autofree gchar  *report = NULL;
-    g_autofree gchar  *name = NULL;
-    g_autoptr(GError)  error = NULL;
-    const gchar       *origin_channel;
-
-    origin_channel = lc_subagent_job_get_origin_channel(job);
+    LcApp       *self = LC_APP(user_data);
+    const gchar *id = lc_subagent_job_get_id(job);
+    const gchar *channel = lc_subagent_job_get_origin_channel(job);
 
     if (self->audit_log != NULL) {
         g_autofree gchar *detail = NULL;
@@ -16911,87 +17170,24 @@ on_subagent_job_completed(
                                  lc_subagent_job_get_exit_code(job),
                                  lc_subagent_job_get_command(job));
         lc_audit_log_record(self->audit_log, "subagent_completed",
-                            origin_channel,
+                            channel,
                             lc_subagent_job_get_origin_room(job),
                             NULL,
                             lc_subagent_job_get_session_key(job),
                             detail);
     }
 
-    /*
-     * Bill the job before anything can return early.  A job dispatched
-     * through REST has no origin channel and bails out below, but it
-     * spent exactly the same tokens as one dispatched from chat.
-     *
-     * Shell dispatches write no sidecar and read back FALSE, which is
-     * correct -- they run a command, not a model.
-     */
-    {
-        g_autofree gchar *usage_provider = NULL;
-        g_autofree gchar *usage_model = NULL;
-        gint64 in_tokens  = 0;
-        gint64 out_tokens = 0;
-
-        if (lc_subagent_read_job_usage_full(subagent,
-                                            lc_subagent_job_get_id(job),
-                                            &usage_provider,
-                                            &usage_model,
-                                            &in_tokens,
-                                            &out_tokens))
-        {
-            g_autofree gchar *asked_model = lc_subagent_dup_job_asked_model(
-                subagent, lc_subagent_job_get_id(job));
-
-            lc_app_record_usage(self,
-                                lc_subagent_job_get_session_key(job),
-                                origin_channel,
-                                lc_subagent_job_get_origin_room(job),
-                                usage_provider,
-                                usage_model,
-                                asked_model,
-                                in_tokens,
-                                out_tokens,
-                                /* The sidecar carries tokens and no
-                                 * cost, so this one is still estimated
-                                 * from the price table. */
-                                -1, NULL, -1, NULL);
-        }
-    }
-
-    if (origin_channel == NULL) {
+    if (channel == NULL) {
         g_info("Subagent job %s finished with no origin channel; "
-               "result retained for !subagent result",
-               lc_subagent_job_get_id(job));
-        return;
+               "result retained for !subagent result", id);
+    } else if (lc_channel_manager_get_channel(self->channel_manager,
+                                              channel) == NULL) {
+        g_warning("Subagent job %s: output channel '%s' not found", id,
+                  channel);
+        channel = NULL;
     }
 
-    output = lc_subagent_result(subagent,
-                                lc_subagent_job_get_id(job),
-                                &error);
-    if (output == NULL) {
-        g_warning("Subagent job %s: cannot read output: %s",
-                  lc_subagent_job_get_id(job),
-                  error != NULL ? error->message : "unknown error");
-    }
-
-    report = lc_app_subagent_report_text(job, output);
-    name   = g_strdup_printf("subagent:%s", lc_subagent_job_get_id(job));
-
-    /* In the conversation that asked for the job, and its replies' order */
-    data = cron_finish_data_new(
-        self,
-        LC_POD_ORIGIN_SUBAGENT,
-        g_strdup(lc_subagent_job_get_session_key(job) != NULL
-                     ? lc_subagent_job_get_session_key(job) : name),
-        name,
-        origin_channel,
-        lc_subagent_job_get_origin_room(job),
-        lc_subagent_job_get_origin_thread(job),
-        FALSE
-    );
-
-    cron_send_to_channel(data, report);
-    cron_finish_data_free(data);
+    job_read_start(self, subagent, job, channel);
 }
 
 /*
@@ -17207,21 +17403,13 @@ on_cron_job_triggered(
     data->counted = TRUE;
 
     if (kind == LC_CRON_PAYLOAD_SHELL_COMMAND) {
-        /*
-         * Execute shell command asynchronously via /bin/sh -c.
-         * stdout and stderr are piped so we can log the output.
-         */
         const gchar *argv[] = { "/bin/sh", "-c", NULL, NULL };
 
-        /* Forked on a worker, not on the loop's minute tick (#596). */
+        /* Started (#596) and read on a thread of its own, up to a limit:
+         * nobody knows what a job writes. */
         argv[2] = payload;
-        lc_spawn_communicate_utf8_async(
-            NULL,
-            G_SUBPROCESS_FLAGS_STDOUT_PIPE | G_SUBPROCESS_FLAGS_STDERR_MERGE,
-            argv, NULL,
-            on_cron_shell_finish,
-            on_cron_shell_spawn_failed,
-            data);
+        lc_spawn_capture_async(data->key, argv, LC_JOB_OUTPUT_MAX,
+                               on_cron_shell_finish, data);
 
     } else if (kind == LC_CRON_PAYLOAD_REPORT) {
         /*
@@ -17286,18 +17474,9 @@ on_cron_job_triggered(
 
         lc_inbound_message_free(msg);
     } else if (kind == LC_CRON_PAYLOAD_THREAD_DUMP) {
-        /* Try gdb for all-thread dump; fall back to backtrace()
-         * if gdb is unavailable or fails. */
         g_info("Cron '%s': capturing thread dump", name);
-        if (!try_spawn_gdb_thread_dump(on_cron_thread_dump_gdb_finish,
-                                       on_cron_thread_dump_spawn_failed,
-                                       data)) {
-            g_autofree gchar *dump = NULL;
-
-            dump = capture_thread_dump();
-            cron_send_to_channel(data, dump);
-            cron_finish_data_free(data);
-        }
+        spawn_gdb_thread_dump(data->key, on_cron_thread_dump_gdb_finish,
+                              data);
     } else {
         cron_finish_data_free(data);
     }
@@ -17305,7 +17484,7 @@ on_cron_job_triggered(
 
 /**
  * on_cron_shell_finish:
- * @source: the #GSubprocess
+ * @source: %NULL
  * @result: the async result
  * @user_data: a #CronFinishData (owned, must be freed)
  *
@@ -17318,102 +17497,49 @@ on_cron_shell_finish(
     GAsyncResult *result,
     gpointer      user_data
 ){
-    GSubprocess    *proc = G_SUBPROCESS(source);
-    CronFinishData *data = (CronFinishData *)user_data;
-    g_autofree gchar *stdout_buf = NULL;
-    GError       *error = NULL;
+    CronFinishData           *data = (CronFinishData *)user_data;
+    g_autoptr(LcSpawnOutput)  output = NULL;
+    g_autoptr(GError)         error = NULL;
+    const gchar              *text;
 
-    g_subprocess_communicate_utf8_finish(proc, result,
-                                         &stdout_buf, NULL, &error);
-    if (error != NULL) {
-        g_warning("Cron '%s': command communication failed: %s",
-                  data->name, error->message);
-        g_error_free(error);
-    } else if (g_subprocess_get_successful(proc)) {
-        if (stdout_buf != NULL && stdout_buf[0] != '\0') {
-            g_info("Cron '%s' output: %s", data->name, g_strstrip(stdout_buf));
+    (void)source;
 
-            /* Suppress HEARTBEAT_OK responses when configured */
-            if (data->suppress_heartbeat_ok &&
-                g_str_has_prefix(g_strstrip(stdout_buf),
-                                 HEARTBEAT_OK_PREFIX))
-            {
-                g_info("Cron '%s': HEARTBEAT_OK -- nothing to report",
-                       data->name);
-            } else {
-                cron_send_to_channel(data, g_strstrip(stdout_buf));
-            }
-        } else {
-            g_info("Cron '%s': completed successfully", data->name);
-        }
-    } else {
+    output = lc_spawn_capture_finish(result, &error);
+    text = output != NULL ? g_strstrip(output->text) : "";
+    if (output == NULL) {
+        g_warning("Cron '%s': command failed: %s", data->name,
+                  error->message);
+    } else if (!output->successful) {
         g_warning("Cron '%s': command exited with non-zero status", data->name);
-        if (stdout_buf != NULL && stdout_buf[0] != '\0')
-            g_warning("Cron '%s' output: %s", data->name,
-                      g_strstrip(stdout_buf));
+        if (text[0] != '\0')
+            g_warning("Cron '%s' output: %s", data->name, text);
+    } else if (text[0] == '\0') {
+        g_info("Cron '%s': completed successfully", data->name);
+    } else if (data->suppress_heartbeat_ok &&
+               g_str_has_prefix(text, HEARTBEAT_OK_PREFIX)) {
+        g_info("Cron '%s': HEARTBEAT_OK -- nothing to report", data->name);
+    } else {
+        g_autofree gchar *noted = output->cut ? output_note_cut(text) : NULL;
+
+        g_info("Cron '%s' output: %s", data->name, text);
+        cron_send_to_channel(data, noted != NULL ? noted : text);
     }
 
     cron_finish_data_free(data);
 }
 
-/**
- * on_cron_thread_dump_gdb_finish:
- * @source: the gdb #GSubprocess
- * @result: the async result
- * @user_data: a #CronFinishData (owned, must be freed)
- *
- * Completion callback for gdb-based thread dump from a cron job.
- * Falls back to backtrace() if gdb failed.
- */
+/* on_cron_thread_dump_gdb_finish: @user_data is a #CronFinishData, owned. */
 static void
 on_cron_thread_dump_gdb_finish(
     GObject      *source,
     GAsyncResult *result,
     gpointer      user_data
 ){
-    GSubprocess    *proc = G_SUBPROCESS(source);
-    CronFinishData *data = (CronFinishData *)user_data;
-    g_autofree gchar *stdout_buf = NULL;
-    GError           *error = NULL;
+    CronFinishData   *data = (CronFinishData *)user_data;
+    g_autofree gchar *dump = thread_dump_finish(result);
 
-    /* Re-restrict ptrace now that gdb has detached */
-    LC_SET_PTRACER(0);
-
-    g_subprocess_communicate_utf8_finish(proc, result,
-                                         &stdout_buf, NULL, &error);
-
-    if (error != NULL) {
-        g_autofree gchar *dump = NULL;
-
-        g_warning("Cron '%s': gdb failed: %s, using backtrace() fallback",
-                  data->name, error->message);
-        g_error_free(error);
-        dump = capture_thread_dump();
-        cron_send_to_channel(data, dump);
-
-    } else if (!g_subprocess_get_successful(proc)) {
-        g_autofree gchar *dump = NULL;
-
-        g_warning("Cron '%s': gdb exited non-zero, using backtrace() fallback",
-                  data->name);
-        dump = capture_thread_dump();
-        cron_send_to_channel(data, dump);
-
-    } else if (stdout_buf != NULL && stdout_buf[0] != '\0') {
-        g_autofree gchar *formatted = NULL;
-
-        formatted = g_strdup_printf(
-            "**Thread dump** (gdb, PID %d)\n\n```\n%s\n```",
-            (int)getpid(), g_strstrip(stdout_buf));
-        cron_send_to_channel(data, formatted);
-
-    } else {
-        g_autofree gchar *dump = NULL;
-
-        dump = capture_thread_dump();
-        cron_send_to_channel(data, dump);
-    }
-
+    (void)source;
+    cron_send_to_channel(data, dump);
     cron_finish_data_free(data);
 }
 
@@ -17585,7 +17711,7 @@ webhook_send_to_channel(
                 msg = lc_outbound_message_new(
                     channel_id, room, NULL, body, NULL, NULL);
                 reply_send_job(app, LC_POD_ORIGIN_WEBHOOK, data->key,
-                               data->answered_by, msg);
+                               data->answered_by, FALSE, msg);
             }
         }
 
@@ -17596,7 +17722,7 @@ webhook_send_to_channel(
                 msg = lc_outbound_message_new(
                     channel_id, NULL, user, body, NULL, NULL);
                 reply_send_job(app, LC_POD_ORIGIN_WEBHOOK, data->key,
-                               data->answered_by, msg);
+                               data->answered_by, FALSE, msg);
             }
         }
     }
@@ -18710,18 +18836,6 @@ on_upgrade_build_spawn_failed(
 }
 
 static void
-on_cron_shell_spawn_failed(
-    const GError *error,
-    gpointer      user_data
-){
-    CronFinishData *data = (CronFinishData *)user_data;
-
-    g_warning("Cron '%s': failed to spawn command: %s",
-              data->name, error->message);
-    cron_finish_data_free(data);
-}
-
-static void
 on_webhook_shell_spawn_failed(
     const GError *error,
     gpointer      user_data
@@ -18731,21 +18845,6 @@ on_webhook_shell_spawn_failed(
     g_warning("Webhook '%s': failed to spawn: %s",
               data->name, error->message);
     webhook_finish_data_free(data);
-}
-
-static void
-on_cron_thread_dump_spawn_failed(
-    const GError *error,
-    gpointer      user_data
-){
-    CronFinishData   *data = (CronFinishData *)user_data;
-    g_autofree gchar *dump = NULL;
-
-    g_warning("thread_dump: gdb spawn failed: %s", error->message);
-    LC_SET_PTRACER(0);
-    dump = capture_thread_dump();
-    cron_send_to_channel(data, dump);
-    cron_finish_data_free(data);
 }
 
 /*

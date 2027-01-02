@@ -336,7 +336,7 @@ Accessor pattern: =lc_config_get_<section>_<field>()=. Channel and plugin config
 
 Job execution (wired in LcApp):
 
-- *Shell commands*: Executed via =GSubprocess= with =/bin/sh -c=
+- *Shell commands*: Executed via =GSubprocess= with =/bin/sh -c=, and read up to a limit, each on a thread of its own (=lc_spawn_capture_async()= in =util/lc-spawn.h=)
 - *AI prompts*: Routed through sessions keyed as ="cron::job_name"=
 
 *** Agent Identity (=src/agent/=)
@@ -393,9 +393,13 @@ spawn_detached_worker()  ──►  bash -c "( cd <workspace>; <cmd> ); ... > <i
                                         │
                                         ▼
                     completion sweep → "job-completed" signal
-                          LcApp posts the report to the origin room
+                          LcJobWork, on a worker, reads the usage file
+                            and the end of <id>.out, and renders it
                           LcApp records the usage in token_usage
+                          LcApp posts the report to the origin room
 #+end_example
+
+The signal's handler reads nothing (since 0.56.0, VENTURE #1178).  It puts an empty message in the conversation's queue of held replies, the one in which replies wait for their podomation rules, and starts an =LcJobWork= (=src/core/lc-job-work.c=), which gets a copy of the job and nothing of =LcApp=.  Its callback bills the job and fills in the message, and =jobs_go_on()= begins the rules of every message whose text is complete and that has none before it, in its session or for its room, that is not.  So the order is that of the signals, whichever file is read first.  Cron jobs, webhooks and commands go the same way, with a worker only for a text of more than 8 KiB: below that cmark takes less than 2 ms, at 30 MB seconds.  A stop waits for the workers, for 2 seconds at the most, because their callbacks do not run any more.
 
 The worker is a separate *process* deliberately: an in-process ai-glib client would run inside the daemon and die with it, giving up the restart-survival the file-sentinel design exists for.  It is located next to the running daemon (not found on =PATH=) so a daemon started from =build/debug= spawns its own worker rather than an installed one.
 

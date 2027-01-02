@@ -976,6 +976,15 @@ lc_outbound_message_set_body(
 }
 
 void
+lc_outbound_message_take_html(LcOutboundMessage *msg, gchar *html)
+{
+    g_return_if_fail(msg != NULL);
+
+    g_free(msg->html_body);
+    msg->html_body = html;
+}
+
+void
 lc_outbound_message_clear_segments(LcOutboundMessage *msg)
 {
     g_return_if_fail(msg != NULL);

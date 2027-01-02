@@ -5,11 +5,14 @@
  * See lc-spawn.h.
  */
 
-#define _GNU_SOURCE  /* memfd_create(), F_ADD_SEALS */
+#define _GNU_SOURCE  /* memfd_create(), F_ADD_SEALS, splice() */
 #include "lc-spawn.h"
+#include "lc-output.h"
 
 #include <errno.h>
 #include <fcntl.h>
+#include <gio/gunixinputstream.h>
+#include <poll.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <unistd.h>
@@ -207,6 +210,178 @@ lc_spawn_communicate_utf8_async(
 	g_task_set_task_data(task, job, spawn_job_free);
 	g_task_run_in_thread(task, spawn_thread);
 	g_object_unref(task);
+}
+
+/* ── A child's output, up to a limit (VENTURE #1178) ─────────────── */
+
+typedef struct {
+	gchar  *what;
+	gchar **argv;
+	gsize   max_bytes;
+} CaptureJob;
+
+static void
+capture_job_free(gpointer data)
+{
+	CaptureJob *job = data;
+
+	g_free(job->what);
+	g_strfreev(job->argv);
+	g_free(job);
+}
+
+void
+lc_spawn_output_free(LcSpawnOutput *self)
+{
+	if (self == NULL)
+		return;
+
+	g_free(self->text);
+	g_free(self);
+}
+
+/*
+ * The output of the child until it closes it: the first bytes into @kept,
+ * the rest from the pipe to @nowhere, which copies nothing out of the
+ * kernel.  @fd does not block, as GSubprocess made it.
+ */
+static gboolean
+capture_read(
+	const CaptureJob  *job,
+	gint               fd,
+	gint               nowhere,
+	GString           *kept,
+	gboolean          *cut,
+	GError           **error
+){
+	struct pollfd ready = { fd, POLLIN, 0 };
+	gchar chunk[4096];
+
+	for (;;) {
+		gsize  room = job->max_bytes - kept->len;
+		gssize n;
+
+		if (room > 0)
+			n = read(fd, chunk, MIN(room, sizeof chunk));
+		else
+			n = splice(fd, NULL, nowhere, NULL, 1 << 20, 0);
+
+		if (n == 0)
+			return TRUE;
+		if (n > 0 && room > 0) {
+			g_string_append_len(kept, chunk, n);
+		} else if (n > 0 && !*cut) {
+			*cut = TRUE;
+			g_message("%s: it wrote more than %" G_GSIZE_FORMAT
+			          " bytes; the rest is not read", job->what,
+			          job->max_bytes);
+		} else if (n < 0 && errno == EAGAIN) {
+			(void)poll(&ready, 1, -1);
+		} else if (n < 0 && errno != EINTR) {
+			gint saved = errno;
+
+			g_set_error(error, G_IO_ERROR,
+			            g_io_error_from_errno(saved),
+			            "reading its output: %s",
+			            g_strerror(saved));
+			return FALSE;
+		}
+	}
+}
+
+static LcSpawnOutput *
+capture_run(const CaptureJob *job, GError **error)
+{
+	g_autoptr(GSubprocess) proc = NULL;
+	g_autoptr(GString) kept = NULL;
+	LcSpawnOutput *output;
+	gboolean cut = FALSE;
+	gboolean read_all;
+	gint nowhere;
+
+	proc = g_subprocess_newv((const gchar * const *)job->argv,
+	                         G_SUBPROCESS_FLAGS_STDOUT_PIPE |
+	                         G_SUBPROCESS_FLAGS_STDERR_MERGE, error);
+	if (proc == NULL)
+		return NULL;
+
+	kept = g_string_new(NULL);
+	nowhere = open("/dev/null", O_WRONLY | O_CLOEXEC);
+	read_all = capture_read(job, g_unix_input_stream_get_fd(
+		G_UNIX_INPUT_STREAM(g_subprocess_get_stdout_pipe(proc))),
+		nowhere, kept, &cut, error);
+	if (nowhere >= 0)
+		close(nowhere);
+	if (!read_all || !g_subprocess_wait(proc, NULL, error))
+		return NULL;
+
+	output = g_new0(LcSpawnOutput, 1);
+	output->text = lc_output_head(kept->str, kept->len, job->max_bytes,
+	                              &cut);
+	output->cut = cut;
+	output->successful = g_subprocess_get_successful(proc);
+	return output;
+}
+
+static gpointer
+capture_thread(gpointer data)
+{
+	g_autoptr(GTask) task = data;
+	LcSpawnOutput *output;
+	GError *error = NULL;
+	gint stall;
+
+	stall = g_atomic_int_get(&stall_ms);
+	if (stall > 0)
+		g_usleep((gulong)stall * 1000);
+
+	output = capture_run(g_task_get_task_data(task), &error);
+	if (output == NULL)
+		g_task_return_error(task, error);
+	else
+		g_task_return_pointer(task, output,
+		                      (GDestroyNotify)lc_spawn_output_free);
+	return NULL;
+}
+
+void
+lc_spawn_capture_async(
+	const gchar         *what,
+	const gchar * const *argv,
+	gsize                max_bytes,
+	GAsyncReadyCallback  callback,
+	gpointer             user_data
+){
+	CaptureJob *job;
+	GTask      *task;
+	GThread    *thread;
+	GError     *error = NULL;
+
+	g_return_if_fail(what != NULL && argv != NULL && argv[0] != NULL);
+
+	job = g_new0(CaptureJob, 1);
+	job->what      = g_strdup(what);
+	job->argv      = g_strdupv((gchar **)argv);
+	job->max_bytes = max_bytes;
+
+	task = g_task_new(NULL, NULL, callback, user_data);
+	g_task_set_source_tag(task, lc_spawn_capture_async);
+	g_task_set_task_data(task, job, capture_job_free);
+
+	/* The thread has the task from here */
+	thread = g_thread_try_new("lc-capture", capture_thread, task, &error);
+	if (thread == NULL) {
+		g_task_return_error(task, error);
+		g_object_unref(task);
+		return;
+	}
+	g_thread_unref(thread);
+}
+
+LcSpawnOutput *
+lc_spawn_capture_finish(GAsyncResult *result, GError **error)
+{
+	return g_task_propagate_pointer(G_TASK(result), error);
 }
 
 GSubprocessLauncher *

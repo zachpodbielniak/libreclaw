@@ -32,6 +32,8 @@
 #include "util/lc-guarded-file.h"
 #include "util/lc-source.h"
 #include "agent/lc-subagent.h"
+#include "agent/lc-subagent-private.h"
+#include "util/lc-output.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -212,6 +214,7 @@ struct _LcSubagent {
     GHashTable   *announced;   /* job id -> NULL, already signalled;
                                 * the sweep's alone, never a worker's */
     gboolean      reap_in_flight;
+    guint         reap_held;   /* lc_subagent_hold_reap() */
 };
 
 enum {
@@ -1468,6 +1471,83 @@ lc_subagent_result(LcSubagent   *self,
     return contents;
 }
 
+/*
+ * The bytes of @fd that a report is made of: its last LC_JOB_REPORT_MAX, or
+ * the first of what has no length.  The length is that of when it was
+ * opened, so a job that left something behind that goes on writing does not
+ * keep us here.
+ */
+static gboolean
+read_end(gint fd, gchar *data, gsize *length, guint64 *before)
+{
+    struct stat st;
+    gboolean    file;
+    gsize       want = LC_JOB_REPORT_MAX;
+
+    if (fstat(fd, &st) != 0)
+        return FALSE;
+    file    = S_ISREG(st.st_mode);
+    *before = 0;
+    *length = 0;
+    if (file && (guint64)st.st_size > want)
+        *before = (guint64)st.st_size - want;
+    else if (file)
+        want = (gsize)st.st_size;
+
+    while (*length < want) {
+        gssize n = file
+            ? pread(fd, data + *length, want - *length,
+                    (off_t)(*before + *length))
+            : read(fd, data + *length, want - *length);
+
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n < 0)
+            return FALSE;
+        if (n == 0)
+            break;
+        *length += (gsize)n;
+    }
+    return TRUE;
+}
+
+gchar *
+lc_subagent_read_tail(LcSubagent   *self,
+                      const gchar  *job_id,
+                      guint64      *omitted,
+                      GError      **error)
+{
+    g_autofree gchar *out_path = NULL;
+    g_autofree gchar *data = NULL;
+    gsize length = 0;
+    gint saved;
+    gint fd;
+
+    g_return_val_if_fail(LC_IS_SUBAGENT(self), NULL);
+    g_return_val_if_fail(omitted != NULL, NULL);
+
+    *omitted = 0;
+    if (!job_id_is_valid(job_id)) {
+        g_set_error(error, LC_SUBAGENT_ERROR, LC_SUBAGENT_ERROR_INVALID_ARG,
+                    "job_id is missing or malformed (expected a job UUID)");
+        return NULL;
+    }
+
+    out_path = job_out_path(self, job_id);
+    data = g_malloc(LC_JOB_REPORT_MAX);
+    fd = lc_guarded_open(out_path, O_RDONLY, 0);
+    if (fd < 0 || !read_end(fd, data, &length, omitted)) {
+        saved = errno;
+        g_set_error(error, LC_SUBAGENT_ERROR, LC_SUBAGENT_ERROR_IO,
+                    "Cannot read %s: %s", out_path, g_strerror(saved));
+        if (fd >= 0)
+            close(fd);
+        return NULL;
+    }
+    close(fd);
+    return lc_output_tail(data, length, LC_JOB_REPORT_MAX, omitted);
+}
+
 gboolean
 lc_subagent_exit_code(LcSubagent  *self,
                       const gchar *job_id,
@@ -1824,6 +1904,30 @@ lc_subagent_read_job_usage_full(LcSubagent   *self,
                                 gint64       *out_input_tokens,
                                 gint64       *out_output_tokens)
 {
+    return lc_subagent_read_job_usage_all(self, job_id, out_provider,
+                                          out_model, NULL, out_input_tokens,
+                                          out_output_tokens);
+}
+
+/* A member of @obj as a new string, or NULL when it says nothing. */
+static gchar *
+dup_member(JsonObject *obj, const gchar *name)
+{
+    const gchar *value = json_object_get_string_member_with_default(
+        obj, name, NULL);
+
+    return value != NULL && value[0] != '\0' ? g_strdup(value) : NULL;
+}
+
+gboolean
+lc_subagent_read_job_usage_all(LcSubagent   *self,
+                               const gchar  *job_id,
+                               gchar       **out_provider,
+                               gchar       **out_model,
+                               gchar       **out_asked_model,
+                               gint64       *out_input_tokens,
+                               gint64       *out_output_tokens)
+{
     g_autofree gchar *path = NULL;
     g_autoptr(JsonParser) parser = json_parser_new();
     JsonObject *obj;
@@ -1838,6 +1942,8 @@ lc_subagent_read_job_usage_full(LcSubagent   *self,
         *out_provider = NULL;
     if (out_model != NULL)
         *out_model = NULL;
+    if (out_asked_model != NULL)
+        *out_asked_model = NULL;
     *out_input_tokens  = 0;
     *out_output_tokens = 0;
 
@@ -1869,25 +1975,13 @@ lc_subagent_read_job_usage_full(LcSubagent   *self,
     *out_output_tokens =
         json_object_get_int_member_with_default(obj, "output_tokens", 0);
 
-    if (out_model != NULL) {
-        const gchar *model;
-
-        model = json_object_get_string_member_with_default(obj, "model",
-                                                           NULL);
-        if (model != NULL && model[0] != '\0')
-            *out_model = g_strdup(model);
-    }
-
+    if (out_model != NULL)
+        *out_model = dup_member(obj, "model");
+    if (out_asked_model != NULL)
+        *out_asked_model = dup_member(obj, "asked_model");
     /* Absent from sidecars written before 0.30.0: NULL, not a guess. */
-    if (out_provider != NULL) {
-        const gchar *provider;
-
-        provider = json_object_get_string_member_with_default(obj,
-                                                              "provider",
-                                                              NULL);
-        if (provider != NULL && provider[0] != '\0')
-            *out_provider = g_strdup(provider);
-    }
+    if (out_provider != NULL)
+        *out_provider = dup_member(obj, "provider");
 
     return TRUE;
 }
@@ -2060,10 +2154,12 @@ sweep(LcSubagent *self)
     }
 
     /* Reap only after announcing, so a handler that reads the job's
-     * output is guaranteed the files still exist.  A configured TTL of
-     * 0 disables the automatic sweep entirely -- see
+     * output is guaranteed the files still exist; one that reads it on a
+     * worker holds the reap until it has, and the next sweep does it.  A
+     * configured TTL of 0 disables the automatic sweep entirely -- see
      * lc_subagent_reap_expired(). */
-    if (!self->reap_in_flight && self->job_ttl_seconds > 0) {
+    if (!self->reap_in_flight && self->reap_held == 0 &&
+        self->job_ttl_seconds > 0) {
         self->reap_in_flight = TRUE;
         lc_subagent_reap_async(self, self->job_ttl_seconds, NULL,
                                on_sweep_reap_finish, NULL);
@@ -2117,6 +2213,23 @@ on_jobs_dir_changed(GFileMonitor      *monitor,
         return;
 
     self->sweep_idle_id = lc_idle_add(on_sweep_idle, self);
+}
+
+void
+lc_subagent_hold_reap(LcSubagent *self)
+{
+    g_return_if_fail(LC_IS_SUBAGENT(self));
+
+    self->reap_held++;
+}
+
+void
+lc_subagent_release_reap(LcSubagent *self)
+{
+    g_return_if_fail(LC_IS_SUBAGENT(self));
+    g_return_if_fail(self->reap_held > 0);
+
+    self->reap_held--;
 }
 
 gboolean

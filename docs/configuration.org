@@ -785,6 +785,12 @@ The trade is that raw shell output is no longer preformatted, so
 markdown-active characters in it are interpreted.  cmark omits raw HTML,
 so a job printing markup still cannot inject into the room.
 
+*How much of it (Since 0.56.0, VENTURE #1178).*  The report has the /last/ 6000 bytes of the output, because a failing job says why at its end, and no more than that is read, however large the file is or goes on growing. A longer one begins with "[... N earlier bytes omitted; =libreclaw subagent result ID= has the whole ...]": that command, on the agent's machine, prints all of it until =job_ttl_seconds= is over. =!subagent result= in a room shows the same 6000 bytes as the report. A file that cannot be read is said to be, instead of "(no output)".
+
+*When it is read.*  On a worker, after the job was announced. The report has its place in the conversation from that moment: reports and replies leave in the order in which their jobs and turns ended, and other rooms do not wait. An output that is not read within 10 seconds, as from a disk that does not answer, is reported without it, so the replies behind it go on. The files are not reaped while they are read.
+
+*What it spent.*  A job is billed once, from its =.usage.json=, also one that was asked for in no channel and one whose report is not sent: dropped by =!stop=, blocked by a rule or for a channel that is not there. When libreclaw stops in between, it waits up to 2 seconds for what is being read, then bills it and sends its report. Only if the usage file itself cannot be read in that time, or the process is killed between the announcement and the reading, is a job missing from the usage: the first is logged, and a job is never billed twice. A job that ends after the stop has begun is announced, billed and reported by the next start.
+
 *Where jobs run (Since 0.25.5).*  Jobs run in =agent.workspace=.  Before
 0.25.5 they inherited libreclaw's own cwd --- under systemd that is
 =WorkingDirectory=, i.e. the source tree --- so no job ever saw the
@@ -1922,6 +1928,22 @@ Cron: job 'nightly' will never run: 'Smarch' is not a month field, in '0 3 1 Sma
 | =output.thread=         | string  | no          | ---               | Target thread ID within the room. Optional.                                                                                                                                   |
 
 Jobs with missing required fields, conflicting or invalid scheduling config, or duplicate names are skipped with a warning.
+
+*** What a job may write
+:PROPERTIES:
+:CUSTOM_ID: job-output
+:END:
+
+(Since 0.56.0, VENTURE #1178; before, all of it was read into memory and sent, whatever its size.)
+
+- /The first 32 KiB/ of what a =shell_command= or a =thread_dump= writes, stdout and stderr together, are read and sent. A Matrix event holds 64 KiB, and a text is in it twice, as it is and as HTML: this is one event, or two to three in an encrypted room.
+- A longer output is cut between two characters, and the message ends with "[... cut here: no more than 32 KiB of an output is read, and the rest is not kept ...]". A job whose whole output matters writes it to a file and says where.
+- The command is /not/ stopped when it writes more. The rest is thrown away unread, and the command goes on to its end. Its exit status counts as before: what a failed command wrote is logged and not sent.
+- A command that writes without end is never done. It costs little memory, the log says once that it wrote more than is read, and =max_concurrent= keeps the next run from starting beside it.
+- Bytes that are no UTF-8 are replaced by U+FFFD. Before, an output with one such byte was not sent at all.
+- The answer to an =ai_prompt= and a =report= have no such limit.
+
+The output is read on a thread of the job's own and a text over 8 KiB is made into HTML on a worker, so neither holds up the agent. Messages for one room leave in the order in which the jobs ended, also when a short one is ready before a long one; those for other rooms do not wait.
 
 *** Cron Job Examples
 **** Interval mode
