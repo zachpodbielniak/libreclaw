@@ -25,12 +25,14 @@
 /*
  * Dispatches one session may have on their way, for its messages and for
  * its replies, and those of all sessions together.  The engine has 64 for
- * everybody; what is left is for the host's own.  Some of ours are never to
- * be had by whoever writes to the agent, in one room or in many, or that
- * would keep it from answering.
+ * everybody, and what PLACES_ALL leaves is for the host's own.  Neither kind
+ * can have all of ours: whoever writes to the agent, in one room or in many,
+ * would keep it from answering, and slow rules on its replies would keep it
+ * from listening.
  */
 static const guint session_places[] = { 3, 1 };
-static const guint all_places[]     = { 40, 48 };
+static const guint kind_places[]    = { 40, 24 };
+#define PLACES_ALL      (48)
 
 /* Messages that wait for a place, of one session and of all.  A reply is
  * never refused: there is one for each turn, and it is an answer already. */
@@ -796,15 +798,15 @@ static gboolean
 request_may_start(LcPodFilter *self)
 {
 	LcPodFilters *set = self->set;
-	guint others = set->places[self->kind];
+	guint same = set->places[self->kind];
+	guint all = set->places[LC_POD_FILTER_INBOUND] +
+		set->places[LC_POD_FILTER_OUTBOUND];
 	guint taken;
 	GList *l;
 
-	/* A reply has to fit beside the messages, and these beside each other. */
-	if (self->kind == LC_POD_FILTER_OUTBOUND)
-		others += set->places[LC_POD_FILTER_INBOUND];
 	if (set->on_stack > 0 ||
-	    (others > 0 && others + self->n_sources > all_places[self->kind]))
+	    (same > 0 && same + self->n_sources > kind_places[self->kind]) ||
+	    (all > 0 && all + self->n_sources > PLACES_ALL))
 		return FALSE;
 
 	for (l = set->waiting.head; l != NULL && l->data != self; l = l->next)

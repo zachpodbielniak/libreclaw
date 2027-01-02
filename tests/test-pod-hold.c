@@ -2364,6 +2364,82 @@ test_places_of_all(void)
 	fx_clear(&fx);
 }
 
+/* A reply of @session that says @text, as begin(). */
+static gboolean
+begin_reply(
+	LcPodomation *pod,
+	const gchar  *session,
+	const gchar  *text,
+	LcPodFilter **request,
+	Told         *told
+){
+	g_autoptr(LcOutboundMessage) reply = lc_outbound_message_new(
+		"c", "r", NULL, text, NULL, NULL);
+	g_autofree gchar *body = NULL;
+
+	memset(told, 0, sizeof *told);
+	if (lc_podomation_filter_begin_outbound(pod, LC_POD_ORIGIN_MESSAGE,
+			reply, session, "m", request, &told->verdict, &body,
+			on_told, told))
+		told->told = TRUE;
+	return told->told;
+}
+
+/*
+ * Slow rules on messages and on replies, from a session each, whichever
+ * comes first: 48 places for both, some of them for each kind, and nobody is
+ * refused by the engine for want of one.
+ */
+static void
+test_places_of_both(gconstpointer data)
+{
+	gboolean replies_first = GPOINTER_TO_INT(data);
+	Fx fx = { 0 };
+	g_autoptr(PodEngine) engine = pod_engine_new();
+	g_autoptr(LcPodomation) pod = NULL;
+	LcPodFilter *request = NULL;
+	Told told[120];
+	guint n = 0;
+	guint half;
+	guint i;
+
+	fx_init(&fx, NULL, "");
+	pod = own_pod(&fx, engine, WAITS
+	              "lc->on_response => park->hold(\"reply\");\n");
+	for (half = 0; half < 2; half++) {
+		for (i = 0; i < 60; i++) {
+			g_autofree gchar *name = g_strdup_printf("s%u", i);
+
+			if ((half == 0) == replies_first)
+				g_assert_false(begin_reply(pod, name, "slow",
+				                           &request, &told[n++]));
+			else
+				g_assert_false(begin(pod, name, "hold", &request,
+				                     &told[n++]));
+		}
+	}
+	g_assert_cmpuint(waiting("reply"), ==, replies_first ? 24 : 8);
+	g_assert_cmpuint(waiting("hold"), ==, replies_first ? 24 : 40);
+
+	/* Every one gets its answer, and each place goes to the next. */
+	for (i = 0; i < n; i++) {
+		while (g_main_context_iteration(NULL, FALSE))
+			;
+		g_assert_cmpuint(parked->len, <=, 48);
+		g_assert_cmpuint(waiting("reply"), <=, 24);
+		answer("", TRUE);
+	}
+	for (i = 0; i < n; i++) {
+		PUMP_UNTIL(told[i].told);
+		g_assert_cmpint(told[i].verdict, ==, LC_POD_FILTER_PASS);
+	}
+
+	lc_podomation_stop(pod);
+	g_clear_object(&pod);
+	pod_engine_stop(engine);
+	fx_clear(&fx);
+}
+
 /* Cancelled: nobody is told, and an answer that comes then does nothing. */
 static void
 test_cancel(void)
@@ -3870,6 +3946,10 @@ main(int argc, char *argv[])
 	g_test_add_func("/pod-hold/stop/daemon", test_daemon_cancel);
 #ifndef HOLD_BASE
 	g_test_add_func("/pod-hold/places/all", test_places_of_all);
+	g_test_add_data_func("/pod-hold/places/both/replies-first",
+	                     GINT_TO_POINTER(TRUE), test_places_of_both);
+	g_test_add_data_func("/pod-hold/places/both/messages-first",
+	                     GINT_TO_POINTER(FALSE), test_places_of_both);
 	g_test_add_func("/pod-hold/dead-rule/session", test_slow_session);
 	g_test_add_func("/pod-hold/dead-rule/all", test_dead_rule);
 	g_test_add_func("/pod-hold/dead-rule/late-start",
