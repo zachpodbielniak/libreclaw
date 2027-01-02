@@ -199,7 +199,7 @@ A modified inbound message keeps the sender's trust, attachments and session fie
 
 *A message waits for its rules* (since 0.54.0). Before, a rule that waited for an answer, or ran while the engine was busy with another, gave its verdict after the message had gone through. What holds now is in [[#message-rules][Messages that wait for their rules]].
 
-Only the reply as a whole is filtered. Text a channel has already streamed while the turn ran is not taken back, and command answers, cron output and error notices do not pass through =on_response=.
+Only the reply as a whole is filtered. Text a channel has already streamed while the turn ran is not taken back, and command answers, cron output and error notices do not pass through =on_response=. What else no rule sees is in [[#unseen][What no rule sees]].
 
 Other limits:
 
@@ -236,25 +236,32 @@ podomation:
 | the deadline passed                                              | held back             | goes on              |
 | the engine was stopped or reloaded meanwhile                     | held back             | goes on              |
 | the engine does not run, or a host's reload has removed the rules | held back             | goes on              |
-| too many of the conversation's messages wait already             | held back             | goes on              |
+| too many of the conversation's messages wait to be asked about   | held back             | goes on              |
+| too many wait behind one whose rules are not done                | held back             | held back            |
+
+Rules that did not start for a mistake in them count only if they could hold one on a message: their text names =lc_event=, or has an =include=. Another agent's mistake does not silence it.
 
 A =modify_message= that was recorded before that is kept with =pass=: a redaction is not undone because a later rule was slow.
 
-The room is told of a message that was held back, in its thread: "Your message was not processed: its filter did not finish." At most once a minute for each room; the next one gives the number that was left out. In the place of a reply goes "The reply was not sent: its filter did not finish." Neither says what the message was, which rule it was or what went wrong, no rule sees them, and =on_message_delivered= is not raised for them. The log says why, at most once a minute. A message or reply that a rule blocked is dropped without a word, as before.
+The room is told of a message that was held back, in its thread: "Your message was not processed: its filter did not finish." In the place of a reply goes "The reply was not sent: its filter did not finish." Each at most once a minute for each room; the next one gives the number that was left out. Neither says what the message was, which rule it was or what went wrong, no rule sees them, and =on_message_delivered= is not raised for them. The log says why, at most once a minute. A message or reply that a rule blocked is dropped without a word, as before; the reason a rule gives is logged at debug level only, since it may be the message's text.
 
 A mistake in =message_rules= is refused: the agent does not start, and a hot reload keeps the configuration it has. A change counts from the next message on.
 
 **** Time
 The deadline runs from the moment the message comes, also while it waits for others of its conversation to be asked about.
 
-After three deadlines in a row nobody waits for a slow rule for a minute, or a far end that is gone would cost every message its 30 seconds. A message whose rules end by themselves still passes or is blocked in that time; one whose rule would wait is given up at once. Then one message is waited for again, and its answer ends the pause. This is counted for the agent as a whole.
+After three deadlines in a row nobody waits for a slow rule for a minute, or a far end that is gone would cost every message its 30 seconds. A message whose rules end by themselves still passes or is blocked in that time; one whose rule would wait is given up at once. Then one message is waited for again, and its answer ends the pause.
+
+This is counted for each conversation, so a person whose messages keep a rule busy for too long only loses their own. It is so for the whole agent when the deadlines came from at least three conversations, with no answer for anybody in between. Deadlines of waits that overlapped count as one, and one counts only if the rule had the whole time: not when the message had first to wait for its place, unless nobody in the conversation had an answer for that long. After a pause for everybody a message of a conversation that did not bring it about is tried first, and only such a one can prolong it. Messages and replies are counted apart.
 
 On a host's engine whose =handler_timeout_seconds= is not 0 (cmacs), every handler is waited for inside the engine. Messages that come meanwhile are queued and not put on top of that. A deadline that passes there counts, but takes effect when the handler ends or reaches the engine's own timeout.
 
 **** Order
 Rules start in the order in which messages come. Messages of one conversation go on strictly in that order: one that had nothing to wait for waits behind one that has. Replies do the same, and so does the line that says why a turn failed. Conversations do not wait for each other.
 
-Of one conversation three messages are asked about at a time, and its reply besides, so that whoever writes to a room cannot keep the agent from answering. Each pod with a rule on the event takes one of these places. Thirty-two more messages wait, and one past that is not filtered. All conversations together have 48 of the engine's 64 places.
+Of one conversation three messages are asked about at a time, and its reply besides. Each pod with a rule on the event takes one of these places. All conversations together have 48 of the engine's 64 places, and messages no more than 40 of them, so that whoever writes to one room or to many cannot keep the agent from answering. One of a conversation that has none on its way goes first.
+
+Thirty-two more messages of a conversation wait for a place, and 192 in all; one past that is not filtered. A reply is never refused for that: it waits, up to its deadline. Messages that were refused or blocked are not kept. Of those that have passed and wait behind one whose rules are not done, a conversation has 64 at most, and all receive queues 16 MiB of text; one past that is held back whatever =on_unfiltered= says, since it could only go on by overtaking the others.
 
 =!stop= is never held. It gives up the conversation's held messages, those behind them and its held replies, and answers "Stopped.". So does =chat.cancel= from clawtilla for one message. Other commands are not held either, and so overtake a held message: after =!close_session= it lands in the new conversation.
 
@@ -267,9 +274,25 @@ When the agent is stopped, held messages are dropped; the log says how many. The
 - Block on a positive match: =where event->body =~ "..."=. With =!~= a field that is not there, or a name you mistyped, decides the other way.
 - Not inside =try=: a failure that is caught counts as if the rule had run, and the message passes. libreclaw warns about such a rule when it starts. It looks at =podomation.dsl= and =config.pods=, not into an =include=, a function that is called inside a =try=, or a host's own rules. The =on_failure= of a =retry= catches failures too.
 - Not behind =modify_message= or another step that may end its pipe (=... | lc_event->block_message()=): the steps after that do not run, and the event still counts as having run. Behind a handler that gives the answer, such as an =http= call, it is in its place.
+- Not where a sender can make it fail for everybody: a rule that fails on some texts, five of them in a row, turns its pod off for a minute, and every message it is on is not filtered for that long. A rule of the same pod that succeeds on each message keeps it on. (Both this and the =try= above are to change in podomation.)
 - In a pod of its own, so that no other rule's failures turn it off or keep it from running, and above anything that may =break= or =return= at the top of the program.
 - Take a rule for a pod that does not exist as a mistake: it can never run, and every message it may have been on is not filtered. podomation warns about it when the first such message comes.
 
+**** What no rule sees
+:PROPERTIES:
+:CUSTOM_ID: unseen
+:END:
+The rules see the fields in the tables above and nothing else. These reach the model, or a room, past them:
+
+- The transcript of a voice message: it is made after =on_message=, which sees the message as it came.
+- The sender's display name, which the sender chooses, and a message's attachments: that there are any, their names and what is in them.
+- What =pre_receive= hooks prepend is seen; what =post_receive= hooks and skills do is not.
+- What cron jobs, webhooks, the heartbeat, AI commands and subagents are asked and what they answer. So with the API's inject endpoint and the dashboard.
+- Command answers, and the first line of the error when a turn fails.
+
+Do not rely on a rule for these. Who may write to the agent at all is the channel's allow list to say.
+
+**** Fields and calls from C
 Every field in the tables above is always there for =on_message= and =on_response=, as an empty string when there is nothing to say. =thread_id= is in both, and =origin= is always empty.
 
 Nobody who calls =lc_podomation_filter_inbound()= or =_outbound()= in C can wait: a rule that does is given up there, and =on_unfiltered= decides. libreclaw itself does not call them any more.

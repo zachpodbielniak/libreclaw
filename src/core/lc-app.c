@@ -144,7 +144,9 @@ typedef struct {
     gboolean          running;       /* hooks on a worker */
     gboolean          ready;         /* hooks done, or none to run */
     gboolean          filtering;     /* its podomation rules are not done */
-    gboolean          dropped;       /* goes no further */
+    gboolean          dropped;       /* goes no further, once its hooks are
+                                      * done */
+    gsize             size;          /* of its text, in receive_size */
     gboolean          starting;      /* receive_filter() is on the stack with
                                       * it, and frees it when it is @gone */
     gboolean          gone;
@@ -433,9 +435,11 @@ struct _LcApp {
     gchar           **guarded_roots;       /* app_guard_agent_dirs() */
     LcGuardianManager *guardian_manager;   /* nullable: guardian middleware */
     LcPodomation     *podomation;         /* nullable: podomation integration */
-    GHashTable       *filter_notices;     /* "channel\nroom" -> FilterNotice */
+    gsize             receive_size;       /* text in the receive queues */
+    GHashTable       *filter_notices;     /* what, where -> FilterNotice */
     GHashTable       *held_replies;       /* session key -> GQueue of HeldReply */
-    gboolean          rules_gone;         /* podomation ran, and was stopped */
+    gboolean          rules_gone;         /* a reply had rules, and podomation
+                                           * was stopped */
     LcCostBudget     *cost_budget;        /* nullable: cost tracking */
     LcModelPriceTable *price_table;      /* nullable: token -> USD pricing */
     LcProviderHealth *provider_health;    /* nullable: provider health tracking */
@@ -4327,7 +4331,8 @@ app_stop_end(LcApp *self, gboolean turns_ended)
                   "stop", APP_STOP_MS);
 
     if (self->podomation != NULL) {
-        self->rules_gone = lc_podomation_is_running(self->podomation);
+        self->rules_gone = lc_podomation_filter_needed(
+            self->podomation, LC_POD_FILTER_OUTBOUND);
         lc_podomation_stop(self->podomation);
         g_clear_object(&self->podomation);
     }
@@ -6351,8 +6356,10 @@ lc_app_run(LcApp *self)
                     g_ptr_array_index(endpoints, ei));
         }
 
-        g_signal_connect(webhook, "request-received",
-                         G_CALLBACK(on_webhook_request_received), self);
+        /* The manager may outlive the app (#1144) */
+        g_signal_connect_object(webhook, "request-received",
+                                G_CALLBACK(on_webhook_request_received),
+                                self, 0);
 
         lc_channel_manager_register(self->channel_manager,
                                     LC_CHANNEL(webhook));
@@ -9929,6 +9936,10 @@ process_msg_after_stt(SttCtx *ctx, gchar *transcript)
 static void
 post_recv_ctx_free(PostRecvCtx *ctx)
 {
+    g_autoptr(LcApp) app = g_weak_ref_get(&ctx->app);
+
+    if (app != NULL)
+        app->receive_size -= ctx->size;
     if (ctx->filter != NULL)
         lc_pod_filter_cancel(g_steal_pointer(&ctx->filter), NULL, NULL);
     g_weak_ref_clear(&ctx->app);
@@ -10186,6 +10197,7 @@ receive_push(
 ){
     PostRecvCtx *ctx = g_slice_new0(PostRecvCtx);
     GQueue      *queue = g_hash_table_lookup(self->post_receive_queues, key);
+    const gchar *body = lc_inbound_message_get_body(msg);
 
     g_weak_ref_init(&ctx->app, self);
     ctx->channel      = g_object_ref(channel);
@@ -10193,6 +10205,8 @@ receive_push(
     ctx->filtered_msg = filtered_msg;
     ctx->key          = g_strdup(key);
     ctx->pre          = pre;
+    ctx->size         = body != NULL ? strlen(body) : 0;
+    self->receive_size += ctx->size;
 
     if (queue == NULL) {
         queue = g_queue_new();
@@ -10247,26 +10261,42 @@ receive_enqueue(
 
 #define FILTER_NOTICE_US (60 * G_USEC_PER_SEC)
 
+/* Messages of one session from the first whose rules wait on, and the text
+ * of all that wait in the receive queues, before no more is taken. */
+#define RECEIVE_HELD_MAX (64)
+#define RECEIVE_SIZE_MAX (16 * 1024 * 1024)
+
 /*
- * Tells @msg's room that it was not processed, at most once a minute, and
- * then how many more there were.  Fixed words: not the message's, nor what
- * rule it was or what went wrong.  Sent unreported, so that no rule on
- * on_message_delivered answers it, and marked as a failure, so that it is
- * not taken for the answer.
+ * tell_unfiltered:
+ * @channel: (nullable): where @room_id is
+ * @text: what is said, a sentence of ours
+ * @failure: the mark it gets, so that it is not taken for the answer
+ *
+ * Tells a room that a message or a reply was not filtered, each at most once
+ * a minute, and then how many more there were.  Never the message's words,
+ * nor what rule it was or what went wrong.  Sent unreported, so that no rule
+ * on on_message_delivered answers it.
  */
 static void
-receive_tell_unfiltered(
-    LcApp                  *self,
-    LcChannel              *channel,
-    const LcInboundMessage *msg
+tell_unfiltered(
+    LcApp       *self,
+    LcChannel   *channel,
+    const gchar *channel_id,
+    const gchar *room_id,
+    const gchar *user_id,
+    const gchar *thread_id,
+    const gchar *text,
+    const gchar *failure
 ){
-    g_autofree gchar *room = g_strconcat(
-        lc_inbound_message_get_channel_id(msg), "\n",
-        lc_inbound_message_get_room_id(msg), NULL);
+    g_autofree gchar *room = g_strconcat(failure, "\n",
+        channel_id != NULL ? channel_id : "", "\n", room_id, NULL);
     g_autoptr(LcOutboundMessage) notice = NULL;
-    g_autofree gchar *text = NULL;
+    g_autofree gchar *counted = NULL;
     FilterNotice *last;
     gint64 now = g_get_monotonic_time();
+
+    if (channel == NULL)
+        return;
 
     if (self->filter_notices == NULL)
         self->filter_notices = g_hash_table_new_full(
@@ -10294,22 +10324,31 @@ receive_tell_unfiltered(
                             last);
     }
 
-    text = last->left_out > 0
-        ? g_strdup_printf("Your message was not processed: its filter did "
-                          "not finish. So it was with %u before it.",
-                          last->left_out)
-        : g_strdup("Your message was not processed: its filter did not "
-                   "finish.");
+    if (last->left_out > 0)
+        counted = g_strdup_printf("%s So it was with %u before it.", text,
+                                  last->left_out);
     last->at = now;
     last->left_out = 0;
 
-    notice = lc_outbound_message_new(
-        lc_inbound_message_get_channel_id(msg),
-        lc_inbound_message_get_room_id(msg), NULL, text, NULL,
-        lc_inbound_message_get_thread_id(msg));
-    lc_outbound_message_set_failure(notice,
-                                    "the message's filter did not finish");
+    notice = lc_outbound_message_new(channel_id, room_id, user_id,
+                                     counted != NULL ? counted : text, NULL,
+                                     thread_id);
+    lc_outbound_message_set_failure(notice, failure);
     lc_channel_send_message_unreported(channel, notice);
+}
+
+static void
+receive_tell_unfiltered(
+    LcApp                  *self,
+    LcChannel              *channel,
+    const LcInboundMessage *msg
+){
+    tell_unfiltered(self, channel, lc_inbound_message_get_channel_id(msg),
+                    lc_inbound_message_get_room_id(msg), NULL,
+                    lc_inbound_message_get_thread_id(msg),
+                    "Your message was not processed: its filter did not "
+                    "finish.",
+                    "the message's filter did not finish");
 }
 
 /* The rules are done with @ctx, which is in its queue: on to its hooks, or
@@ -10325,6 +10364,7 @@ receive_filtered(
 
     if (self->stopping || verdict != LC_POD_FILTER_PASS) {
         g_autofree gchar *key = g_strdup(ctx->key);
+        GQueue *queue = g_hash_table_lookup(self->post_receive_queues, key);
 
         if (self->stopping)
             g_message("Dropping message from '%s': the app is stopping",
@@ -10333,8 +10373,9 @@ receive_filtered(
             receive_tell_unfiltered(self, ctx->channel, ctx->filtered_msg);
         else
             g_info("Message dropped by podomation filter");
-        ctx->dropped = TRUE;
-        ctx->ready = TRUE;
+        /* It has no order to keep: not behind one that waits for long. */
+        g_queue_remove(queue, ctx);
+        post_recv_ctx_free(ctx);
         post_receive_drain(self, key);
         return;
     }
@@ -10363,6 +10404,28 @@ on_receive_filtered(
     ctx->filter = NULL;
     g_return_if_fail(self != NULL);
     receive_filtered(self, ctx, verdict, body);
+}
+
+/*
+ * Whether there is no more room behind a message of the session whose rules
+ * wait.  The scheduler refuses what has to wait for a place, but not what
+ * has passed and waits for its turn, and a flood would be kept in memory
+ * for as long as the first rule takes.
+ */
+static gboolean
+receive_is_full(LcApp *self, const gchar *key)
+{
+    GQueue *queue = g_hash_table_lookup(self->post_receive_queues, key);
+    gboolean held = FALSE;
+    guint n = 0;
+    GList *l;
+
+    for (l = queue != NULL ? queue->head : NULL; l != NULL; l = l->next) {
+        held = held || ((PostRecvCtx *)l->data)->filtering;
+        n += held;
+    }
+    return held && (n >= RECEIVE_HELD_MAX ||
+                    self->receive_size >= RECEIVE_SIZE_MAX);
 }
 
 /*
@@ -10400,6 +10463,13 @@ receive_filter(
         /* On its way down: there is nowhere to wait, and no turn to have. */
         g_message("Dropping message from '%s': the app is stopping",
                   lc_inbound_message_get_sender_id(filtered_msg));
+        lc_inbound_message_free(filtered_msg);
+        return;
+    }
+    if (receive_is_full(self, key)) {
+        /* Whatever on_unfiltered says: letting it by would be to overtake
+         * those before it. */
+        receive_tell_unfiltered(self, channel, filtered_msg);
         lc_inbound_message_free(filtered_msg);
         return;
     }
@@ -14515,29 +14585,19 @@ reply_is_held(LcApp *app, const gchar *session_key)
            g_hash_table_contains(app->held_replies, session_key);
 }
 
-/*
- * Sends a text of ours in the place of @held's reply: no rule sees it, none
- * can answer that it was delivered, and it is no answer.
- */
+/* A text of ours in the place of @held's reply. */
 static void
 reply_tell_unfiltered(LcApp *app, HeldReply *held)
 {
-    LcChannel *channel = lc_channel_manager_get_channel(app->channel_manager,
-        lc_outbound_message_get_channel_id(held->outbound));
-    g_autoptr(LcOutboundMessage) text = NULL;
+    const gchar *id = lc_outbound_message_get_channel_id(held->outbound);
 
-    if (channel == NULL)
-        return;
-
-    text = lc_outbound_message_new(
-        lc_outbound_message_get_channel_id(held->outbound),
-        lc_outbound_message_get_target_room(held->outbound),
-        lc_outbound_message_get_target_user(held->outbound),
-        REPLY_UNFILTERED_TEXT, NULL,
-        lc_outbound_message_get_thread_id(held->outbound));
-    lc_outbound_message_set_failure(text,
-                                    "the reply's filter did not finish");
-    lc_channel_send_message_unreported(channel, text);
+    tell_unfiltered(app,
+                    lc_channel_manager_get_channel(app->channel_manager, id),
+                    id, lc_outbound_message_get_target_room(held->outbound),
+                    lc_outbound_message_get_target_user(held->outbound),
+                    lc_outbound_message_get_thread_id(held->outbound),
+                    REPLY_UNFILTERED_TEXT,
+                    "the reply's filter did not finish");
 }
 
 /* The last steps of a resumed turn's reply, which goes out as it is. */
@@ -17738,6 +17798,26 @@ on_cron_thread_dump_spawn_failed(
     dump = capture_thread_dump();
     cron_send_to_channel(data, dump);
     cron_finish_data_free(data);
+}
+
+/*
+ * lc_app_test_count_received:
+ *
+ * See lc-app-private.h.
+ */
+guint
+lc_app_test_count_received(LcApp *self)
+{
+    GHashTableIter iter;
+    gpointer value;
+    guint n = 0;
+
+    g_return_val_if_fail(LC_IS_APP(self), 0);
+
+    g_hash_table_iter_init(&iter, self->post_receive_queues);
+    while (g_hash_table_iter_next(&iter, NULL, &value))
+        n += g_queue_get_length(value);
+    return n;
 }
 
 /*

@@ -19,6 +19,7 @@
 #include "podomation/lc-podomation-private.h"
 #endif
 
+#include <gio/gunixsocketaddress.h>
 #include <glib/gstdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -92,6 +93,7 @@ struct _TestPark {
 typedef struct {
 	gchar      *text;
 	PodPending *pending;
+	gint64      since;
 } Parked;
 
 static GPtrArray *parked;      /* Parked*: not answered yet, oldest first */
@@ -153,6 +155,7 @@ park_handle_event(
 	one = g_new0(Parked, 1);
 	one->text = g_strdup(text);
 	one->pending = pod_pending_ref(pending);
+	one->since = g_get_monotonic_time();
 	g_ptr_array_add(parked, one);
 	if (pod_pending_wait(pending, result, &error))
 		return TRUE;
@@ -373,6 +376,9 @@ typedef struct {
 	TestSink  *sink;
 } Fx;
 
+static gchar   *more_channels;   /* of the configuration, or NULL */
+static gboolean no_pod;          /* without the pod made from lc_event */
+
 /*
  * @settings: lines for podomation.message_rules, or NULL
  * @rules: the DSL; a line for each
@@ -401,16 +407,19 @@ write_config(
 		"channels:\n"
 		"  sink:\n"
 		"    track_messages: \"true\"\n"
+		"%s"
 		"podomation:\n"
 		"  enabled: \"true\"\n"
 		"%s%s"
 		"  dsl: |\n"
-		"    pod lc = lc_event->new();\n"
+		"    %s\n"
 		"    %s\n"
 		"%s",
 		fx->dir, fx->dir,
+		more_channels != NULL ? more_channels : "",
 		settings != NULL ? "  message_rules:\n" : "",
-		settings != NULL ? settings : "", dsl,
+		settings != NULL ? settings : "",
+		no_pod ? "" : "pod lc = lc_event->new();", dsl,
 		extra != NULL ? extra : "");
 
 	g_assert_true(g_file_set_contents(fx->config_path, config, -1, NULL));
@@ -475,7 +484,8 @@ fx_init_ex(
 	nested = 0;
 	deepest = 0;
 
-	fx->dir = g_dir_make_tmp("lc-hold-XXXXXX", NULL);
+	if (fx->dir == NULL)
+		fx->dir = g_dir_make_tmp("lc-hold-XXXXXX", NULL);
 	fx->config_path = g_build_filename(fx->dir, "config.yaml", NULL);
 	path = g_build_filename(fx->dir, "claude", NULL);
 	script = g_strdup_printf(
@@ -484,12 +494,13 @@ fx_init_ex(
 		"word=$(printf '%%s' \"$prompt\" | grep -o 'w-[a-z0-9-]*' "
 		"| tail -1)\n"
 		"echo \"$word\" >> '%s/turns'\n"
+		"while [ -e '%s/busy' ]; do sleep 0.05; done\n"
 		"case \"$word\" in w-error*) echo broken >&2; exit 1 ;; esac\n"
 		"printf '{\"type\":\"result\",\"subtype\":\"success\","
 		"\"is_error\":false,\"stop_reason\":\"end_turn\","
 		"\"result\":\"re %%s\",\"session_id\":\"sid\","
 		"\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}\\n' "
-		"\"$word\"\n", fx->dir);
+		"\"$word\"\n", fx->dir, fx->dir);
 	g_assert_true(g_file_set_contents(path, script, -1, NULL));
 	g_assert_cmpint(g_chmod(path, 0700), ==, 0);
 	g_setenv("CLAUDE_CODE_PATH", path, TRUE);
@@ -1148,6 +1159,167 @@ test_host_reload(void)
 	fx_clear(&fx);
 }
 
+/* ── chat.cancel ─────────────────────────────────────────────────── */
+
+/* A daemon at the other end of the clawtilla channel: what it is sent. */
+typedef struct {
+	GSocketService   *service;
+	GIOStream        *peer;
+	GDataInputStream *input;
+	GCancellable     *cancellable;
+	GString          *got;
+} Daemon;
+
+static void daemon_read(Daemon *daemon);
+
+static void
+on_daemon_line(GObject *source, GAsyncResult *result, gpointer user_data)
+{
+	Daemon *daemon = user_data;
+	g_autofree gchar *line = g_data_input_stream_read_line_finish(
+		G_DATA_INPUT_STREAM(source), result, NULL, NULL);
+
+	if (line == NULL)
+		return;
+	g_string_append_printf(daemon->got, "%s\n", line);
+	daemon_read(daemon);
+}
+
+static void
+daemon_read(Daemon *daemon)
+{
+	g_data_input_stream_read_line_async(daemon->input, G_PRIORITY_DEFAULT,
+		daemon->cancellable, on_daemon_line, daemon);
+}
+
+static gboolean
+on_daemon_peer(
+	GSocketService    *service,
+	GSocketConnection *connection,
+	GObject           *source,
+	gpointer           user_data
+){
+	Daemon *daemon = user_data;
+
+	(void)service;
+	(void)source;
+	daemon->peer = g_object_ref(G_IO_STREAM(connection));
+	daemon->input = g_data_input_stream_new(
+		g_io_stream_get_input_stream(daemon->peer));
+	daemon_read(daemon);
+	return TRUE;
+}
+
+static void
+daemon_send(Daemon *daemon, const gchar *kind, const gchar *id,
+            const gchar *more)
+{
+	g_autofree gchar *line = g_strdup_printf(
+		"{\"v\":1,\"kind\":\"%s\",\"payload\":{\"room_id\":\"desk\","
+		"\"sender\":\"user\",\"message_id\":\"%s\"%s}}\n", kind, id, more);
+
+	g_assert_true(g_output_stream_write_all(
+		g_io_stream_get_output_stream(daemon->peer), line, strlen(line),
+		NULL, NULL, NULL));
+}
+
+/* Asks to cancel @id and returns what the answer is. */
+static gchar *
+daemon_cancel(Daemon *daemon, const gchar *id)
+{
+	const gchar *answered;
+	gchar *outcome;
+
+	g_string_truncate(daemon->got, 0);
+	daemon_send(daemon, "chat.cancel", id, "");
+	PUMP_UNTIL(strstr(daemon->got->str, "chat.cancelled") != NULL);
+	answered = strstr(daemon->got->str, "\"outcome\":\"");
+	g_assert_nonnull(answered);
+	outcome = g_strdup(answered + strlen("\"outcome\":\""));
+	*strchr(outcome, '"') = '\0';
+	return outcome;
+}
+
+static guint
+daemon_count(Daemon *daemon, const gchar *kind)
+{
+	g_autofree gchar *name = g_strdup_printf("\"kind\":\"%s\"", kind);
+	const gchar *p = daemon->got->str;
+	guint n = 0;
+
+	for (; (p = strstr(p, name)) != NULL; p++)
+		n++;
+	return n;
+}
+
+/* One message that waits for its rules, one behind it, and a reply that
+ * waits for its own. */
+static void
+test_daemon_cancel(void)
+{
+	Fx fx = { 0 };
+	Daemon daemon = { 0 };
+	g_autoptr(GSocketAddress) address = NULL;
+	g_autofree gchar *path = NULL;
+	g_autofree gchar *outcome = NULL;
+
+	fx.dir = g_dir_make_tmp("lc-hold-XXXXXX", NULL);
+	path = g_build_filename(fx.dir, "agents.sock", NULL);
+	address = g_unix_socket_address_new(path);
+	daemon.got = g_string_new(NULL);
+	daemon.cancellable = g_cancellable_new();
+	daemon.service = g_socket_service_new();
+	g_assert_true(g_socket_listener_add_address(
+		G_SOCKET_LISTENER(daemon.service), address, G_SOCKET_TYPE_STREAM,
+		G_SOCKET_PROTOCOL_DEFAULT, NULL, NULL, NULL));
+	g_signal_connect(daemon.service, "incoming",
+	                 G_CALLBACK(on_daemon_peer), &daemon);
+	g_socket_service_start(daemon.service);
+
+	more_channels = g_strdup_printf("  clawtilla:\n"
+		"    enabled: true\n"
+		"    socket: %s\n"
+		"    agent_id: chief\n"
+		"    track_messages: \"true\"\n", path);
+	fx_init(&fx, NULL, HOLD_IN ";\n"
+	        "lc->on_response => park->hold(\"reply\");\n");
+	PUMP_UNTIL(daemon_count(&daemon, "control.hello") == 1);
+
+	daemon_send(&daemon, "chat.message_in", "m-1", ",\"body\":\"w-hold\"");
+	daemon_send(&daemon, "chat.message_in", "m-2", ",\"body\":\"w-two\"");
+	PUMP_UNTIL(waiting("w-hold") == 1);
+	outcome = daemon_cancel(&daemon, "m-9");
+	g_assert_cmpstr(outcome, ==, "absent");
+	g_free(outcome);
+	outcome = daemon_cancel(&daemon, "m-1");
+	g_assert_cmpstr(outcome, ==, "dropped");
+	g_free(outcome);
+	g_assert_cmpuint(cancelled, ==, 1);
+
+	/* What was behind it goes on, and then waits as a reply. */
+	PUMP_UNTIL(waiting("reply") == 1);
+	assert_turns(&fx, "w-two ");
+	g_assert_cmpuint(rows(&fx), ==, 1);
+	outcome = daemon_cancel(&daemon, "m-2");
+	g_assert_cmpstr(outcome, ==, "cancelled");
+	g_assert_cmpuint(cancelled, ==, 2);
+	g_assert_cmpuint(rows(&fx), ==, 0);
+	pump_for(200);
+	g_assert_cmpuint(daemon_count(&daemon, "chat.message_out"), ==, 0);
+	assert_turns(&fx, "w-two ");
+
+	g_cancellable_cancel(daemon.cancellable);
+	g_socket_service_stop(daemon.service);
+	g_clear_pointer(&more_channels, g_free);
+	fx_clear(&fx);
+	pump_for(20);
+	g_clear_object(&daemon.service);
+	g_clear_object(&daemon.input);
+	g_clear_object(&daemon.peer);
+	g_clear_object(&daemon.cancellable);
+	g_string_free(daemon.got, TRUE);
+}
+
 /* ── Settings ────────────────────────────────────────────────────── */
 
 static void
@@ -1236,20 +1408,40 @@ test_hot_reload(void)
 	fx_clear(&fx);
 }
 
-/* Rules with a mistake in them do not run: that is no reason to pass. */
+/*
+ * Rules with a mistake in them do not run: that is no reason to pass.  But
+ * it is none to fall silent either, where none of them can be on a message.
+ */
 static void
-test_rules_that_do_not_start(gconstpointer data)
+test_rules_that_do_not_start(void)
 {
-	gboolean pass = GPOINTER_TO_INT(data);
-	Fx fx = { 0 };
+	static const struct {
+		const gchar *settings;
+		const gchar *rules;
+		gboolean     no_pod;
+		gboolean     goes;
+	} cases[] = {
+		{ NULL,   "lc->on_message => nobody->here(;\n", FALSE, FALSE },
+		{ PASSES, "lc->on_message => nobody->here(;\n", FALSE, TRUE },
+		{ NULL,   "include \"/nowhere/rules.pod\";\n)\n", TRUE, FALSE },
+		{ NULL,   "pod t = timer->new(;\n", TRUE, TRUE },
+		{ NULL,   "t->on_tick => nobody->here(;\n", TRUE, TRUE },
+	};
+	guint i;
 
-	fx_init(&fx, pass ? PASSES : NULL,
-	        "lc->on_message => nobody->here(;\n");
-	say(&fx, "r", "w-a");
-	PUMP_UNTIL(fx.sink->sent->len == 1);
-	g_assert_cmpstr(sent(&fx, 0), ==,
-	                pass ? "r|th|re w-a" : "r|th|" NOTICE);
-	fx_clear(&fx);
+	for (i = 0; i < G_N_ELEMENTS(cases); i++) {
+		Fx fx = { 0 };
+
+		g_test_message("%s", cases[i].rules);
+		no_pod = cases[i].no_pod;
+		fx_init(&fx, cases[i].settings, cases[i].rules);
+		say(&fx, "r", "w-a");
+		PUMP_UNTIL(fx.sink->sent->len == 1);
+		g_assert_cmpstr(sent(&fx, 0), ==, cases[i].goes
+			? "r|th|re w-a" : "r|th|" NOTICE);
+		fx_clear(&fx);
+		no_pod = FALSE;
+	}
 }
 
 /* ── Audio ───────────────────────────────────────────────────────── */
@@ -1397,6 +1589,152 @@ test_places(void)
 	fx_clear(&fx);
 }
 
+/* ── A flood from one person, and from many ──────────────────────── */
+
+static gint64 latency;       /* of the far end that on_healthy() plays */
+
+/* Answers each rule that waits @latency after it began. */
+static gboolean
+on_healthy(gpointer user_data)
+{
+	gint64 now = g_get_monotonic_time();
+	guint i;
+
+	(void)user_data;
+	for (i = 0; i < parked->len; i++) {
+		Parked *one = g_ptr_array_index(parked, i);
+
+		if (now - one->since < latency)
+			continue;
+		pod_pending_complete(g_steal_pointer(&one->pending), NULL, NULL);
+		g_ptr_array_remove_index(parked, i--);
+	}
+	return G_SOURCE_CONTINUE;
+}
+
+/*
+ * Twenty-four messages of one person, with a rule that answers in a fifth of
+ * the deadline: the last of them run out of it in the queue.  Every other
+ * room that writes after that is answered.
+ */
+static void
+test_burst(void)
+{
+	Fx fx = { 0 };
+	guint timer;
+	guint i;
+
+	fx_init(&fx, SHORT, HOLD_IN ";\n");
+	latency = 200 * 1000;
+	timer = g_timeout_add(5, on_healthy, NULL);
+	for (i = 0; i < 24; i++)
+		say(&fx, "attacker", "w-hold");
+	pump_for(1050);
+	g_assert_cmpuint(count_sent(&fx, "attacker|th|" NOTICE), ==, 1);
+	for (i = 0; i < 5; i++) {
+		g_autofree gchar *room = g_strdup_printf("victim%u", i);
+		g_autofree gchar *answered = g_strdup_printf(
+			"%s|th|re w-hold", room);
+
+		say(&fx, room, "w-hold");
+		PUMP_UNTIL(count_sent(&fx, room) == 1);
+		g_assert_cmpuint(count_sent(&fx, answered), ==, 1);
+	}
+	g_source_remove(timer);
+	fx_clear(&fx);
+}
+
+/* Sixteen rooms of somebody's, full to the brim, and a reply elsewhere. */
+static void
+test_reply_has_room(void)
+{
+	Fx fx = { 0 };
+	g_autofree gchar *path = NULL;
+	guint room;
+	guint i;
+
+	fx_init(&fx, NULL, HOLD_IN ";\n"
+	        "lc->on_response => park->hold(\"reply\");\n");
+	path = g_build_filename(fx.dir, "busy", NULL);
+	g_assert_true(g_file_set_contents(path, "", -1, NULL));
+	say(&fx, "victim", "w-victim");
+	for (room = 0; room < 16; room++) {
+		g_autofree gchar *name = g_strdup_printf("made-up-%u", room);
+
+		for (i = 0; i < 19; i++)
+			say(&fx, name, "w-hold");
+	}
+	g_assert_cmpuint(waiting("w-hold"), ==, 40);
+	g_assert_cmpint(g_unlink(path), ==, 0);
+	PUMP_UNTIL(waiting("reply") == 1);
+	answer("reply", TRUE);
+	PUMP_UNTIL(count_sent(&fx, "victim|th|re w-victim") == 1);
+	g_assert_cmpuint(count_sent(&fx, UNSENT), ==, 0);
+	fx_clear(&fx);
+}
+
+/*
+ * What is kept behind one message whose rules wait: three that are asked
+ * about and 32 that wait to be, and of those with nothing to wait for 64 in
+ * all.  What was refused is gone.
+ */
+static void
+test_flood_is_not_kept(gconstpointer data)
+{
+	gboolean quick = GPOINTER_TO_INT(data);
+	Fx fx = { 0 };
+	guint i;
+
+	fx_init(&fx, PASSES, HOLD_IN ";\n"
+	        "lc->on_message where event->body =~ \"bad\"\n"
+	        "    => lc_event->block_message(\"no\");\n");
+	if (!quick)
+		write_config(&fx, NULL, HOLD_IN ";\n", NULL);
+	g_assert_true(lc_config_reload(lc_app_get_config(fx.app), NULL));
+	say(&fx, "r", "w-hold");
+	for (i = 0; i < 500; i++) {
+		say(&fx, "r", "w-bad");
+		say(&fx, "r", quick ? "w-quick" : "w-hold");
+	}
+	pump_for(100);
+#ifndef HOLD_BASE
+	g_assert_cmpuint(lc_app_test_count_received(fx.app), ==,
+	                 quick ? 64 : 35);
+#endif
+	g_assert_cmpuint(count_sent(&fx, NOTICE), ==, 1);
+	g_assert_cmpuint(parked->len, ==, quick ? 1 : 3);
+
+	/* Another room is not full. */
+	say(&fx, "other", "w-other");
+	PUMP_UNTIL(count_sent(&fx, "other|th|re w-other") == 1);
+	fx_clear(&fx);
+}
+
+/* As of a message: once a minute for a room, and apart from that one. */
+static void
+test_reply_notice(void)
+{
+	Fx fx = { 0 };
+	guint i;
+
+	fx_init(&fx, NULL,
+	        "lc->on_response => park->fail();\n"
+	        "lc->on_message where event->body =~ \"bad\"\n"
+	        "    => park->fail();\n");
+	for (i = 0; i < 4; i++)
+		say(&fx, "r", "w-a");
+	say(&fx, "other", "w-a");
+	PUMP_UNTIL(fx.sink->sent->len == 2 && rows(&fx) == 0);
+	assert_turns(&fx, "w-a w-a w-a w-a w-a ");
+	g_assert_cmpuint(count_sent(&fx, "r|th|" UNSENT), ==, 2);
+	g_assert_cmpuint(count_sent(&fx, "other|th|" UNSENT), ==, 1);
+	say(&fx, "r", "w-bad");
+	PUMP_UNTIL(fx.sink->sent->len == 3);
+	g_assert_cmpstr(sent(&fx, 2), ==, "r|th|" NOTICE);
+	PUMP_UNTIL(!fx.sink->typing);
+	fx_clear(&fx);
+}
+
 #ifndef HOLD_BASE
 
 typedef struct {
@@ -1472,13 +1810,65 @@ own_pod(Fx *fx, PodEngine *engine, const gchar *rules)
 	return pod;
 }
 
+/* ── A rule whose far end is gone ────────────────────────────────── */
+
+#define WAITS "lc->on_message where event->body =~ \"hold\"\n" \
+              "    => park->hold(\"{event->body}\");\n" \
+              "lc->on_message where event->body == \"bad\"\n" \
+              "    => lc_event->block_message(\"no\");\n"
+
+/* One message of @session that nobody answers. */
+static void
+one_deadline(LcPodomation *pod, const gchar *session)
+{
+	LcPodFilter *request = NULL;
+	Told told;
+
+	g_assert_false(begin(pod, session, "hold", &request, &told));
+	PUMP_UNTIL(told.told);
+	g_assert_cmpint(told.verdict, ==, LC_POD_FILTER_UNDECIDED);
+	g_ptr_array_set_size(parked, 0);
+}
+
+/* Whether a message of @session is waited for.  It is taken back, and what
+ * waits besides is left alone. */
+static gboolean
+is_waited_for(LcPodomation *pod, const gchar *session)
+{
+	LcPodFilter *request = NULL;
+	guint before = parked->len;
+	gboolean over;
+	Told told;
+
+	over = begin(pod, session, "hold", &request, &told);
+	if (over)
+		g_assert_cmpint(told.verdict, ==, LC_POD_FILTER_UNDECIDED);
+	else
+		lc_pod_filter_cancel(request, NULL, NULL);
+	g_ptr_array_set_size(parked, before);
+	return !over;
+}
+
+/* What needs no wait is filtered as ever. */
+static void
+assert_quick_rules_work(LcPodomation *pod, const gchar *session)
+{
+	LcPodFilter *request = NULL;
+	Told told;
+
+	g_assert_true(begin(pod, session, "hello", &request, &told));
+	g_assert_cmpint(told.verdict, ==, LC_POD_FILTER_PASS);
+	g_assert_true(begin(pod, session, "bad", &request, &told));
+	g_assert_cmpint(told.verdict, ==, LC_POD_FILTER_BLOCK);
+}
+
 /*
- * After three deadlines in a row a message whose rule waits is given up at
- * once, one whose rules end by themselves passes as ever, and after the
- * pause one is waited for again.  An answer in between starts the count anew.
+ * One person's slow messages, one after the other, and one more whenever
+ * their pause is over: nobody is waited for of that session, and everybody
+ * else is as ever.
  */
 static void
-test_dead_rule(void)
+test_slow_session(void)
 {
 	Fx fx = { 0 };
 	g_autoptr(PodEngine) engine = pod_engine_new();
@@ -1488,57 +1878,223 @@ test_dead_rule(void)
 	guint i;
 
 	fx_init(&fx, NULL, "");
-	pod = own_pod(&fx, engine, HOLD_IN ";\n"
-	              "lc->on_message where event->body == \"bad\"\n"
-	              "    => lc_event->block_message(\"no\");\n");
-	lc_podomation_set_filter_times(pod, 50, 400 * 1000);
+	pod = own_pod(&fx, engine, WAITS);
+	lc_podomation_set_filter_times(pod, 50, 300 * 1000);
 
-	for (i = 0; i < 2; i++) {
-		g_assert_false(begin(pod, "s", "hold", &request, &told));
-		PUMP_UNTIL(told.told);
-		g_assert_cmpint(told.verdict, ==, LC_POD_FILTER_UNDECIDED);
-	}
-	g_ptr_array_set_size(parked, 0);
+	/* An answer in between: the count begins again. */
+	one_deadline(pod, "s");
+	one_deadline(pod, "s");
 	g_assert_false(begin(pod, "s", "hold", &request, &told));
 	answer("hold", TRUE);
 	PUMP_UNTIL(told.told);
 	g_assert_cmpint(told.verdict, ==, LC_POD_FILTER_PASS);
 
 	for (i = 0; i < 3; i++) {
-		g_assert_false(begin(pod, "s", "hold", &request, &told));
-		PUMP_UNTIL(told.told);
+		g_assert_true(is_waited_for(pod, "s"));
+		one_deadline(pod, "s");
 	}
-	/* Now it does not wait, for any session. */
-	g_assert_true(begin(pod, "t", "hold", &request, &told));
-	g_assert_cmpint(told.verdict, ==, LC_POD_FILTER_UNDECIDED);
-	g_assert_true(begin(pod, "s", "hello", &request, &told));
-	g_assert_cmpint(told.verdict, ==, LC_POD_FILTER_PASS);
-	g_assert_true(begin(pod, "s", "bad", &request, &told));
-	g_assert_cmpint(told.verdict, ==, LC_POD_FILTER_BLOCK);
+	g_assert_false(is_waited_for(pod, "s"));
+	assert_quick_rules_work(pod, "s");
+	g_assert_true(is_waited_for(pod, "t"));
 
-	pump_for(500);
-	g_ptr_array_set_size(parked, 0);
+	for (i = 0; i < 4; i++) {
+		pump_for(350);
+		one_deadline(pod, "s");
+		g_assert_false(is_waited_for(pod, "s"));
+		g_assert_true(is_waited_for(pod, "t"));
+	}
+
+	/* One that is answered after the pause, and another while it is tried */
+	pump_for(350);
+	g_assert_false(begin(pod, "s", "hold", &request, &told));
 	{
 		LcPodFilter *second = NULL;
 		Told other;
 
-		/* One is tried, and only one. */
-		g_assert_false(begin(pod, "s", "hold", &request, &told));
-		g_assert_true(begin(pod, "t", "hold-2", &second, &other));
+		g_assert_true(begin(pod, "s", "hold-2", &second, &other));
 		g_assert_cmpint(other.verdict, ==, LC_POD_FILTER_UNDECIDED);
-		answer("hold", TRUE);
-		PUMP_UNTIL(told.told);
-		g_assert_cmpint(told.verdict, ==, LC_POD_FILTER_PASS);
-		g_ptr_array_set_size(parked, 0);
-		g_assert_false(begin(pod, "t", "hold-3", &second, &other));
-		answer("hold-3", TRUE);
-		PUMP_UNTIL(other.told);
-		g_assert_cmpint(other.verdict, ==, LC_POD_FILTER_PASS);
 	}
+	answer("hold", TRUE);
+	PUMP_UNTIL(told.told);
+	g_assert_cmpint(told.verdict, ==, LC_POD_FILTER_PASS);
+	g_assert_true(is_waited_for(pod, "s"));
 
 	lc_podomation_stop(pod);
 	g_clear_object(&pod);
 	pod_engine_stop(engine);
+	fx_clear(&fx);
+}
+
+/*
+ * A far end that is gone, seen from three sessions: nobody is waited for.
+ * After the pause one message is tried, rather one of a session that did not
+ * bring it about.  One that did does not renew it; a fresh one's deadline
+ * does, and an answer ends it.
+ */
+static void
+test_dead_rule(void)
+{
+	static const gchar *const rooms[] = { "a", "b", "c" };
+	Fx fx = { 0 };
+	g_autoptr(PodEngine) engine = pod_engine_new();
+	g_autoptr(LcPodomation) pod = NULL;
+	LcPodFilter *first = NULL;
+	LcPodFilter *second = NULL;
+	Told told;
+	Told other;
+	guint i;
+
+	fx_init(&fx, NULL, "");
+	pod = own_pod(&fx, engine, WAITS);
+	lc_podomation_set_filter_times(pod, 100, 400 * 1000);
+
+	/* Three at the same time are one: the far end may have been slow once. */
+	{
+		LcPodFilter *requests[3];
+		Told three[3];
+
+		for (i = 0; i < 3; i++)
+			g_assert_false(begin(pod, rooms[i], "hold", &requests[i],
+			                     &three[i]));
+		PUMP_UNTIL(three[0].told && three[1].told && three[2].told);
+		g_ptr_array_set_size(parked, 0);
+		g_assert_true(is_waited_for(pod, "v"));
+	}
+	one_deadline(pod, "a");
+	g_assert_true(is_waited_for(pod, "v"));
+	one_deadline(pod, "b");
+
+	g_assert_false(is_waited_for(pod, "v"));
+	g_assert_false(is_waited_for(pod, "a"));
+	g_assert_false(is_waited_for(pod, "never-seen"));
+	assert_quick_rules_work(pod, "v");
+
+	/* A fresh session's deadline: for one pause more */
+	pump_for(450);
+	one_deadline(pod, "v");
+	g_assert_false(is_waited_for(pod, "w"));
+
+	/* The first to come is one that brought it about; another is tried. */
+	pump_for(450);
+	g_assert_false(begin(pod, "a", "hold-a", &first, &told));
+	g_assert_false(begin(pod, "w", "hold-w", &second, &other));
+	g_assert_false(is_waited_for(pod, "x"));
+	PUMP_UNTIL(told.told && other.told);
+	g_ptr_array_set_size(parked, 0);
+	g_assert_false(is_waited_for(pod, "x"));
+
+	/* Only one that did comes, and its deadline is nobody else's. */
+	pump_for(450);
+	one_deadline(pod, "w");
+	g_assert_true(is_waited_for(pod, "x"));
+
+	/* And an answer ends it before its time. */
+	one_deadline(pod, "b");
+	one_deadline(pod, "c");
+	g_assert_false(is_waited_for(pod, "x"));
+	pump_for(450);
+	g_assert_false(begin(pod, "x", "hold", &first, &told));
+	answer("hold", TRUE);
+	PUMP_UNTIL(told.told);
+	g_assert_cmpint(told.verdict, ==, LC_POD_FILTER_PASS);
+	g_assert_true(is_waited_for(pod, "y"));
+	g_assert_true(is_waited_for(pod, "z"));
+
+	lc_podomation_stop(pod);
+	g_clear_object(&pod);
+	pod_engine_stop(engine);
+	fx_clear(&fx);
+}
+
+/*
+ * A room that is never quiet: most of its messages begin late and have less
+ * than their time.  Its deadlines are counted all the same once nobody in it
+ * had an answer for as long as one takes.
+ */
+static void
+test_dead_rule_in_a_busy_room(void)
+{
+	Fx fx = { 0 };
+	g_autoptr(PodEngine) engine = pod_engine_new();
+	g_autoptr(LcPodomation) pod = NULL;
+	Told told[100];
+	guint i;
+
+	fx_init(&fx, NULL, "");
+	pod = own_pod(&fx, engine, WAITS);
+	lc_podomation_set_filter_times(pod, 100, 10 * G_USEC_PER_SEC);
+	for (i = 0; i < G_N_ELEMENTS(told); i++) {
+		LcPodFilter *request = NULL;
+
+		(void)begin(pod, "s", "hold", &request, &told[i]);
+		pump_for(10);
+	}
+	g_assert_false(is_waited_for(pod, "s"));
+
+	lc_podomation_stop(pod);
+	g_clear_object(&pod);
+	pod_engine_stop(engine);
+	pump_for(20);
+	fx_clear(&fx);
+}
+
+/*
+ * Forty places for messages and eight more only replies get; and one of a
+ * session that has none on its way goes before one that came earlier.
+ */
+static void
+test_places_of_all(void)
+{
+	Fx fx = { 0 };
+	g_autoptr(PodEngine) engine = pod_engine_new();
+	g_autoptr(LcPodomation) pod = NULL;
+	LcPodFilter *requests[44];
+	Told told[44];
+	guint n = 0;
+	guint i;
+
+	fx_init(&fx, NULL, "");
+	pod = own_pod(&fx, engine, WAITS
+	              "lc->on_response => park->hold(\"reply\");\n");
+
+	/* Thirteen sessions with three, and one with one */
+	for (i = 0; i < 40; i++, n++) {
+		g_autofree gchar *session = g_strdup_printf("s%u", i / 3);
+
+		g_assert_false(begin(pod, session, "hold", &requests[n],
+		                     &told[n]));
+	}
+	g_assert_cmpuint(parked->len, ==, 40);
+	g_assert_false(begin(pod, "s0", "hold-more", &requests[n], &told[n]));
+	n++;
+	g_assert_false(begin(pod, "new", "hold-new", &requests[n], &told[n]));
+	n++;
+	g_assert_cmpuint(parked->len, ==, 40);
+
+	{
+		g_autoptr(LcOutboundMessage) reply = lc_outbound_message_new(
+			"c", "r", NULL, "answer", NULL, NULL);
+		LcPodFilterVerdict verdict;
+		g_autofree gchar *body = NULL;
+
+		g_assert_false(lc_podomation_filter_begin_outbound(pod, reply,
+			"s0", "m", &requests[n], &verdict, &body, on_told,
+			&told[n]));
+		memset(&told[n], 0, sizeof told[n]);
+		g_assert_cmpuint(waiting("reply"), ==, 1);
+		n++;
+	}
+
+	/* One of s0's three ends: both may start then. */
+	answer("hold", TRUE);
+	PUMP_UNTIL(parked->len == 41);
+	g_assert_cmpuint(waiting("hold-new"), ==, 1);
+	g_assert_cmpuint(waiting("hold-more"), ==, 0);
+
+	lc_podomation_stop(pod);
+	g_clear_object(&pod);
+	pod_engine_stop(engine);
+	pump_for(50);
 	fx_clear(&fx);
 }
 
@@ -1727,15 +2283,23 @@ main(int argc, char *argv[])
 	g_test_add_func("/pod-hold/host/reload", test_host_reload);
 	g_test_add_func("/pod-hold/config/values", test_config);
 	g_test_add_func("/pod-hold/config/hot-reload", test_hot_reload);
-	g_test_add_data_func("/pod-hold/rules-do-not-start/block",
-	                     GINT_TO_POINTER(FALSE),
-	                     test_rules_that_do_not_start);
-	g_test_add_data_func("/pod-hold/rules-do-not-start/pass",
-	                     GINT_TO_POINTER(TRUE),
-	                     test_rules_that_do_not_start);
-	g_test_add_func("/pod-hold/places", test_places);
+	g_test_add_func("/pod-hold/rules-do-not-start",
+	                test_rules_that_do_not_start);
+	g_test_add_func("/pod-hold/places/session", test_places);
+	g_test_add_func("/pod-hold/places/reply", test_reply_has_room);
+	g_test_add_func("/pod-hold/flood/burst", test_burst);
+	g_test_add_data_func("/pod-hold/flood/refused", GINT_TO_POINTER(FALSE),
+	                     test_flood_is_not_kept);
+	g_test_add_data_func("/pod-hold/flood/behind", GINT_TO_POINTER(TRUE),
+	                     test_flood_is_not_kept);
+	g_test_add_func("/pod-hold/reply/notice", test_reply_notice);
+	g_test_add_func("/pod-hold/stop/daemon", test_daemon_cancel);
 #ifndef HOLD_BASE
-	g_test_add_func("/pod-hold/dead-rule", test_dead_rule);
+	g_test_add_func("/pod-hold/places/all", test_places_of_all);
+	g_test_add_func("/pod-hold/dead-rule/session", test_slow_session);
+	g_test_add_func("/pod-hold/dead-rule/all", test_dead_rule);
+	g_test_add_func("/pod-hold/dead-rule/busy-room",
+	                test_dead_rule_in_a_busy_room);
 	g_test_add_func("/pod-hold/cancel", test_cancel);
 	g_test_add_func("/pod-hold/block-while-cancelled",
 	                test_block_while_cancelled);

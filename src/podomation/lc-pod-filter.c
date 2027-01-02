@@ -24,24 +24,35 @@
 
 /*
  * Dispatches one session may have on their way, for its messages and for
- * its replies: four together, and one of those is never to be had by
- * whoever writes to the agent, or a room could keep it from answering.
+ * its replies, and those of all sessions together.  The engine has 64 for
+ * everybody; what is left is for the host's own.  Some of ours are never to
+ * be had by whoever writes to the agent, in one room or in many, or that
+ * would keep it from answering.
  */
 static const guint session_places[] = { 3, 1 };
+static const guint all_places[]     = { 40, 48 };
 
-/* The engine has 64 for everybody; what is left is for the host's own. */
-#define PLACES          (48)
-
-/* Messages that wait for a place, of one session and of all. */
+/* Messages that wait for a place, of one session and of all.  A reply is
+ * never refused: there is one for each turn, and it is an answer already. */
 #define WAITING_SESSION (32)
-#define WAITING_ALL     (256)
+#define WAITING_ALL     (192)
 
-/* Deadlines in a row before the next one is not waited for, and for how
- * long that stays so. */
+/* Deadlines in a row before the next one is not waited for, how long that
+ * stays so, and from how many sessions they come before that is so for all
+ * of them. */
 #define DEADLINES_MAX   (3)
+#define SESSIONS_MIN    (3)
 #define PAUSE_US        (60 * G_USEC_PER_SEC)
 
 #define LOG_INTERVAL_US (60 * G_USEC_PER_SEC)
+
+/* Counts the deadlines of one session, or of all. */
+typedef struct {
+	guint        strikes;
+	gint64       struck_at;   /* when the last one passed */
+	gint64       open_until;  /* nobody is waited for till then */
+	LcPodFilter *trial;       /* the one that is waited for after that */
+} Breaker;
 
 struct _LcPodFilters {
 	guint         refs;
@@ -54,15 +65,16 @@ struct _LcPodFilters {
 	GPtrArray    *active;       /* LcPodFilter*, owned: rules running */
 	GQueue        waiting;      /* LcPodFilter*, owned: for a place */
 	GQueue        finished;     /* LcPodFilter*, owned: to be told of */
-	guint         places;       /* dispatches the engine has of ours */
+	guint         places[2];    /* dispatches the engine has of ours */
 	guint         on_stack;     /* calls of the engine that have not returned */
 	GSource      *pump;         /* owned */
 
-	/* The breaker: deadlines in a row of messages whose rules waited */
-	guint         deadlines;
-	gint64        open_until;
+	/* See "The deadline and the breaker", for messages and for replies */
+	GHashTable   *sessions[2];  /* session -> Breaker */
+	Breaker       all[2];
+	gboolean      all_open[2];
+	GHashTable   *causes[2];    /* sessions @all has counted one of */
 	gint64        pause_us;
-	LcPodFilter  *trial;        /* the one message that is waited for */
 	gboolean      blind;        /* a deadline passed inside the engine */
 
 	/* What the log last said */
@@ -87,10 +99,13 @@ struct _LcPodFilter {
 	guint             n_sources;   /* places it takes */
 	PodFilterOutcome  worst;
 	gboolean          dispatching; /* request_start() is on the stack */
+	gboolean          at_once;     /* they began as it came */
+	gint64            started_at;
 	gboolean          waited;      /* its rules did not end at once */
 	gboolean          given_up;
 	gboolean          cancelled;   /* by its owner, who says what of it */
 	gboolean          ended;
+	gboolean          settled;
 	const gchar      *why;         /* static: why it was not filtered */
 
 	LcPodFilterVerdict verdict;
@@ -102,6 +117,7 @@ typedef struct {
 	guint         refs;
 	LcPodFilters *set;      /* owned */
 	LcPodFilter  *request;  /* borrowed; NULL once that is gone */
+	LcPodFilterKind kind;
 	GVariant     *data;     /* owned, and nobody else's: the engine finds
 	                         * the handler's event by its address */
 	guint         id;
@@ -114,6 +130,8 @@ static const gchar *const event_names[] = {
 };
 
 static void filters_schedule(LcPodFilters *self);
+static void breaker_answer(LcPodFilter *self);
+static void breaker_forget(LcPodFilter *self);
 
 /* ── References ──────────────────────────────────────────────────── */
 
@@ -131,6 +149,10 @@ filters_unref(LcPodFilters *self)
 		return;
 
 	g_ptr_array_unref(self->active);
+	g_hash_table_unref(self->sessions[LC_POD_FILTER_INBOUND]);
+	g_hash_table_unref(self->sessions[LC_POD_FILTER_OUTBOUND]);
+	g_hash_table_unref(self->causes[LC_POD_FILTER_INBOUND]);
+	g_hash_table_unref(self->causes[LC_POD_FILTER_OUTBOUND]);
 	g_ptr_array_unref(self->expected[LC_POD_FILTER_INBOUND]);
 	g_ptr_array_unref(self->expected[LC_POD_FILTER_OUTBOUND]);
 	g_object_unref(self->engine);
@@ -212,7 +234,8 @@ log_unfiltered(
 /*
  * What becomes of the message, once nothing can write to its verdict any
  * more.  A block holds whatever came after it, and a body a rule gave it is
- * kept: a redaction is not undone because a later rule was slow.
+ * kept: a redaction is not undone because a later rule was slow.  Once: one
+ * that is cancelled while its rules are underneath is settled by that.
  */
 static void
 request_settle(LcPodFilter *self)
@@ -220,13 +243,19 @@ request_settle(LcPodFilter *self)
 	gboolean ran = !self->given_up && self->left == 0 &&
 	               self->worst == POD_FILTER_RAN;
 
+	if (self->settled)
+		return;
+	self->settled = TRUE;
+
 	if (self->ctx->verdict == LC_POD_VERDICT_BLOCK) {
 		self->verdict = LC_POD_FILTER_BLOCK;
-		g_info("Podomation blocked %s: %s",
+		g_info("Podomation blocked %s",
 		       self->kind == LC_POD_FILTER_INBOUND
-		           ? "an inbound message" : "a reply",
-		       self->ctx->block_reason != NULL
-		           ? self->ctx->block_reason : "(no reason)");
+		           ? "an inbound message" : "a reply");
+		/* It is the rule's to choose, and may be the message's text. */
+		g_debug("Podomation: the rule's reason: %s",
+		        self->ctx->block_reason != NULL
+		            ? self->ctx->block_reason : "(none)");
 		return;
 	}
 
@@ -269,14 +298,11 @@ request_end(LcPodFilter *self)
 		g_clear_pointer(&self->deadline, g_source_unref);
 	}
 
-	/* An answer came, whatever it was: whoever gives them is there. */
+	/* An answer came, whatever it was. */
+	breaker_forget(self);
 	if (self->waited && !self->given_up &&
-	    self->worst != POD_FILTER_ABORTED) {
-		set->deadlines = 0;
-		set->blind = FALSE;
-	}
-	if (set->trial == self)
-		set->trial = NULL;
+	    self->worst != POD_FILTER_ABORTED)
+		breaker_answer(self);
 
 	request_settle(self);
 	if (self->done != NULL)
@@ -300,7 +326,7 @@ run_over(
 
 	run->over = TRUE;
 	lc_pod_verdict_close(run->data);
-	run->set->places--;
+	run->set->places[run->kind]--;
 	filters_schedule(run->set);
 	if (request == NULL || request->ended)
 		return;
@@ -362,30 +388,197 @@ request_give_up(
 
 /* ── The deadline and the breaker ────────────────────────────────── */
 
-static gboolean
-breaker_is_open(LcPodFilters *self)
+/*
+ * A rule whose far end is gone would cost every message its deadline, and a
+ * sender whose texts keep a good rule busy must not cost anybody else
+ * theirs.  So deadlines are counted for each session, and for all of them
+ * only when they came from several: three in a row, each of which began
+ * after the one before it was over, with no answer in between.  Nobody is
+ * waited for then until the pause is over, and after that one message is.
+ *
+ * Messages and replies are counted apart: they have other rules.
+ */
+
+static Breaker *
+breaker_of(LcPodFilter *self, gboolean create)
 {
-	return self->deadlines >= DEADLINES_MAX &&
-	       (self->trial != NULL ||
-	        g_get_monotonic_time() < self->open_until);
+	GHashTable *table = self->set->sessions[self->kind];
+	Breaker *one = g_hash_table_lookup(table, self->session);
+
+	if (one == NULL && create) {
+		one = g_new0(Breaker, 1);
+		g_hash_table_insert(table, g_strdup(self->session), one);
+	}
+	return one;
+}
+
+/* Everybody's is closed, and its count begins again. */
+static void
+breaker_close_all(
+	LcPodFilters    *self,
+	LcPodFilterKind  kind
+){
+	memset(&self->all[kind], 0, sizeof self->all[kind]);
+	g_hash_table_remove_all(self->causes[kind]);
+}
+
+/* What was counted so long ago says nothing about now. */
+static gboolean
+breaker_is_old(
+	LcPodFilters  *self,
+	const Breaker *one,
+	gint64         now
+){
+	return one->trial == NULL &&
+	       now - MAX(one->struck_at, one->open_until) >
+	           10 * MAX(self->pause_us, PAUSE_US / 10);
+}
+
+/* Counts a deadline of a wait that began at @began; one that overlaps with
+ * the last is the same. */
+static void
+breaker_strike(
+	Breaker *one,
+	gint64   began,
+	gint64   now
+){
+	if (one->struck_at != 0 && began < one->struck_at)
+		return;
+	one->struck_at = now;
+	one->strikes = MIN(one->strikes + 1, DEADLINES_MAX);
+}
+
+/* @self had its time, and its rules have not ended. */
+static void
+breaker_deadline(LcPodFilter *self)
+{
+	LcPodFilters *set = self->set;
+	Breaker *all = &set->all[self->kind];
+	GHashTable *causes = set->causes[self->kind];
+	gint64 now = g_get_monotonic_time();
+	gboolean first_of_all = !g_hash_table_contains(causes, self->session);
+	Breaker *own;
+	GHashTableIter iter;
+	gpointer value;
+
+	g_hash_table_iter_init(&iter, set->sessions[self->kind]);
+	while (g_hash_table_iter_next(&iter, NULL, &value))
+		if (breaker_is_old(set, value, now))
+			g_hash_table_iter_remove(&iter);
+
+	/*
+	 * The deadline runs from the message's arrival, so a rule that began
+	 * late for want of a place has had less than its time, and that says
+	 * nothing about it.  Unless nobody of the session has had an answer
+	 * for as long as that: in a busy room all begin late.
+	 */
+	own = breaker_of(self, self->at_once);
+	if (own == NULL ||
+	    (!self->at_once && now - own->struck_at <
+	                       (gint64)self->rules.deadline_ms * 1000))
+		return;
+
+	breaker_strike(own, self->started_at, now);
+	if (own->strikes >= DEADLINES_MAX)
+		own->open_until = now + set->pause_us;
+
+	if (all->trial != self && !set->all_open[self->kind] &&
+	    breaker_is_old(set, all, now))
+		breaker_close_all(set, self->kind);
+
+	if (all->trial == self && !first_of_all) {
+		/* One that brought the pause about does not renew it: it would
+		 * keep the agent from everybody with a message a minute. */
+		set->all_open[self->kind] = FALSE;
+		breaker_close_all(set, self->kind);
+	}
+	g_hash_table_add(causes, g_strdup(self->session));
+	breaker_strike(all, self->started_at, now);
+	if (all->strikes >= DEADLINES_MAX &&
+	    g_hash_table_size(causes) >= SESSIONS_MIN &&
+	    (!set->all_open[self->kind] || all->trial == self)) {
+		if (!set->all_open[self->kind])
+			g_message("LcPodomation: no rule on %s has finished in time "
+			          "lately, for %u conversations: none is waited for "
+			          "for %" G_GINT64_FORMAT " s",
+			          self->kind == LC_POD_FILTER_INBOUND
+			              ? "messages" : "replies",
+			          g_hash_table_size(causes),
+			          set->pause_us / G_USEC_PER_SEC);
+		set->all_open[self->kind] = TRUE;
+		all->open_until = now + set->pause_us;
+	}
+}
+
+/* @self had an answer: whoever gives them is there. */
+static void
+breaker_answer(LcPodFilter *self)
+{
+	LcPodFilters *set = self->set;
+
+	g_hash_table_remove(set->sessions[self->kind], self->session);
+	set->all_open[self->kind] = FALSE;
+	breaker_close_all(set, self->kind);
+	set->blind = FALSE;
+}
+
+/* @self is over, however: if it was one that is tried, another may be. */
+static void
+breaker_forget(LcPodFilter *self)
+{
+	Breaker *own = breaker_of(self, FALSE);
+
+	if (own != NULL && own->trial == self)
+		own->trial = NULL;
+	if (self->set->all[self->kind].trial == self)
+		self->set->all[self->kind].trial = NULL;
+}
+
+/*
+ * Whether @self, whose rules wait, is waited for.  After a pause one message
+ * is: of the session, and of all.  Of all it is rather one of a session that
+ * did not bring the pause about, also when the other came first.
+ */
+static gboolean
+breaker_admits(LcPodFilter *self)
+{
+	LcPodFilters *set = self->set;
+	Breaker *own = breaker_of(self, FALSE);
+	Breaker *all = &set->all[self->kind];
+	GHashTable *causes = set->causes[self->kind];
+	gint64 now = g_get_monotonic_time();
+	gboolean own_open = own != NULL && own->strikes >= DEADLINES_MAX;
+
+	if (own_open && (now < own->open_until ||
+	                 (own->trial != NULL && own->trial != self)))
+		return FALSE;
+
+	if (set->all_open[self->kind]) {
+		if (now < all->open_until)
+			return FALSE;
+		if (all->trial != NULL && all->trial != self &&
+		    (!g_hash_table_contains(causes, all->trial->session) ||
+		     g_hash_table_contains(causes, self->session)))
+			return FALSE;
+		all->trial = self;
+	}
+	if (own_open)
+		own->trial = self;
+	return TRUE;
 }
 
 static gboolean
 on_deadline(gpointer user_data)
 {
 	LcPodFilter *self = user_data;
-	LcPodFilters *set = self->set;
 
 	g_clear_pointer(&self->deadline, g_source_unref);
 
 	/* One that never got a place says nothing about its own rules. */
 	if (self->waited || self->dispatching) {
-		if (++set->deadlines >= DEADLINES_MAX) {
-			set->deadlines = DEADLINES_MAX;
-			set->open_until = g_get_monotonic_time() + set->pause_us;
-		}
+		breaker_deadline(self);
 		if (self->dispatching)
-			set->blind = TRUE;
+			self->set->blind = TRUE;
 	}
 	request_give_up(self, "its rules did not finish in time");
 	return G_SOURCE_REMOVE;
@@ -481,10 +674,11 @@ request_ask(
 	run->refs = 3;
 	run->set = filters_ref(self->set);
 	run->request = self;
+	run->kind = self->kind;
 	run->data = fields_copy(self->fields);
 	g_ptr_array_add(self->runs, run);
 	self->left++;
-	self->set->places++;
+	self->set->places[self->kind]++;
 	lc_pod_verdict_open(run->data, self->ctx);
 
 	if (pod_engine_dispatch_filter(self->set->engine, source,
@@ -520,15 +714,13 @@ request_start(
 	 * Where handlers are waited for inside the engine nothing can be given
 	 * up at once, so while the breaker is open it is not asked at all.
 	 */
-	if (can_wait && set->blind && set->deadlines >= DEADLINES_MAX) {
-		if (breaker_is_open(set)) {
-			request_give_up(self, "its rules have not finished in time "
-			                "lately");
-			request_unref(self);
-			return;
-		}
-		set->trial = self;
+	if (can_wait && set->blind && !breaker_admits(self)) {
+		request_give_up(self, "its rules have not finished in time "
+		                "lately");
+		request_unref(self);
+		return;
 	}
+	self->started_at = g_get_monotonic_time();
 
 	self->dispatching = TRUE;
 	set->on_stack++;
@@ -544,11 +736,9 @@ request_start(
 		                "message cannot wait");
 	} else {
 		self->waited = TRUE;
-		if (breaker_is_open(set))
+		if (!breaker_admits(self))
 			request_give_up(self, "its rules have not finished in time "
 			                "lately");
-		else if (set->deadlines >= DEADLINES_MAX)
-			set->trial = self;
 	}
 	filters_schedule(set);
 	request_unref(self);
@@ -565,32 +755,47 @@ same_queue(
 	       g_strcmp0(one->session, other->session) == 0;
 }
 
+/* How many places @self's session has now, for the same kind. */
+static guint
+session_taken(const LcPodFilter *self)
+{
+	guint taken = 0;
+	guint i;
+
+	for (i = 0; i < self->set->active->len; i++) {
+		const LcPodFilter *other =
+			g_ptr_array_index(self->set->active, i);
+
+		if (same_queue(other, self))
+			taken += other->left;
+	}
+	return taken;
+}
+
 /*
  * Whether @self may start: nobody waits inside the engine, there is a place,
  * and none of its session came before it.  A message that needs more places
- * than its session has starts when that has none on its way.
+ * than there are for it starts when none of them is taken.
  */
 static gboolean
 request_may_start(LcPodFilter *self)
 {
 	LcPodFilters *set = self->set;
-	guint taken = 0;
+	guint others = set->places[self->kind];
+	guint taken;
 	GList *l;
-	guint i;
 
+	/* A reply has to fit beside the messages, and these beside each other. */
+	if (self->kind == LC_POD_FILTER_OUTBOUND)
+		others += set->places[LC_POD_FILTER_INBOUND];
 	if (set->on_stack > 0 ||
-	    (set->places > 0 && set->places + self->n_sources > PLACES))
+	    (others > 0 && others + self->n_sources > all_places[self->kind]))
 		return FALSE;
 
 	for (l = set->waiting.head; l != NULL && l->data != self; l = l->next)
 		if (same_queue(l->data, self))
 			return FALSE;
-	for (i = 0; i < set->active->len; i++) {
-		LcPodFilter *other = g_ptr_array_index(set->active, i);
-
-		if (same_queue(other, self))
-			taken += other->left;
-	}
+	taken = session_taken(self);
 	return taken == 0 ||
 	       taken + self->n_sources <= session_places[self->kind];
 }
@@ -599,14 +804,20 @@ request_may_start(LcPodFilter *self)
 static gboolean
 request_may_wait(LcPodFilter *self)
 {
-	guint n = 0;
+	guint own = 0;
+	guint all = 0;
 	GList *l;
 
-	for (l = self->set->waiting.head; l != NULL; l = l->next)
-		if (same_queue(l->data, self))
-			n++;
-	return n < WAITING_SESSION &&
-	       g_queue_get_length(&self->set->waiting) < WAITING_ALL;
+	if (self->kind == LC_POD_FILTER_OUTBOUND)
+		return TRUE;
+
+	for (l = self->set->waiting.head; l != NULL; l = l->next) {
+		const LcPodFilter *other = l->data;
+
+		all += other->kind == self->kind;
+		own += same_queue(other, self);
+	}
+	return own < WAITING_SESSION && all < WAITING_ALL;
 }
 
 /* ── From the main context ───────────────────────────────────────── */
@@ -637,9 +848,20 @@ on_pump(gpointer user_data)
 		done(request->verdict, request->body, request->user_data);
 		request_unref(request);
 	} else {
-		for (l = self->waiting.head; l != NULL; l = l->next)
-			if (request_may_start(l->data))
+		GList *first = NULL;
+
+		/* One of a session that has none on its way goes before one that
+		 * came earlier, of a session that has. */
+		for (l = self->waiting.head; l != NULL; l = l->next) {
+			if (!request_may_start(l->data))
+				continue;
+			if (session_taken(l->data) == 0)
 				break;
+			if (first == NULL)
+				first = l;
+		}
+		if (l == NULL)
+			l = first;
 		if (l != NULL) {
 			request = l->data;
 			g_queue_delete_link(&self->waiting, l);
@@ -693,6 +915,10 @@ lc_pod_filters_new(
 	self->pause_us = PAUSE_US;
 
 	for (kind = 0; kind < G_N_ELEMENTS(self->expected); kind++) {
+		self->sessions[kind] = g_hash_table_new_full(
+			g_str_hash, g_str_equal, g_free, g_free);
+		self->causes[kind] = g_hash_table_new_full(
+			g_str_hash, g_str_equal, g_free, NULL);
 		self->expected[kind] = g_ptr_array_new_with_free_func(g_free);
 		for (i = 0; pods != NULL && i < pods->len; i++) {
 			PodPod *pod = g_ptr_array_index(pods, i);
@@ -808,7 +1034,8 @@ lc_pod_filters_begin(
 	} else {
 		*request = one;
 		request_arm(one);
-		if (request_may_start(one))
+		one->at_once = request_may_start(one);
+		if (one->at_once)
 			request_start(one, TRUE);
 		else
 			g_queue_push_tail(&self->waiting, request_ref(one));

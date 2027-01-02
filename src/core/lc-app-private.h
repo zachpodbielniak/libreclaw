@@ -107,6 +107,15 @@ void lc_app_test_record_usage_total(LcApp       *self,
                                     gint64       provider_total_micros);
 
 /*
+ * lc_app_test_count_received:
+ * @self: an #LcApp
+ *
+ * Returns: how many messages wait in the receive queues, for hooks, rules
+ *   or those before them
+ */
+guint lc_app_test_count_received(LcApp *self);
+
+/*
  * lc_app_test_heartbeat:
  * @self: a started #LcApp
  *

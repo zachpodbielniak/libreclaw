@@ -32,14 +32,15 @@ struct _LcPodomation {
 	/* Configuration copied from LcConfig */
 	gchar        *config_yaml;   /* serialized podomation config YAML */
 	gchar        *dsl_text;      /* inline DSL from libreclaw config */
+	gchar        *pods_text;     /* the DSL in config_yaml, once started */
 	gboolean      enabled;       /* master enable switch */
 
 	/* Message filters */
 	LcConfig     *config;        /* owned: read for each message, so that a
 	                              * hot reload counts from the next one */
 	LcPodFilters *filters;       /* owned while running */
-	gboolean      rules_lost;    /* there are rules, and when not running
-	                              * nobody runs them */
+	gboolean      rules_lost[2]; /* by LcPodFilterKind: there may be such
+	                              * rules, and nobody runs them now */
 	guint         deadline_ms;   /* a test's, or 0 */
 };
 
@@ -440,6 +441,7 @@ lc_podomation_finalize(GObject *object)
 	g_clear_object(&self->config);
 	g_free(self->config_yaml);
 	g_free(self->dsl_text);
+	g_free(self->pods_text);
 
 	G_OBJECT_CLASS(lc_podomation_parent_class)->finalize(object);
 }
@@ -638,6 +640,18 @@ warn_block_in_try(const gchar *dsl)
 
 static gboolean start_engine(LcPodomation *self, GError **error);
 
+/*
+ * Whether @dsl, which was not read for a mistake in it, could hold a rule on
+ * a message: one needs a pod made from lc_event, here or in another file.
+ * Read as text, so a comment counts too.
+ */
+static gboolean
+may_hold_message_rules(const gchar *dsl)
+{
+	return dsl != NULL && (strstr(dsl, "lc_event") != NULL ||
+	                       strstr(dsl, "include") != NULL);
+}
+
 gboolean
 lc_podomation_start(LcPodomation *self, GError **error)
 {
@@ -649,18 +663,18 @@ lc_podomation_start(LcPodomation *self, GError **error)
 		 * rules: what they were to hold back is not let through for a
 		 * mistake in the configuration.
 		 */
-		if (!self->running && self->enabled)
-			self->rules_lost =
-				(self->dsl_text != NULL &&
-				 self->dsl_text[0] != '\0') ||
-				(self->config_yaml != NULL &&
-				 strstr(self->config_yaml, "pods") != NULL);
+		if (!self->running && self->enabled) {
+			gboolean lost = may_hold_message_rules(self->dsl_text) ||
+			                may_hold_message_rules(self->pods_text);
+
+			self->rules_lost[LC_POD_FILTER_INBOUND] = lost;
+			self->rules_lost[LC_POD_FILTER_OUTBOUND] = lost;
+		}
 		return FALSE;
 	}
 	if (!self->running)
 		return TRUE;    /* disabled */
 
-	self->rules_lost = TRUE;
 	self->filters = lc_pod_filters_new(self->engine, self->module,
 		g_main_context_get_thread_default());
 	if (self->dsl_text != NULL)
@@ -721,12 +735,16 @@ start_engine(LcPodomation *self, GError **error)
 			PodConfig *cfg;
 
 			cfg = pod_engine_get_config(self->engine);
+			g_free(self->pods_text);
 			if (!pod_config_load_from_string(cfg, self->config_yaml,
 			                                 error)) {
 				g_prefix_error(error, "Podomation config: ");
+				/* Which of it is the DSL is not known then. */
+				self->pods_text = g_strdup(self->config_yaml);
 				g_clear_object(&self->engine);
 				return FALSE;
 			}
+			self->pods_text = g_strdup(pod_config_get_pods_dsl(cfg));
 		}
 	}
 
@@ -898,7 +916,13 @@ lc_podomation_stop(LcPodomation *self)
 	 * rules with it, for messages of an app that is gone.
 	 */
 	if (self->filters != NULL) {
-		guint n = lc_pod_filters_stop(g_steal_pointer(&self->filters));
+		guint kind;
+		guint n;
+
+		for (kind = 0; kind < G_N_ELEMENTS(self->rules_lost); kind++)
+			self->rules_lost[kind] =
+				lc_pod_filters_needed(self->filters, kind);
+		n = lc_pod_filters_stop(g_steal_pointer(&self->filters));
 
 		if (n > 0)
 			g_message("Podomation: stopped with %u message(s) still "
@@ -946,9 +970,11 @@ lc_podomation_is_running(LcPodomation *self)
  * message does not pass for that (VENTURE #1144).
  */
 static gboolean
-rules_are_lost(LcPodomation *self)
-{
-	return !self->running && self->rules_lost;
+rules_are_lost(
+	LcPodomation    *self,
+	LcPodFilterKind  kind
+){
+	return !self->running && self->rules_lost[kind];
 }
 
 static void
@@ -1032,7 +1058,7 @@ filter_begin(
 	if (request != NULL)
 		*request = NULL;
 	*body = NULL;
-	*verdict = rules_are_lost(self) && !rules.pass
+	*verdict = rules_are_lost(self, kind) && !rules.pass
 		? LC_POD_FILTER_UNDECIDED : LC_POD_FILTER_PASS;
 	return TRUE;
 }
@@ -1045,7 +1071,7 @@ lc_podomation_filter_needed(
 	g_return_val_if_fail(LC_IS_PODOMATION(self), TRUE);
 
 	return self->running ? lc_pod_filters_needed(self->filters, kind)
-	                     : rules_are_lost(self);
+	                     : rules_are_lost(self, kind);
 }
 
 gboolean
