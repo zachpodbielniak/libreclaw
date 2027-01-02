@@ -123,7 +123,10 @@ lc_active_provider_free(LcActiveProvider *ap)
  * The podomation rules come before the post_receive hooks, in the same
  * queue (VENTURE #1144): a context is put in it, its rules run
  * (receive_filter()), and then its hooks.  A rule may wait for an answer,
- * and what has come after it waits behind it like behind a hook.
+ * and what has come after it waits behind it like behind a hook.  A voice
+ * message is transcribed before its rules begin, which are to see what was
+ * said (VENTURE #1163); with no rule on messages that is done after its
+ * hooks (process_msg_after_post_receive()).
  *
  * The app is a weak reference (VENTURE #342): the hooks run on a worker
  * for as long as they take, and the app can be disposed meanwhile -- a
@@ -144,6 +147,12 @@ typedef struct {
     gboolean          running;       /* hooks on a worker */
     gboolean          ready;         /* hooks done, or none to run */
     gboolean          filtering;     /* its podomation rules are not done */
+    gboolean          heard;         /* transcribed for its rules, or found
+                                      * to need none: not again after them */
+    gboolean          transcribing;  /* on a worker, whose callback frees it
+                                      * when it is @gone */
+    gboolean          asked;         /* its rules have begun */
+    gchar            *transcript;    /* of its audio, or NULL */
     gboolean          dropped;       /* goes no further, once its hooks are
                                       * done */
     gsize             size;          /* of its text, in receive_size */
@@ -544,7 +553,9 @@ static void process_msg_after_post_receive(LcApp            *self,
                                            LcChannel        *channel,
                                            LcInboundMessage *msg,
                                            LcInboundMessage *filtered_msg,
-                                           const gchar      *hook_output);
+                                           const gchar      *hook_output,
+                                           gboolean          heard,
+                                           gchar            *transcript);
 
 static void post_receive_queue_free(gpointer data);
 
@@ -582,6 +593,19 @@ static void stt_transcribe_thread(GTask        *task,
 static void on_stt_done(GObject      *source,
                         GAsyncResult *res,
                         gpointer      user_data);
+
+static LcAttachment *stt_attachment(LcApp                  *self,
+                                    const LcInboundMessage *msg,
+                                    const gchar            *stt_override);
+static SttThreadData *stt_thread_data_new(LcApp                  *self,
+                                          const LcInboundMessage *msg,
+                                          const LcAttachment     *audio,
+                                          const gchar            *stt_override);
+static LcInboundMessage *message_with_transcript(const LcInboundMessage *msg,
+                                                 const gchar *transcript);
+static GHashTable *message_overrides(const gchar            *channel_user_id,
+                                     const LcInboundMessage *msg,
+                                     const LcInboundMessage *filtered_msg);
 
 static GCancellable *session_cancellable_running(LcApp       *app,
                                                  const gchar *session_key);
@@ -8727,6 +8751,88 @@ stt_thread_data_free(gpointer ptr)
 }
 
 /*
+ * The audio of @msg that is to be transcribed: its first, when speech to
+ * text is on for its room or @stt_override turns it on.
+ *
+ * Returns: (transfer none) (nullable): the attachment
+ */
+static LcAttachment *
+stt_attachment(
+    LcApp                  *self,
+    const LcInboundMessage *msg,
+    const gchar            *stt_override
+){
+    LcAttachment *audio = NULL;
+    GPtrArray *atts = lc_inbound_message_get_attachments(msg);
+    guint i;
+
+    if (self->audio_manager == NULL || g_strcmp0(stt_override, "off") == 0)
+        return NULL;
+
+    for (i = 0; atts != NULL && audio == NULL && i < atts->len; i++)
+        if (lc_attachment_get_kind(g_ptr_array_index(atts, i)) ==
+            LC_ATTACHMENT_KIND_AUDIO)
+            audio = g_ptr_array_index(atts, i);
+    if (audio == NULL || lc_attachment_get_file_path(audio) == NULL)
+        return NULL;
+
+    if (stt_override == NULL) {
+        LcAudioConfig *config = lc_config_resolve_audio_config(
+            self->config, lc_inbound_message_get_channel_id(msg),
+            lc_inbound_message_get_room_id(msg));
+        gboolean on = config != NULL &&
+            lc_audio_config_get_stt_enabled(config) == 1;
+
+        lc_audio_config_free(config);
+        if (!on)
+            return NULL;
+    }
+    return audio;
+}
+
+/* What the worker needs to transcribe @audio of @msg. */
+static SttThreadData *
+stt_thread_data_new(
+    LcApp                  *self,
+    const LcInboundMessage *msg,
+    const LcAttachment     *audio,
+    const gchar            *stt_override
+){
+    SttThreadData *td = g_slice_new0(SttThreadData);
+    LcHooks *hooks = lc_config_get_hooks(self->config);
+
+    td->audio_manager = g_object_ref(self->audio_manager);
+    g_weak_ref_init(&td->app, self);
+    td->hooks        = hooks != NULL ? lc_hooks_copy(hooks) : NULL;
+    td->att_path     = g_strdup(lc_attachment_get_file_path(audio));
+    td->att_mime     = g_strdup(lc_attachment_get_mime_type(audio));
+    td->channel_id   = g_strdup(lc_inbound_message_get_channel_id(msg));
+    td->room_id      = g_strdup(lc_inbound_message_get_room_id(msg));
+    td->sender_id    = g_strdup(lc_inbound_message_get_sender_id(msg));
+    td->body         = g_strdup(lc_inbound_message_get_body(msg));
+    td->stt_override = g_strdup(stt_override);
+    return td;
+}
+
+/*
+ * @msg as the model is given it with @transcript, which may be empty.
+ *
+ * Returns: (transfer full): a new message
+ */
+static LcInboundMessage *
+message_with_transcript(
+    const LcInboundMessage *msg,
+    const gchar            *transcript
+){
+    const gchar *body = lc_inbound_message_get_body(msg);
+    gboolean more = body != NULL && *body != '\0';
+    g_autofree gchar *text = g_strconcat("[Transcribed audio]: ", transcript,
+                                         more ? "\n" : NULL, body, NULL);
+
+    return lc_inbound_message_with_body(msg, text);
+}
+
+/*
  * stt_transcribe_thread:
  *
  * GTask thread function that performs all blocking STT work:
@@ -9738,22 +9844,8 @@ process_msg_after_stt(SttCtx *ctx, gchar *transcript)
     /* Apply transcript to the message body if present */
     if (transcript != NULL) {
         LcInboundMessage *stt_msg;
-        g_autofree gchar *new_body = NULL;
 
-        if (lc_inbound_message_get_body(filtered_msg) != NULL
-            && lc_inbound_message_get_body(filtered_msg)[0] != '\0')
-        {
-            new_body = g_strdup_printf(
-                "[Transcribed audio]: %s\n%s",
-                transcript,
-                lc_inbound_message_get_body(filtered_msg));
-        } else {
-            new_body = g_strdup_printf(
-                "[Transcribed audio]: %s",
-                transcript);
-        }
-
-        stt_msg = lc_inbound_message_with_body(filtered_msg, new_body);
+        stt_msg = message_with_transcript(filtered_msg, transcript);
         lc_inbound_message_free(filtered_msg);
         filtered_msg = stt_msg;
         ctx->filtered_msg = stt_msg;  /* keep ctx in sync */
@@ -10019,6 +10111,7 @@ post_recv_ctx_free(PostRecvCtx *ctx)
     g_clear_pointer(&ctx->filtered_msg, lc_inbound_message_free);
     g_free(ctx->key);
     g_free(ctx->output);
+    g_free(ctx->transcript);
     g_slice_free(PostRecvCtx, ctx);
 }
 
@@ -10027,7 +10120,7 @@ post_recv_ctx_free(PostRecvCtx *ctx)
 static void
 post_recv_ctx_discard(PostRecvCtx *ctx)
 {
-    if (ctx->starting) {
+    if (ctx->starting || ctx->transcribing) {
         ctx->gone = TRUE;
         if (ctx->filter != NULL)
             lc_pod_filter_cancel(g_steal_pointer(&ctx->filter), NULL, NULL);
@@ -10093,7 +10186,8 @@ post_receive_drain(
         else if (!head->place)
             process_msg_after_post_receive(
                 self, head->channel, head->msg,
-                g_steal_pointer(&head->filtered_msg), head->output);
+                g_steal_pointer(&head->filtered_msg), head->output,
+                head->heard, head->transcript);
         post_recv_ctx_free(head);
     }
 }
@@ -10318,7 +10412,7 @@ receive_enqueue(
             process_msg_after_hooks(self, channel, msg, NULL);
         else
             process_msg_after_post_receive(self, channel, msg, filtered_msg,
-                                           NULL);
+                                           NULL, FALSE, NULL);
         return;
     }
 
@@ -10408,6 +10502,8 @@ tell_unfiltered(
     lc_channel_send_message_unreported(channel, notice);
 }
 
+static void receive_ask(LcApp *self, const gchar *key);
+
 static void
 receive_tell_unfiltered(
     LcApp                  *self,
@@ -10458,6 +10554,8 @@ receive_filtered(
 
         lc_inbound_message_free(ctx->filtered_msg);
         ctx->filtered_msg = rewritten;
+        /* The rule was given it with the text, and has put this for both. */
+        g_clear_pointer(&ctx->transcript, g_free);
     }
     receive_run_hooks(self, ctx);
 }
@@ -10499,6 +10597,123 @@ receive_is_full(LcApp *self, const gchar *key)
                     self->receive_size >= RECEIVE_SIZE_MAX);
 }
 
+/* Begins the rules for @ctx, which is in its queue, and may be freed in
+ * here. */
+static void
+receive_begin_rules(LcApp *self, PostRecvCtx *ctx)
+{
+    g_autoptr(LcInboundMessage) spoken = NULL;
+    g_autofree gchar *body = NULL;
+    LcPodFilterVerdict verdict = LC_POD_FILTER_PASS;
+    gboolean decided = TRUE;
+
+    ctx->asked = TRUE;
+    if (ctx->transcript != NULL)
+        spoken = message_with_transcript(ctx->filtered_msg, ctx->transcript);
+
+    /* Gone while it was transcribed: a reload turned podomation off. */
+    if (self->podomation != NULL) {
+        ctx->starting = TRUE;
+        decided = lc_podomation_filter_begin_inbound(
+            self->podomation, spoken != NULL ? spoken : ctx->filtered_msg,
+            ctx->key, &ctx->filter, &verdict, &body, on_receive_filtered,
+            ctx);
+        ctx->starting = FALSE;
+    }
+
+    if (ctx->gone) {
+        /* Stopped or dropped from a loop in there */
+        post_recv_ctx_free(ctx);
+        return;
+    }
+    if (decided)
+        receive_filtered(self, ctx, verdict, body);
+}
+
+/* The worker is done with a voice message whose rules have not begun. */
+static void
+on_receive_heard(
+    GObject      *source,
+    GAsyncResult *res,
+    gpointer      user_data
+){
+    PostRecvCtx *ctx = user_data;
+    g_autoptr(LcApp) self = g_weak_ref_get(&ctx->app);
+    g_autofree gchar *key = NULL;
+
+    (void)source;
+
+    ctx->transcript = g_task_propagate_pointer(G_TASK(res), NULL);
+    ctx->transcribing = FALSE;
+    if (ctx->gone || self == NULL) {
+        /* Dropped meanwhile, or its queue went with the app */
+        post_recv_ctx_free(ctx);
+        return;
+    }
+    key = g_strdup(ctx->key);
+    receive_ask(self, key);
+}
+
+/* Has a worker transcribe @ctx, if it is a voice message that is to be. */
+static gboolean
+receive_hear(LcApp *self, PostRecvCtx *ctx)
+{
+    g_autoptr(GHashTable) overrides = NULL;
+    g_autoptr(GTask) task = NULL;
+    const gchar *own_id = NULL;
+    const gchar *override;
+    LcAttachment *audio;
+
+    if (LC_IS_MATRIX_BACKEND(ctx->channel))
+        own_id = lc_matrix_backend_get_user_id(
+            LC_MATRIX_BACKEND(ctx->channel));
+    overrides = message_overrides(own_id, ctx->msg, ctx->filtered_msg);
+    override = overrides != NULL ? g_hash_table_lookup(overrides, "stt")
+                                 : NULL;
+    audio = stt_attachment(self, ctx->filtered_msg, override);
+    if (audio == NULL)
+        return FALSE;
+
+    ctx->transcribing = TRUE;
+    task = g_task_new(NULL, NULL, on_receive_heard, ctx);
+    g_task_set_task_data(task,
+                         stt_thread_data_new(self, ctx->filtered_msg, audio,
+                                             override),
+                         stt_thread_data_free);
+    g_task_run_in_thread(task, stt_transcribe_thread);
+    return TRUE;
+}
+
+/*
+ * Begins the rules of the messages in @key's queue, in the order they came.
+ * It stops at a voice message until that is transcribed, so one is at a
+ * time, and the rules of those behind it do not begin before its own.
+ */
+static void
+receive_ask(LcApp *self, const gchar *key)
+{
+    for (;;) {
+        GQueue *queue = self->post_receive_queues != NULL
+            ? g_hash_table_lookup(self->post_receive_queues, key) : NULL;
+        PostRecvCtx *ctx = NULL;
+        GList *l;
+
+        for (l = queue != NULL ? queue->head : NULL; l != NULL; l = l->next) {
+            ctx = l->data;
+            if (ctx->filtering && !ctx->asked)
+                break;
+        }
+        if (l == NULL || ctx->transcribing)
+            return;
+        if (!ctx->heard) {
+            ctx->heard = TRUE;
+            if (!self->stopping && receive_hear(self, ctx))
+                return;
+        }
+        receive_begin_rules(self, ctx);
+    }
+}
+
 /*
  * receive_filter:
  * @filtered_msg: (transfer full): the message after the plugins' filters
@@ -10517,10 +10732,6 @@ receive_filter(
 ){
     g_autoptr(LcApp)   alive = g_object_ref(self);
     g_autofree gchar  *key = NULL;
-    g_autofree gchar  *body = NULL;
-    LcPodFilterVerdict verdict;
-    PostRecvCtx       *ctx;
-    gboolean           decided;
 
     if (self->podomation == NULL ||
         !lc_podomation_filter_needed(self->podomation,
@@ -10545,21 +10756,9 @@ receive_filter(
         return;
     }
 
-    ctx = receive_push(self, key, FALSE, channel, msg, filtered_msg);
-    ctx->filtering = TRUE;
-    ctx->starting = TRUE;
-    decided = lc_podomation_filter_begin_inbound(
-        self->podomation, ctx->filtered_msg, key, &ctx->filter, &verdict,
-        &body, on_receive_filtered, ctx);
-    ctx->starting = FALSE;
-
-    if (ctx->gone) {
-        /* Stopped or dropped from a loop in there */
-        post_recv_ctx_free(ctx);
-        return;
-    }
-    if (decided)
-        receive_filtered(self, ctx, verdict, body);
+    receive_push(self, key, FALSE, channel, msg, filtered_msg)->filtering =
+        TRUE;
+    receive_ask(self, key);
 }
 
 /*
@@ -10631,6 +10830,8 @@ receive_drop_held(
             post_recv_ctx_discard(ctx);
         }
         post_receive_drain(self, g_ptr_array_index(keys, i));
+        /* Those that waited for a voice message that is gone now */
+        receive_ask(self, g_ptr_array_index(keys, i));
     }
     return n;
 }
@@ -12099,12 +12300,82 @@ process_msg_after_hooks(
 }
 
 /*
+ * message_overrides:
+ * @channel_user_id: (nullable): who the agent is in the room, on Matrix
+ * @msg: the channel's message
+ * @filtered_msg: the same as rewritten so far
+ *
+ * What the sender's $OVERRIDE sets, where it is applied.  Decided on the
+ * channel's own text alone, never on hook or skill output (#711).
+ *
+ * Only when the channel vouches for the text and for its sender.
+ * clawtilla relays one agent's message to another and marks it so: a
+ * directive in a peer's sentence would otherwise choose the recipient's
+ * model (and voice, and effort).  A sender the channel does not vouch for
+ * (#589: an unverified device in an encrypted Matrix room, perhaps the
+ * homeserver's own) chooses nothing either.  Left in the body as text,
+ * unapplied.
+ *
+ * Returns: (transfer full) (nullable): the values by name
+ */
+static GHashTable *
+message_overrides(
+    const gchar            *channel_user_id,
+    const LcInboundMessage *msg,
+    const LcInboundMessage *filtered_msg
+){
+    const gchar *own = lc_app_skip_mention_prefix(
+        channel_user_id, lc_app_skip_reply_context_of(msg));
+    const gchar *body = lc_inbound_message_get_body(filtered_msg);
+    g_autoptr(GHashTable) overrides = NULL;
+    g_autofree gchar *stripped = NULL;
+    g_autofree gchar *directive = NULL;
+    const gchar *start;
+
+    if (!lc_inbound_message_get_overrides_allowed(msg) ||
+        !lc_inbound_message_get_overrides_allowed(filtered_msg) ||
+        !lc_inbound_message_get_sender_trusted(msg) ||
+        !lc_inbound_message_get_sender_trusted(filtered_msg))
+    {
+        if (own != NULL && strstr(own, "$OVERRIDE(") != NULL)
+            g_info("$OVERRIDE ignored: the channel does not vouch "
+                   "for this message's text or sender ('%s')",
+                   lc_inbound_message_get_sender_id(filtered_msg));
+        return NULL;
+    }
+
+    overrides = lc_app_parse_message_override(own, &stripped);
+    if (overrides == NULL)
+        return NULL;
+
+    /*
+     * Narrowing only (#714): the directive is decided on the sender's own
+     * text, so a filter plugin or a podomation MODIFY that took it out of
+     * the body could no longer stop it (since #711).  When the body as it
+     * is now no longer holds the very directive the sender wrote, it is
+     * not applied.  A rewrite can never add one: what is applied is still
+     * only what the sender wrote.
+     */
+    start = strstr(own, "$OVERRIDE(");
+    directive = g_strndup(start, (gsize)(strchr(start, ')') - start) + 1);
+    if (strstr(body, directive) == NULL) {
+        g_info("$OVERRIDE not applied: a filter removed it from the text "
+               "('%s')", lc_inbound_message_get_sender_id(filtered_msg));
+        return NULL;
+    }
+    return g_steal_pointer(&overrides);
+}
+
+/*
  * process_msg_after_post_receive:
  * @self: the #LcApp instance
  * @channel: the originating channel (borrowed)
  * @msg: the channel's message (borrowed)
  * @filtered_msg: (transfer full): the message as rewritten so far
  * @hook_output: (nullable): concatenated post_receive hook output
+ * @heard: it was transcribed for its rules, if it had to be: nothing that
+ *   they did not see is added now, whatever they made of its $OVERRIDE
+ * @transcript: (nullable): what came of that
  *
  * The rest of inbound processing, once the message's post_receive hooks
  * are done (#712): their output prepended, then skills, $OVERRIDE, STT,
@@ -12116,7 +12387,9 @@ process_msg_after_post_receive(
     LcChannel        *channel,
     LcInboundMessage *msg,
     LcInboundMessage *filtered_msg,
-    const gchar      *hook_output
+    const gchar      *hook_output,
+    gboolean          heard,
+    gchar            *transcript
 ){
     gboolean            has_prompt_override = FALSE;
     gboolean            guardian_override = FALSE;
@@ -12222,7 +12495,6 @@ process_msg_after_post_receive(
         GHashTable       *overrides;
         const gchar      *raw_body;
         const gchar      *effective_body;
-        const gchar      *own_effective;
         gsize             reply_prefix_len;
 
         raw_body         = lc_inbound_message_get_body(filtered_msg);
@@ -12239,73 +12511,19 @@ process_msg_after_post_receive(
         effective_body   = lc_app_skip_mention_prefix(channel_user_id,
                                                        effective_body);
 
-        /* What is applied is decided on the channel's own text alone,
-         * never on hook or skill output (#711). */
-        own_effective    = lc_app_skip_mention_prefix(channel_user_id,
-                                                       own_body);
-
         /*
-         * Only when the channel vouches for the text and for its sender.
-         * clawtilla relays one agent's message to another and marks it
-         * so: a directive in a peer's sentence would otherwise choose the
-         * recipient's model (and voice, and effort).  A sender the
-         * channel does not vouch for (#589: an unverified device in an
-         * encrypted Matrix room, perhaps the homeserver's own) chooses
-         * nothing either.  Left in the body as text, unapplied.
+         * Applied: the directive comes out of the text the AI sees,
+         * found where the sender's text is now.  Its values there
+         * are not read.  When a filter hid where that is, the text
+         * keeps the directive (it is only text).
          */
-        if (lc_inbound_message_get_overrides_allowed(msg) &&
-            lc_inbound_message_get_overrides_allowed(filtered_msg) &&
-            lc_inbound_message_get_sender_trusted(msg) &&
-            lc_inbound_message_get_sender_trusted(filtered_msg))
-        {
-            g_autofree gchar *own_stripped = NULL;
+        overrides = message_overrides(channel_user_id, msg, filtered_msg);
+        if (overrides != NULL) {
+            GHashTable *now = lc_app_parse_message_override(
+                effective_body, &stripped_body);
 
-            overrides = lc_app_parse_message_override(own_effective,
-                                                      &own_stripped);
-            /*
-             * Applied: the directive comes out of the text the AI sees,
-             * found where the sender's text is now.  Its values there
-             * are not read.  When a filter hid where that is, the text
-             * keeps the directive (it is only text).
-             */
-            if (overrides != NULL) {
-                GHashTable       *now;
-                g_autofree gchar *directive = NULL;
-                const gchar      *start;
-
-                now = lc_app_parse_message_override(effective_body,
-                                                    &stripped_body);
-                if (now != NULL)
-                    g_hash_table_unref(now);
-
-                /*
-                 * Narrowing only (#714): the directive is decided on the
-                 * sender's own text, so a filter plugin or a podomation
-                 * MODIFY that took it out of the body could no longer
-                 * stop it (since #711).  When the body as it is now no
-                 * longer holds the very directive the sender wrote, it
-                 * is not applied.  A rewrite can never add one: what is
-                 * applied is still only what the sender wrote.
-                 */
-                start = strstr(own_effective, "$OVERRIDE(");
-                directive = g_strndup(start,
-                                      (gsize)(strchr(start, ')') - start) + 1);
-                if (strstr(raw_body, directive) == NULL) {
-                    g_info("$OVERRIDE not applied: a filter removed it "
-                           "from the text ('%s')",
-                           lc_inbound_message_get_sender_id(filtered_msg));
-                    g_hash_table_unref(overrides);
-                    overrides = NULL;
-                    g_clear_pointer(&stripped_body, g_free);
-                }
-            }
-        } else {
-            overrides = NULL;
-            if (own_effective != NULL &&
-                strstr(own_effective, "$OVERRIDE(") != NULL)
-                g_info("$OVERRIDE ignored: the channel does not vouch "
-                       "for this message's text or sender ('%s')",
-                       lc_inbound_message_get_sender_id(filtered_msg));
+            if (now != NULL)
+                g_hash_table_unref(now);
         }
 
         if (overrides != NULL) {
@@ -12423,52 +12641,8 @@ process_msg_after_post_receive(
     /* ---- 3d. Inbound STT: dispatch to worker thread ---- */
     {
         SttCtx       *stt_ctx;
-        gboolean      need_stt = FALSE;
-        const gchar  *found_att_path = NULL;
-        const gchar  *found_att_mime = NULL;
-
-        if (self->audio_manager != NULL
-            && g_strcmp0(stt_override, "off") != 0)
-        {
-            LcAudioConfig *msg_ac;
-            gboolean       stt_active;
-
-            msg_ac = lc_config_resolve_audio_config(
-                self->config,
-                lc_inbound_message_get_channel_id(filtered_msg),
-                lc_inbound_message_get_room_id(filtered_msg));
-
-            stt_active = (stt_override != NULL)
-                ? TRUE
-                : (msg_ac != NULL
-                   && lc_audio_config_get_stt_enabled(msg_ac) == 1);
-
-            if (stt_active) {
-                GPtrArray *atts;
-
-                atts = lc_inbound_message_get_attachments(filtered_msg);
-                if (atts != NULL) {
-                    guint aidx;
-
-                    for (aidx = 0; aidx < atts->len; aidx++) {
-                        LcAttachment *att;
-
-                        att = (LcAttachment *)g_ptr_array_index(atts, aidx);
-                        if (lc_attachment_get_kind(att)
-                            != LC_ATTACHMENT_KIND_AUDIO)
-                            continue;
-
-                        found_att_path = lc_attachment_get_file_path(att);
-                        found_att_mime = lc_attachment_get_mime_type(att);
-                        if (found_att_path != NULL)
-                            need_stt = TRUE;
-                        break;  /* first audio attachment only */
-                    }
-                }
-            }
-
-            lc_audio_config_free(msg_ac);
-        }
+        LcAttachment *audio = heard ? NULL
+            : stt_attachment(self, filtered_msg, stt_override);
 
         /* Build the SttCtx that carries state to process_msg_after_stt */
         stt_ctx = g_slice_new0(SttCtx);
@@ -12482,28 +12656,10 @@ process_msg_after_post_receive(
         stt_ctx->effort_override      = g_steal_pointer(&effort_override);
         stt_ctx->guardian_override    = guardian_override;
 
-        if (need_stt) {
-            SttThreadData *td;
+        if (audio != NULL) {
+            SttThreadData *td = stt_thread_data_new(self, filtered_msg,
+                                                    audio, stt_override);
             GTask         *task;
-            LcHooks       *hooks;
-
-            hooks = lc_config_get_hooks(self->config);
-
-            td = g_slice_new0(SttThreadData);
-            td->audio_manager = g_object_ref(self->audio_manager);
-            g_weak_ref_init(&td->app, self);
-            td->hooks         = (hooks != NULL) ? lc_hooks_copy(hooks) : NULL;
-            td->att_path      = g_strdup(found_att_path);
-            td->att_mime      = g_strdup(found_att_mime);
-            td->channel_id    = g_strdup(
-                lc_inbound_message_get_channel_id(filtered_msg));
-            td->room_id       = g_strdup(
-                lc_inbound_message_get_room_id(filtered_msg));
-            td->sender_id     = g_strdup(
-                lc_inbound_message_get_sender_id(filtered_msg));
-            td->body          = g_strdup(
-                lc_inbound_message_get_body(filtered_msg));
-            td->stt_override  = g_strdup(stt_override);
 
             /* Later messages of the session wait for the transcript */
             td->place = receive_hold(self, filtered_msg, &td->queue_key);
@@ -12515,8 +12671,8 @@ process_msg_after_post_receive(
             return;  /* process_msg_after_stt runs from callback */
         }
 
-        /* No STT needed — continue synchronously */
-        process_msg_after_stt(stt_ctx, NULL);
+        /* No STT needed, or done — continue synchronously */
+        process_msg_after_stt(stt_ctx, transcript);
     }
 }
 

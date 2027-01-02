@@ -267,6 +267,15 @@ Thirty-two more messages of a conversation wait for a place, and 192 in all; one
 
 =!stop= is never held. It gives up the conversation's held messages, those behind them and its held replies, and answers "Stopped.". So does =chat.cancel= from clawtilla for one message. Other commands are not held either, and so overtake a held message: after =!close_session= it lands in the new conversation.
 
+**** A voice message
+(Since 0.55.0, VENTURE #1163; before, the rules saw a voice message as it came and never what was said in it.) Where =audio.stt= is on, a voice message is transcribed first and its rules run after that, and after the =pre_stt= and =post_stt= hooks: once, on =[Transcribed audio]: ...= with the caption in the next line, which is what the model is given. With a transcription that failed they see the message without that line. A =modify_message= replaces the transcript and the caption.
+
+One of a conversation is transcribed at a time. What comes after it waits, and its rules do not begin before those of the voice message. =!stop= and =chat.cancel= reach it in that time as well, and the deadline runs from the end of the transcription. Who may write to the agent at all is settled before, by the channel, and filter plugins come before it too; a rule on =event->sender= does not save the transcription, since a message is asked about once.
+
+Whether it is transcribed is settled before the rules. A rule that takes =$OVERRIDE(stt=off)= out of the text does not have it transcribed behind them.
+
+With no rule on =on_message= it is transcribed after the =post_receive= hooks, as before. With one, those hooks still get the message without the transcript, as do =pre_receive= hooks and filter plugins: what they look for in a text they do not find in a voice message.
+
 **** What a held reply keeps
 The typing indicator stays up, and a spoken reply is synthesised when the rules are done, from the text they left. With =track_messages= the message stays in the tracker until its reply is on its way, so a reply that was held when the process ended is not lost: the next start goes on with that turn, or asks the room to send the message again, and that reply goes through the rules as well.
 
@@ -286,7 +295,6 @@ When the agent is stopped, held messages are dropped; the log says how many. The
 :END:
 The rules see the fields in the tables above and nothing else. These reach the model, or a room, past them:
 
-- The transcript of a voice message: it is made after =on_message=, which sees the message as it came.
 - The sender's display name, which the sender chooses, and a message's attachments: that there are any, their names and what is in them.
 - What =pre_receive= hooks prepend is seen; what =post_receive= hooks and skills do is not.
 - What cron jobs, webhooks, the heartbeat, AI commands and subagents are asked and what they answer. So with the API's inject endpoint and the dashboard.

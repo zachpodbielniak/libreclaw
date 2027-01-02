@@ -10,7 +10,7 @@
  * for its far end; park->fail() fails; park->nest() waits in a main loop of
  * its own.  The `claude` is a shell script that answers "re WORD" to a
  * message that holds a word w-..., fails for w-error and writes each word to
- * the file "turns".
+ * the file "turns" and each prompt to "prompts".
  */
 
 #include <libreclaw.h>
@@ -541,13 +541,14 @@ fx_init_ex(
 		"word=$(printf '%%s' \"$prompt\" | grep -o 'w-[a-z0-9-]*' "
 		"| tail -1)\n"
 		"echo \"$word\" >> '%s/turns'\n"
+		"printf '%%s\\n' \"$prompt\" >> '%s/prompts'\n"
 		"while [ -e '%s/busy' ]; do sleep 0.05; done\n"
 		"case \"$word\" in w-error*) echo broken >&2; exit 1 ;; esac\n"
 		"printf '{\"type\":\"result\",\"subtype\":\"success\","
 		"\"is_error\":false,\"stop_reason\":\"end_turn\","
 		"\"result\":\"re %%s\",\"session_id\":\"sid\","
 		"\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}\\n' "
-		"\"$word\"\n", fx->dir, fx->dir);
+		"\"$word\"\n", fx->dir, fx->dir, fx->dir);
 	g_assert_true(g_file_set_contents(path, script, -1, NULL));
 	g_assert_cmpint(g_chmod(path, 0700), ==, 0);
 	g_setenv("CLAUDE_CODE_PATH", path, TRUE);
@@ -638,6 +639,7 @@ rows(Fx *fx)
                   "    => park->hold(\"{event->body}\")"
 #define BLOCK     " | lc_event->block_message(\"no\");\n"
 #define MODIFY    " | lc_event->modify_message(\"now w-changed\");\n"
+#define CHANGES   "    => lc_event->modify_message(\"now w-changed\");\n"
 #define SHORT     "    deadline_seconds: 1\n"
 #define PASSES    "    on_unfiltered: pass\n"
 
@@ -1435,6 +1437,51 @@ daemon_count(Daemon *daemon, const gchar *kind)
 	return n;
 }
 
+/* A daemon, and the app as its agent. */
+static void
+daemon_init(Daemon *daemon, Fx *fx, const gchar *rules, const gchar *extra)
+{
+	g_autoptr(GSocketAddress) address = NULL;
+	g_autofree gchar *path = NULL;
+
+	fx->dir = g_dir_make_tmp("lc-hold-XXXXXX", NULL);
+	path = g_build_filename(fx->dir, "agents.sock", NULL);
+	address = g_unix_socket_address_new(path);
+	daemon->got = g_string_new(NULL);
+	daemon->cancellable = g_cancellable_new();
+	daemon->service = g_socket_service_new();
+	g_assert_true(g_socket_listener_add_address(
+		G_SOCKET_LISTENER(daemon->service), address,
+		G_SOCKET_TYPE_STREAM, G_SOCKET_PROTOCOL_DEFAULT, NULL, NULL,
+		NULL));
+	g_signal_connect(daemon->service, "incoming",
+	                 G_CALLBACK(on_daemon_peer), daemon);
+	g_socket_service_start(daemon->service);
+
+	more_channels = g_strdup_printf("  clawtilla:\n"
+		"    enabled: true\n"
+		"    socket: %s\n"
+		"    agent_id: chief\n"
+		"    track_messages: \"true\"\n", path);
+	fx_init_ex(fx, NULL, rules, extra);
+	PUMP_UNTIL(daemon_count(daemon, "control.hello") == 1);
+}
+
+static void
+daemon_clear(Daemon *daemon, Fx *fx)
+{
+	g_cancellable_cancel(daemon->cancellable);
+	g_socket_service_stop(daemon->service);
+	g_clear_pointer(&more_channels, g_free);
+	fx_clear(fx);
+	pump_for(20);
+	g_clear_object(&daemon->service);
+	g_clear_object(&daemon->input);
+	g_clear_object(&daemon->peer);
+	g_clear_object(&daemon->cancellable);
+	g_string_free(daemon->got, TRUE);
+}
+
 /* One message that waits for its rules, one behind it, and a reply that
  * waits for its own. */
 static void
@@ -1442,31 +1489,10 @@ test_daemon_cancel(void)
 {
 	Fx fx = { 0 };
 	Daemon daemon = { 0 };
-	g_autoptr(GSocketAddress) address = NULL;
-	g_autofree gchar *path = NULL;
 	g_autofree gchar *outcome = NULL;
 
-	fx.dir = g_dir_make_tmp("lc-hold-XXXXXX", NULL);
-	path = g_build_filename(fx.dir, "agents.sock", NULL);
-	address = g_unix_socket_address_new(path);
-	daemon.got = g_string_new(NULL);
-	daemon.cancellable = g_cancellable_new();
-	daemon.service = g_socket_service_new();
-	g_assert_true(g_socket_listener_add_address(
-		G_SOCKET_LISTENER(daemon.service), address, G_SOCKET_TYPE_STREAM,
-		G_SOCKET_PROTOCOL_DEFAULT, NULL, NULL, NULL));
-	g_signal_connect(daemon.service, "incoming",
-	                 G_CALLBACK(on_daemon_peer), &daemon);
-	g_socket_service_start(daemon.service);
-
-	more_channels = g_strdup_printf("  clawtilla:\n"
-		"    enabled: true\n"
-		"    socket: %s\n"
-		"    agent_id: chief\n"
-		"    track_messages: \"true\"\n", path);
-	fx_init(&fx, NULL, HOLD_IN ";\n"
-	        "lc->on_response => park->hold(\"reply\");\n");
-	PUMP_UNTIL(daemon_count(&daemon, "control.hello") == 1);
+	daemon_init(&daemon, &fx, HOLD_IN ";\n"
+	            "lc->on_response => park->hold(\"reply\");\n", NULL);
 
 	daemon_send(&daemon, "chat.message_in", "m-1", ",\"body\":\"w-hold\"");
 	daemon_send(&daemon, "chat.message_in", "m-2", ",\"body\":\"w-two\"");
@@ -1490,17 +1516,7 @@ test_daemon_cancel(void)
 	pump_for(200);
 	g_assert_cmpuint(daemon_count(&daemon, "chat.message_out"), ==, 0);
 	assert_turns(&fx, "w-two ");
-
-	g_cancellable_cancel(daemon.cancellable);
-	g_socket_service_stop(daemon.service);
-	g_clear_pointer(&more_channels, g_free);
-	fx_clear(&fx);
-	pump_for(20);
-	g_clear_object(&daemon.service);
-	g_clear_object(&daemon.input);
-	g_clear_object(&daemon.peer);
-	g_clear_object(&daemon.cancellable);
-	g_string_free(daemon.got, TRUE);
+	daemon_clear(&daemon, &fx);
 }
 
 /* ── Settings ────────────────────────────────────────────────────── */
@@ -2463,6 +2479,411 @@ test_block_in_try(void)
 
 #endif /* HOLD_BASE */
 
+/* ── What was said in a voice message (VENTURE #1163) ────────────── */
+
+#define TEST_TYPE_EAR (test_ear_get_type())
+G_DECLARE_FINAL_TYPE(TestEar, test_ear, TEST, EAR, GObject)
+struct _TestEar { GObject parent_instance; };
+
+static gint ears;        /* transcriptions begun */
+static gint ear_closed;  /* they wait for this to be 0 */
+
+static const gchar *
+ear_name(LcSttProvider *self)
+{
+	(void)self;
+	return "ear";
+}
+
+static const gchar *const *
+ear_formats(LcSttProvider *self)
+{
+	static const gchar *const formats[] = { "audio/ogg", NULL };
+
+	(void)self;
+	return formats;
+}
+
+/* The file is what was said; "deaf" is a transcription that fails. */
+static void
+ear_thread(GTask *task, gpointer source, gpointer data,
+           GCancellable *cancellable)
+{
+	GBytes *audio = data;
+	g_autofree gchar *text = g_strndup(g_bytes_get_data(audio, NULL),
+	                                   g_bytes_get_size(audio));
+
+	(void)source;
+	(void)cancellable;
+	while (g_atomic_int_get(&ear_closed))
+		g_usleep(2000);
+	if (strcmp(text, "deaf") == 0)
+		g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_FAILED,
+		                        "nothing understood");
+	else
+		g_task_return_pointer(task, g_strdup(strcmp(text, "-") == 0
+			? "" : text), g_free);
+}
+
+static void
+ear_async(LcSttProvider *self, GBytes *audio, const gchar *mime_type,
+          GHashTable *options, GCancellable *cancellable,
+          GAsyncReadyCallback callback, gpointer user_data)
+{
+	g_autoptr(GTask) task = g_task_new(self, cancellable, callback,
+	                                   user_data);
+
+	(void)mime_type;
+	(void)options;
+	g_atomic_int_inc(&ears);
+	g_task_set_task_data(task, g_bytes_ref(audio),
+	                     (GDestroyNotify)g_bytes_unref);
+	g_task_run_in_thread(task, ear_thread);
+}
+
+static gchar *
+ear_finish(LcSttProvider *self, GAsyncResult *result, GError **error)
+{
+	(void)self;
+	return g_task_propagate_pointer(G_TASK(result), error);
+}
+
+static void
+test_ear_iface_init(LcSttProviderInterface *iface)
+{
+	iface->get_name = ear_name;
+	iface->get_supported_formats = ear_formats;
+	iface->transcribe_async = ear_async;
+	iface->transcribe_finish = ear_finish;
+}
+
+G_DEFINE_FINAL_TYPE_WITH_CODE(TestEar, test_ear, G_TYPE_OBJECT,
+	G_IMPLEMENT_INTERFACE(LC_TYPE_STT_PROVIDER, test_ear_iface_init))
+
+static void
+test_ear_class_init(TestEarClass *klass)
+{
+	(void)klass;
+}
+
+static void
+test_ear_init(TestEar *self)
+{
+	(void)self;
+}
+
+#define EAR "audio:\n" \
+            "  stt:\n" \
+            "    enabled: true\n" \
+            "    provider: ear\n"
+
+static void
+ear_register(Fx *fx)
+{
+	g_autoptr(TestEar) ear = g_object_new(TEST_TYPE_EAR, NULL);
+
+	g_atomic_int_set(&ears, 0);
+	g_atomic_int_set(&ear_closed, 0);
+	lc_audio_manager_register_stt(lc_app_peek_audio_manager(fx->app),
+	                              LC_STT_PROVIDER(ear));
+}
+
+static void
+ear_init(Fx *fx, const gchar *rules, const gchar *extra)
+{
+	g_autofree gchar *all = g_strconcat(EAR, extra, NULL);
+
+	fx_init_ex(fx, NULL, rules, all);
+	ear_register(fx);
+}
+
+/* A voice message on @channel that says @words. */
+static void
+speak_on(
+	Fx          *fx,
+	LcChannel   *channel,
+	const gchar *id,
+	const gchar *room,
+	const gchar *caption,
+	const gchar *words
+){
+	static guint n;
+	g_autofree gchar *name = g_strdup_printf("voice-%u.ogg", n++);
+	g_autofree gchar *path = g_build_filename(fx->dir, name, NULL);
+	g_autoptr(LcInboundMessage) msg = lc_inbound_message_new(
+		lc_channel_get_id(channel), "someone", "Someone", room, "th",
+		caption, 0);
+	g_autoptr(LcAttachment) audio = lc_attachment_new(
+		LC_ATTACHMENT_KIND_AUDIO, name, "audio/ogg", NULL, path,
+		(gint64)strlen(words));
+
+	g_assert_true(g_file_set_contents(path, words, -1, NULL));
+	lc_inbound_message_add_attachment(msg, audio);
+	lc_inbound_message_set_message_id(msg, id);
+	g_signal_emit_by_name(channel, "message-received", msg);
+}
+
+static void
+speak(Fx *fx, const gchar *room, const gchar *caption, const gchar *words)
+{
+	speak_on(fx, LC_CHANNEL(fx->sink), NULL, room, caption, words);
+}
+
+/* All the CLI was given. */
+static gchar *
+prompts(Fx *fx)
+{
+	g_autofree gchar *path = g_build_filename(fx->dir, "prompts", NULL);
+	gchar *text = NULL;
+
+	if (!g_file_get_contents(path, &text, NULL, NULL))
+		return g_strdup("");
+	return text;
+}
+
+/* A word that is blocked as text is blocked as voice, and the rules see a
+ * message once, as the model is given it. */
+static void
+test_voice_is_seen(void)
+{
+	Fx fx = { 0 };
+
+	ear_init(&fx, "lc->on_message => park->note(\"{event->body}\");\n"
+	         "lc->on_message where event->body =~ \"secret\"\n"
+	         "    => lc_event->block_message(\"no\");\n", NULL);
+	speak(&fx, "r", "", "w-secret");
+	PUMP_UNTIL(notes->len == 1);
+	pump_for(300);
+	g_assert_cmpuint(notes->len, ==, 1);
+	g_assert_cmpstr(g_ptr_array_index(notes, 0), ==,
+	                "[Transcribed audio]: w-secret");
+	assert_turns(&fx, "");
+	g_assert_cmpuint(fx.sink->sent->len, ==, 0);
+
+	speak(&fx, "r", "a caption", "w-good");
+	PUMP_UNTIL(count_sent(&fx, "re w-good") == 1);
+	g_assert_cmpuint(notes->len, ==, 2);
+	g_assert_cmpstr(g_ptr_array_index(notes, 1), ==,
+	                "[Transcribed audio]: w-good\na caption");
+	g_assert_cmpint(g_atomic_int_get(&ears), ==, 2);
+	{
+		g_autofree gchar *got = prompts(&fx);
+
+		g_assert_nonnull(strstr(got, ": [Transcribed audio]: w-good\n"
+		                             "a caption\n"));
+	}
+	fx_clear(&fx);
+}
+
+static void
+test_voice_changed(void)
+{
+	Fx fx = { 0 };
+	g_autofree gchar *got = NULL;
+
+	ear_init(&fx, "lc->on_message where event->body =~ \"heard\"\n"
+	         CHANGES, NULL);
+	speak(&fx, "r", "", "w-heard");
+	PUMP_UNTIL(fx.sink->sent->len == 1);
+	assert_turns(&fx, "w-changed ");
+	got = prompts(&fx);
+	g_assert_null(strstr(got, "w-heard"));
+	g_assert_null(strstr(got, "Transcribed"));
+	g_assert_cmpint(g_atomic_int_get(&ears), ==, 1);
+	fx_clear(&fx);
+}
+
+/* Nothing understood, and nothing said: as the model is given it. */
+static void
+test_voice_without_words(void)
+{
+	Fx fx = { 0 };
+
+	ear_init(&fx, "lc->on_message => park->note(\"{event->body}\");\n", NULL);
+	speak(&fx, "r", "w-caption", "deaf");
+	PUMP_UNTIL(fx.sink->sent->len == 1);
+	speak(&fx, "r", "w-empty", "-");
+	PUMP_UNTIL(fx.sink->sent->len == 2);
+	g_assert_cmpuint(notes->len, ==, 2);
+	g_assert_cmpstr(g_ptr_array_index(notes, 0), ==, "w-caption");
+	g_assert_cmpstr(g_ptr_array_index(notes, 1), ==,
+	                "[Transcribed audio]: \nw-empty");
+	assert_turns(&fx, "w-caption w-empty ");
+	fx_clear(&fx);
+}
+
+/* The rules of what comes meanwhile do not begin before the voice
+ * message's, nor does any of it pass it while those wait. */
+static void
+test_voice_order(void)
+{
+	Fx fx = { 0 };
+
+	ear_init(&fx, "lc->on_message => park->note(\"{event->body}\");\n"
+	         HOLD_IN ";\n", NULL);
+	g_atomic_int_set(&ear_closed, 1);
+	speak(&fx, "r", "", "w-hold");
+	say(&fx, "r", "w-two");
+	speak(&fx, "r", "", "w-three");
+	say(&fx, "other", "w-other");
+	PUMP_UNTIL(count_sent(&fx, "re w-other") == 1);
+	pump_for(200);
+	g_assert_cmpint(g_atomic_int_get(&ears), ==, 1);
+	g_assert_cmpuint(notes->len, ==, 1);
+
+	g_atomic_int_set(&ear_closed, 0);
+	PUMP_UNTIL(notes->len == 4);
+	g_assert_cmpstr(g_ptr_array_index(notes, 1), ==,
+	                "[Transcribed audio]: w-hold");
+	g_assert_cmpstr(g_ptr_array_index(notes, 2), ==, "w-two");
+	g_assert_cmpstr(g_ptr_array_index(notes, 3), ==,
+	                "[Transcribed audio]: w-three");
+	pump_for(200);
+	assert_turns(&fx, "w-other ");
+	answer("w-hold", TRUE);
+	PUMP_UNTIL(fx.sink->sent->len == 4);
+	assert_turns(&fx, "w-other w-hold w-two w-three ");
+	g_assert_cmpint(g_atomic_int_get(&ears), ==, 2);
+	fx_clear(&fx);
+}
+
+/* A person's stop, while it is transcribed and while its rule waits. */
+static void
+test_voice_stop(gconstpointer data)
+{
+	gboolean rule = GPOINTER_TO_INT(data);
+	Fx fx = { 0 };
+
+	ear_init(&fx, HOLD_IN ";\n", NULL);
+	g_atomic_int_set(&ear_closed, !rule);
+	speak(&fx, "r", "", "w-hold");
+	say(&fx, "r", "w-behind");
+	if (rule)
+		PUMP_UNTIL(waiting("w-hold") == 1);
+	else
+		PUMP_UNTIL(g_atomic_int_get(&ears) == 1);
+	say(&fx, "r", "!stop");
+	PUMP_UNTIL(fx.sink->sent->len == 1);
+	g_assert_cmpstr(sent(&fx, 0), ==, "r|th|Stopped.");
+	g_assert_cmpuint(lc_app_test_count_received(fx.app), ==, 0);
+	g_atomic_int_set(&ear_closed, 0);
+	pump_for(300);
+	g_assert_cmpuint(parked->len, ==, rule ? 1 : 0);
+	g_assert_cmpuint(cancelled, ==, rule ? 1 : 0);
+	assert_turns(&fx, "");
+
+	speak(&fx, "r", "", "w-next");
+	PUMP_UNTIL(count_sent(&fx, "re w-next") == 1);
+	fx_clear(&fx);
+}
+
+/* clawtilla's cancel of it alone: what was behind it goes on at once. */
+static void
+test_voice_daemon_cancel(gconstpointer data)
+{
+	gboolean rule = GPOINTER_TO_INT(data);
+	Fx fx = { 0 };
+	Daemon daemon = { 0 };
+	LcChannel *channel;
+	g_autofree gchar *outcome = NULL;
+
+	daemon_init(&daemon, &fx, HOLD_IN ";\n", EAR);
+	ear_register(&fx);
+	channel = lc_channel_manager_get_channel(
+		lc_app_get_channel_manager(fx.app), "clawtilla");
+	g_atomic_int_set(&ear_closed, !rule);
+	speak_on(&fx, channel, "m-1", "desk", "", "w-hold");
+	speak_on(&fx, channel, "m-2", "desk", "w-two", "deaf");
+	if (rule)
+		PUMP_UNTIL(waiting("w-hold") == 1);
+	else
+		PUMP_UNTIL(g_atomic_int_get(&ears) == 1);
+	outcome = daemon_cancel(&daemon, "m-1");
+	g_assert_cmpstr(outcome, ==, "dropped");
+	if (!rule)
+		PUMP_UNTIL(g_atomic_int_get(&ears) == 2);
+	g_atomic_int_set(&ear_closed, 0);
+	PUMP_UNTIL(daemon_count(&daemon, "chat.message_out") == 1);
+	assert_turns(&fx, "w-two ");
+	daemon_clear(&daemon, &fx);
+}
+
+/* The app goes, while it is transcribed and while its rule waits. */
+static void
+test_voice_app_stop(gconstpointer data)
+{
+	gboolean rule = GPOINTER_TO_INT(data);
+	Fx fx = { 0 };
+
+	ear_init(&fx, HOLD_IN ";\n", NULL);
+	g_atomic_int_set(&ear_closed, !rule);
+	speak(&fx, "r", "", "w-hold");
+	if (rule)
+		PUMP_UNTIL(waiting("w-hold") == 1);
+	else
+		PUMP_UNTIL(g_atomic_int_get(&ears) == 1);
+	fx_stop(&fx);
+	g_atomic_int_set(&ear_closed, 0);
+	pump_for(300);
+	assert_turns(&fx, "");
+	fx_clear(&fx);
+}
+
+/*
+ * Whether it is transcribed is settled before the rules: one that takes the
+ * sender's stt=off out of the text does not bring words in behind them.
+ */
+static void
+test_voice_settled_before(void)
+{
+	Fx fx = { 0 };
+
+	ear_init(&fx, "lc->on_message where event->body =~ \"stt=off\"\n"
+	         CHANGES, NULL);
+	speak(&fx, "r", "$OVERRIDE(stt=off) w-quiet", "w-loud");
+	PUMP_UNTIL(fx.sink->sent->len == 1);
+	assert_turns(&fx, "w-changed ");
+	g_assert_cmpint(g_atomic_int_get(&ears), ==, 0);
+	fx_clear(&fx);
+}
+
+/* With no rule on messages it is transcribed where it always was, after the
+ * post_receive hooks, and the prompt is the same. */
+static void
+test_voice_without_rules(gconstpointer data)
+{
+	gboolean rule = GPOINTER_TO_INT(data);
+	Fx fx = { 0 };
+	g_autofree gchar *got = NULL;
+	g_autofree gchar *hooked = g_build_filename(g_get_home_dir(), "hooked",
+	                                            NULL);
+
+	g_unlink(hooked);
+	ear_init(&fx, rule
+	         ? "lc->on_message => park->note(\"{event->body}\");\n"
+	         : "lc->on_response => park->note(\"x\");\n",
+	         "hooks:\n"
+	         "  enabled: \"true\"\n"
+	         "  post_receive:\n"
+	         "    - \"echo hooked; touch $HOME/hooked\"\n");
+	g_atomic_int_set(&ear_closed, 1);
+	speak(&fx, "r", "a caption", "w-heard");
+	PUMP_UNTIL(g_atomic_int_get(&ears) == 1);
+	g_assert_cmpint(g_file_test(hooked, G_FILE_TEST_EXISTS), ==, !rule);
+	g_atomic_int_set(&ear_closed, 0);
+	PUMP_UNTIL(fx.sink->sent->len == 1);
+	g_assert_cmpint(g_atomic_int_get(&ears), ==, 1);
+	got = prompts(&fx);
+	g_test_message("%s", got);
+	g_assert_nonnull(strstr(got, ": [Transcribed audio]: w-heard\n"
+	                             "hooked\n"));
+	g_assert_nonnull(strstr(got, "\na caption\n"));
+	if (rule)
+		g_assert_cmpstr(g_ptr_array_index(notes, 0), ==,
+		                "[Transcribed audio]: w-heard\na caption");
+	fx_clear(&fx);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -2552,6 +2973,37 @@ main(int argc, char *argv[])
 	                test_block_while_cancelled);
 	g_test_add_func("/pod-hold/block-in-try", test_block_in_try);
 #endif
+
+	g_test_add_func("/pod-hold/voice/seen", test_voice_is_seen);
+	g_test_add_func("/pod-hold/voice/changed", test_voice_changed);
+	g_test_add_func("/pod-hold/voice/no-words", test_voice_without_words);
+	g_test_add_func("/pod-hold/voice/order", test_voice_order);
+	for (i = 0; i < 2; i++) {
+		static const gchar *const phases[] = { "hearing", "rule" };
+		static const struct {
+			const gchar  *name;
+			GTestDataFunc test;
+		} stops[] = {
+			{ "stop", test_voice_stop },
+			{ "daemon", test_voice_daemon_cancel },
+			{ "app", test_voice_app_stop },
+		};
+
+		for (end = 0; end < G_N_ELEMENTS(stops); end++) {
+			g_autofree gchar *path = g_strdup_printf(
+				"/pod-hold/voice/%s/%s", stops[end].name,
+				phases[i]);
+
+			g_test_add_data_func(path, GINT_TO_POINTER(i),
+			                     stops[end].test);
+		}
+	}
+	g_test_add_func("/pod-hold/voice/settled-before",
+	                test_voice_settled_before);
+	g_test_add_data_func("/pod-hold/voice/hooks/no-rule",
+	                     GINT_TO_POINTER(FALSE), test_voice_without_rules);
+	g_test_add_data_func("/pod-hold/voice/hooks/rule",
+	                     GINT_TO_POINTER(TRUE), test_voice_without_rules);
 
 	rc = g_test_run();
 	g_clear_pointer(&spoken, g_free);
