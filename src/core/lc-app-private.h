@@ -116,6 +116,15 @@ void lc_app_test_record_usage_total(LcApp       *self,
 guint lc_app_test_count_received(LcApp *self);
 
 /*
+ * lc_app_test_forget_notices:
+ * @self: an #LcApp
+ *
+ * As if the minute were over in which a room is not told again that a
+ * message was not filtered.
+ */
+void lc_app_test_forget_notices(LcApp *self);
+
+/*
  * lc_app_test_heartbeat:
  * @self: a started #LcApp
  *

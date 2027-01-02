@@ -128,7 +128,7 @@ These events are emitted by the =lc_event= module when the corresponding librecl
 | Event                  | Payload                                                        | Description                                     |
 |------------------------+----------------------------------------------------------------+-------------------------------------------------|
 | =on_message=           | =sender=, =channel=, =room=, =body=, =thread_id=, =origin=, =sender_name=, =attachment_count=, =attachment_names=, =attachment_types=, =transcribed= | Inbound message received (before AI processing) |
-| =on_response=          | =session_key=, =body=, =html_body=, =model=, =channel=, =room=, =thread_id= | AI response generated (before delivery) |
+| =on_response=          | =session_key=, =body=, =html_body=, =model=, =channel=, =room=, =thread_id=, =origin= | A reply, or the output of a job (before delivery) |
 | =on_message_delivered= | =channel=, =room=, =body=                                      | Message successfully delivered to channel       |
 | =on_message_failed=    | =channel=, =room=, =body=, =error=                             | Message delivery failed                         |
 
@@ -168,6 +168,41 @@ Names, types and the other things that stand around a message in the prompt (the
 A type is what the sender says it is, and nobody compares it with the file: the rule for pictures above keeps out who sends something else by mistake, not who lies about it.
 
 The path of a file is in the prompt and in no field: the channel makes it, where it stores the file, of the name it has. It is not cleaned, or it would not open the file. One with a line break or the like in it is given as a symbolic link beside the file, =attachment-= and sixteen letters and digits. What is /in/ a file no rule sees, except for a voice message.
+
+**** Where a text is from
+:PROPERTIES:
+:CUSTOM_ID: origin
+:END:
+(Since 0.55.0, VENTURE #1163; before, =origin= was always empty and only a channel's messages and their replies went through the rules.) =origin= is one of these words, on both events. libreclaw sets it by the way the text came; nothing in the text, a name or a channel's id changes it.
+
+| =origin=    | =on_message=                                          | =on_response=                                                                  | =session_key= there            |
+|-------------+-------------------------------------------------------+--------------------------------------------------------------------------------+--------------------------------|
+| =message=   | Somebody wrote it in a channel, or reacted to a reply | The reply to that, also one that is resumed after a restart                    | the conversation               |
+| =cron=      | /(none)/                                              | What a cron job sends: an answer, a command's output, a report, a thread dump  | =cron::NAME=                   |
+| =webhook=   | The body of a request to an endpoint in =prompt= mode | What an endpoint sends, in every mode; once for each room and user it goes to  | =webhook::NAME=                |
+| =heartbeat= | /(none)/                                              | The heartbeat's answer                                                         | =heartbeat::=                  |
+| =command=   | /(none)/                                              | What a command of the configuration sends, a prompt's answer or a shell's output | the conversation it was asked in |
+| =subagent=  | /(none)/                                              | The report of a finished job                                                   | the conversation that began it |
+
+#+begin_example
+# No request from outside may speak of passwords, a person in a room may
+lc->on_message where event->origin == "webhook" && event->body =~ "(?i)password"
+    => lc_event->block_message("not by webhook");
+
+# A rule for replies as it was before 0.55.0
+lc->on_response where event->origin == "message" && event->body =~ "..."
+    => lc_event->block_message("...");
+#+end_example
+
+/A rule without =origin= sees all of it./ So a rule that lets only certain senders, channels or rooms by, and blocks the rest, now also blocks webhooks: for a request =sender= and =channel= are =webhook=, =sender_name= is the endpoint's name, and =room= is empty.
+
+What is no reply is held, limited, given up and timed as a reply is ([[#message-rules][Messages that wait for their rules]]): in the order of its =session_key=, one at a time. Sixty-four messages of one wait at most, and 16 MiB of text; more, as from a webhook that is called without end, are dropped and logged. =!stop= gives up what was asked for in the conversation, a command's output and a subagent's report, with its replies; a report can still be read with =!subagent result=. Of what comes by itself it gives up nothing.
+
+One that a rule blocks is dropped without a word, however often it comes. Of one that was /not filtered/ the room is told "An automatic message was not sent: its filter did not finish." when it is a cron job's, a webhook's or the heartbeat's. That is said once for each job and room, and not again until the rules have decided on one of that job's messages.
+
+A webhook's caller gets =200= and ={"status":"accepted"}= as soon as the request is taken, whatever the rules say of its body, and is told nothing later. The rules see the body alone, and the prompt around it is the endpoint's; =modify_message= changes what stands in the place of ={{body}}=. The body of a request in =raw= mode goes to a room and not to the model, so it is an =on_response=; in =shell_command= mode the command is given it, and its output is the =on_response=.
+
+What a rule itself sends, with =send_message= or =send_notice=, goes through no rule.
 
 *** Provider Health
 /libreclaw does not emit these./ It keeps no provider health (VENTURE #1002), so a rule on them never fires unless the embedding program owns an =LcProviderHealth= and forwards its signal. What a conversation does when its backend refuses is =ai.fallbacks=. For the same reason =dump_providers= has nothing to list and =reset_provider= nothing to reset.
@@ -237,7 +272,7 @@ Only the reply as a whole is filtered. While a rule may be on =on_response=, wha
 Other limits:
 
 - A rule that fails stops the later rules of the same pod for that event. Other pods still run theirs. After five failures in a row a pod is off for 60 seconds, and one more failure then turns it off again (the engine's defaults). A message is not filtered then, and =on_unfiltered= decides what becomes of it, for all of those 60 seconds.
-- =!= commands and plugin commands are handled before =on_message=. The API's inject endpoint and the dashboard's chat run neither =on_message= nor =on_response=.
+- =!= commands and plugin commands are handled before =on_message=. What a command of the configuration answers is an =on_response=. The API's inject endpoint and the dashboard's chat run neither event.
 - Other events the engine drops (a full queue, a stop, a reload) never run their rules. libreclaw logs nothing about them.
 - A blocked or changed reply stays in the model's own session as the model wrote it, so a later turn may repeat it, and the dashboard's history, read from that transcript, shows it.
 - =pre_receive= hooks, and the audit log when it records message text, see the original inbound text.
@@ -343,16 +378,19 @@ The rules see the fields in the tables above and nothing else. These reach the m
 - What is in a message's files, and where they are stored. Their number, names and types are fields.
 - What is said in audio that was not transcribed: where the transcription failed or the file was too large, every audio file after the first, and audio that was sent as a plain file. =event->transcribed= tells the first two from a voice message that was heard.
 - What =pre_receive= hooks prepend is seen; what =post_receive= hooks and skills do is not.
-- What cron jobs, webhooks, the heartbeat, AI commands and subagents are asked and what they answer. So with the API's inject endpoint and the dashboard.
-- Command answers. =!upgrade= and =!check-upgrade= give an error of git or of the build as it is, in the room they are used in; who may use them is in =session.command_allowed_users=.
+- What cron jobs, the heartbeat, the commands of the configuration and subagents are asked. The operator wrote it, or the agent, whose own text an =on_message= is not.
+- What the API and the dashboard do: a prompt through the inject endpoint or the dashboard's chat with its answer, and messages sent with the API's =send= and broadcast. Whoever calls them has a key, and gets an answer in the same request. An agent can send with them as well, and with the Matrix tools it may have.
+- That the guardian has blocked a message, which is always the same sentence.
+- The answers of built-in and plugin commands, which have to work when the rules do not: =!status=, =!subagent result=, =!upgrade=. =!upgrade= and =!check-upgrade= give an error of git or of the build as it is, in the room they are used in; who may use them is in =session.command_allowed_users=.
+- The lines libreclaw itself writes: that it is still working, is back, or is busy, and what it tells a room of a message a restart cut off. And the operator's text in =startup.notify=.
 - The sentence that says why a turn failed. That is one of a few of libreclaw's own, by the kind of the error: a limit that is used up, a login that has expired, a provider that is down, a timeout. What the error itself said is in the log, and clawtilla gets its first line with the failed reply (since 0.55.0; before, the room was sent that line).
 
 Do not rely on a rule for these. Who may write to the agent at all is the channel's allow list to say.
 
 **** Fields and calls from C
-Every field in the tables above is always there for =on_message= and =on_response=, as an empty string when there is nothing to say. =thread_id= is in both, and =origin= is always empty.
+Every field in the tables above is always there for =on_message= and =on_response=, as an empty string when there is nothing to say. =thread_id= and =origin= are in both.
 
-Nobody who calls =lc_podomation_filter_inbound()= or =_outbound()= in C can wait: a rule that does is given up there, and =on_unfiltered= decides. libreclaw itself does not call them any more.
+For a caller of =lc_podomation_filter_inbound()= or =_outbound()= in C =origin= is =message=. Nobody who calls them can wait: a rule that does is given up there, and =on_unfiltered= decides. libreclaw itself does not call them any more.
 
 Rules see the engine as it is when the message comes, before events that are queued behind another rule. The ="event-fired"= signal of the =lc_event= template is no longer emitted for these two events.
 

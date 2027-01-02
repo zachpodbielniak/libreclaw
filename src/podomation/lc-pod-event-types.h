@@ -38,7 +38,7 @@ G_BEGIN_DECLS
  * LC_POD_EVENT_RESPONSE_GENERATED:
  *
  * AI response generated (before delivery). Payload:
- *  session_key, body, html_body, model, channel, room
+ *  session_key, body, html_body, model, channel, room, thread_id, origin
  */
 #define LC_POD_EVENT_RESPONSE_GENERATED  "on_response"
 

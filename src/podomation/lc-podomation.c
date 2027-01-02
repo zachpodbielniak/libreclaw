@@ -1001,13 +1001,20 @@ field(const gchar *text)
 	return g_variant_new_take_string(g_utf8_make_valid(text, -1));
 }
 
+static const gchar *const origin_names[] = {
+	"message", "cron", "webhook", "heartbeat", "command", "subagent"
+};
+
 /*
  * Every field is there, an empty string when there is nothing: a rule's
  * condition on one that is missing is false and would let the message by.
  */
 static GVariant *
-inbound_fields(const LcInboundMessage *msg, guint transcribed)
-{
+inbound_fields(
+	LcPodOrigin             origin,
+	const LcInboundMessage *msg,
+	guint                   transcribed
+){
 	g_autofree gchar *name = lc_clean_label(
 		lc_inbound_message_get_sender_name(msg));
 	GPtrArray *attachments = lc_inbound_message_get_attachments(msg);
@@ -1038,7 +1045,7 @@ inbound_fields(const LcInboundMessage *msg, guint transcribed)
 		"room",      field(lc_inbound_message_get_room_id(msg)),
 		"body",      field(lc_inbound_message_get_body(msg)),
 		"thread_id", field(lc_inbound_message_get_thread_id(msg)),
-		"origin",    field(NULL),
+		"origin",    field(origin_names[origin]),
 		"sender_name",      field(name),
 		"attachment_count", g_variant_new_int64(count),
 		"attachment_names", field(names->str),
@@ -1049,6 +1056,7 @@ inbound_fields(const LcInboundMessage *msg, guint transcribed)
 
 static GVariant *
 outbound_fields(
+	LcPodOrigin              origin,
 	const LcOutboundMessage *msg,
 	const gchar             *session,
 	const gchar             *model
@@ -1061,6 +1069,7 @@ outbound_fields(
 		"thread_id",   field(lc_outbound_message_get_thread_id(msg)),
 		"session_key", field(session),
 		"model",       field(model),
+		"origin",      field(origin_names[origin]),
 		NULL);
 }
 
@@ -1107,6 +1116,7 @@ lc_podomation_filter_needed(
 gboolean
 lc_podomation_filter_begin_inbound(
 	LcPodomation            *self,
+	LcPodOrigin              origin,
 	const LcInboundMessage  *msg,
 	guint                    transcribed,
 	const gchar             *session,
@@ -1117,13 +1127,14 @@ lc_podomation_filter_begin_inbound(
 	gpointer                 user_data
 ){
 	return filter_begin(self, LC_POD_FILTER_INBOUND, session,
-	                    inbound_fields(msg, transcribed), request, verdict, body, done,
-	                    user_data);
+	                    inbound_fields(origin, msg, transcribed), request,
+	                    verdict, body, done, user_data);
 }
 
 gboolean
 lc_podomation_filter_begin_outbound(
 	LcPodomation             *self,
+	LcPodOrigin               origin,
 	const LcOutboundMessage  *msg,
 	const gchar              *session,
 	const gchar              *model,
@@ -1134,8 +1145,8 @@ lc_podomation_filter_begin_outbound(
 	gpointer                  user_data
 ){
 	return filter_begin(self, LC_POD_FILTER_OUTBOUND, session,
-	                    outbound_fields(msg, session, model), request,
-	                    verdict, body, done, user_data);
+	                    outbound_fields(origin, msg, session, model),
+	                    request, verdict, body, done, user_data);
 }
 
 void
@@ -1159,8 +1170,9 @@ lc_podomation_filter_inbound(LcPodomation           *self,
 	g_return_val_if_fail(LC_IS_PODOMATION(self), NULL);
 	g_return_val_if_fail(msg != NULL, NULL);
 
-	lc_podomation_filter_begin_inbound(self, msg, 0, NULL, NULL, &verdict,
-	                                   &body, NULL, NULL);
+	lc_podomation_filter_begin_inbound(self, LC_POD_ORIGIN_MESSAGE, msg, 0,
+	                                   NULL, NULL, &verdict, &body, NULL,
+	                                   NULL);
 	if (verdict != LC_POD_FILTER_PASS)
 		return NULL;
 
@@ -1226,8 +1238,9 @@ lc_podomation_filter_outbound(LcPodomation            *self,
 	g_return_val_if_fail(LC_IS_PODOMATION(self), NULL);
 	g_return_val_if_fail(msg != NULL, NULL);
 
-	lc_podomation_filter_begin_outbound(self, msg, NULL, NULL, NULL,
-	                                    &verdict, &body, NULL, NULL);
+	lc_podomation_filter_begin_outbound(self, LC_POD_ORIGIN_MESSAGE, msg,
+	                                    NULL, NULL, NULL, &verdict, &body,
+	                                    NULL, NULL);
 	if (verdict != LC_POD_FILTER_PASS)
 		return NULL;
 

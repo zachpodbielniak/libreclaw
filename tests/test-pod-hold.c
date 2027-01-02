@@ -17,7 +17,12 @@
 #include "core/lc-app-private.h"
 #ifndef HOLD_BASE
 #include "podomation/lc-podomation-private.h"
+#else
+#define lc_app_test_forget_notices(app) ((void)(app))
 #endif
+
+#include "channel/lc-webhook-channel-private.h"
+#include "cron/lc-cron-scheduler-private.h"
 
 #include <gio/gunixsocketaddress.h>
 #include <glib/gstdio.h>
@@ -425,6 +430,7 @@ typedef struct {
 } Fx;
 
 static gchar   *more_channels;   /* of the configuration, or NULL */
+static gchar   *more_ai;         /* the same */
 static gboolean no_pod;          /* without the pod made from lc_event */
 
 /*
@@ -449,6 +455,7 @@ write_config(
 		"  provider: claude-code\n"
 		"  model: opus\n"
 		"  steer: false\n"
+		"%s"
 		"session:\n"
 		"  persist_dir: %s/state\n"
 		"  command_allowed_users: [\"someone\"]\n"
@@ -463,7 +470,7 @@ write_config(
 		"    %s\n"
 		"    %s\n"
 		"%s",
-		fx->dir, fx->dir,
+		fx->dir, more_ai != NULL ? more_ai : "", fx->dir,
 		more_channels != NULL ? more_channels : "",
 		settings != NULL ? "  message_rules:\n" : "",
 		settings != NULL ? settings : "",
@@ -1086,16 +1093,19 @@ test_fields(void)
 	        "lc->on_response => park->note(\"out [{event->session_key}]"
 	        "[{event->channel}][{event->room}][{event->thread_id}]"
 	        "[{event->html_body}]\");\n"
+	        "lc->on_response where event->origin == \"message\"\n"
+	        "    => park->note(\"origin\");\n"
 	        "lc->on_response where event->model =~ \".\"\n"
 	        "    => park->note(\"model\");\n");
 	say(&fx, "r", "w-a");
 	PUMP_UNTIL(fx.sink->sent->len == 1);
-	g_assert_cmpuint(notes->len, ==, 3);
+	g_assert_cmpuint(notes->len, ==, 4);
 	g_assert_cmpstr(g_ptr_array_index(notes, 0), ==,
-	                "in [someone][sink][r][th][]");
+	                "in [someone][sink][r][th][message]");
 	g_assert_true(g_str_has_prefix(g_ptr_array_index(notes, 1),
 	                               "out [sink:r"));
-	g_assert_cmpstr(g_ptr_array_index(notes, 2), ==, "model");
+	g_assert_cmpstr(g_ptr_array_index(notes, 2), ==, "origin");
+	g_assert_cmpstr(g_ptr_array_index(notes, 3), ==, "model");
 	fx_clear(&fx);
 }
 
@@ -1966,7 +1976,8 @@ begin(
 	g_autofree gchar *changed = NULL;
 
 	memset(told, 0, sizeof *told);
-	if (lc_podomation_filter_begin_inbound(pod, msg, 0, session, request,
+	if (lc_podomation_filter_begin_inbound(pod,
+		LC_POD_ORIGIN_MESSAGE, msg, 0, session, request,
 	                                       &told->verdict, &changed,
 	                                       on_told, told)) {
 		told->told = TRUE;
@@ -2331,7 +2342,8 @@ test_places_of_all(void)
 		LcPodFilterVerdict verdict;
 		g_autofree gchar *body = NULL;
 
-		g_assert_false(lc_podomation_filter_begin_outbound(pod, reply,
+		g_assert_false(lc_podomation_filter_begin_outbound(pod,
+			LC_POD_ORIGIN_MESSAGE, reply,
 			"s0", "m", &requests[n], &verdict, &body, on_told,
 			&told[n]));
 		memset(&told[n], 0, sizeof told[n]);
@@ -3082,6 +3094,501 @@ test_error_words(void)
 #undef WORDS
 }
 
+/* ── What is no reply, and a webhook's body (VENTURE #1163) ──────── */
+
+/* Each way there is for something to come out of the agent by itself, or
+ * for a command.  What each says holds its name. */
+typedef enum {
+	JOB_CRON,
+	JOB_CRON_SHELL,
+	JOB_HEARTBEAT,
+	JOB_COMMAND,
+	JOB_COMMAND_SHELL,
+	JOB_HOOK,
+	JOB_HOOK_RAW,
+	JOB_HOOK_SHELL,
+	JOB_SUBAGENT,
+	N_JOBS
+} Job;
+
+static const struct {
+	const gchar *name;
+	const gchar *origin;
+	const gchar *key;     /* the session_key of its on_response */
+	const gchar *says;    /* in its message */
+	gboolean     alone;   /* nobody asked for it */
+} jobs[N_JOBS] = {
+	{ "cron", "cron", "cron::ai", "re w-cron", TRUE },
+	{ "cron-shell", "cron", "cron::shell", "cron-shell", TRUE },
+	{ "heartbeat", "heartbeat", "heartbeat::", "re w-heart", TRUE },
+	{ "command", "command", "sink:r:someone", "re w-command", FALSE },
+	{ "command-shell", "command", "sink:r:someone", "command-shell",
+	  FALSE },
+	{ "webhook", "webhook", "webhook::prompt", "re w-hook", TRUE },
+	{ "webhook-raw", "webhook", "webhook::raw", "w-hook", TRUE },
+	{ "webhook-shell", "webhook", "webhook::shell", "hook-shell", TRUE },
+	{ "subagent", "subagent", "sink:r:someone", "subagent-shell", FALSE },
+};
+
+/* 31 December 23:@minute, which the clock of this run does not reach. */
+static gint64
+cron_when(gint minute)
+{
+	struct tm when = { 0 };
+
+	when.tm_min = minute;
+	when.tm_hour = 23;
+	when.tm_mday = 31;
+	when.tm_mon = 11;
+	when.tm_year = 126;
+	when.tm_isdst = -1;
+	return (gint64)mktime(&when);
+}
+
+static void
+jobs_init(Fx *fx, const gchar *settings, const gchar *rules)
+{
+	g_autofree gchar *tokens = NULL;
+	g_autofree gchar *beat = NULL;
+
+	fx->dir = g_dir_make_tmp("lc-hold-XXXXXX", NULL);
+	tokens = g_build_filename(fx->dir, "tokens.yaml", NULL);
+	beat = g_build_filename(fx->dir, "HEARTBEAT.md", NULL);
+	g_assert_true(g_file_set_contents(tokens,
+		"tokens:\n  - name: test\n    value: token\n", -1, NULL));
+	g_assert_true(g_file_set_contents(beat, "beat\n", -1, NULL));
+
+#define ENDPOINT(name, mode, more) \
+	"      - name: " name "\n" \
+	"        path: /" name "\n" \
+	"        mode: " mode "\n" \
+	more \
+	"        targets:\n" \
+	"          - channel: sink\n" \
+	"            rooms: [\"r\"]\n"
+	more_channels = g_strdup_printf(
+		"  webhook:\n"
+		"    enabled: true\n"
+		"    listen_port: 0\n"
+		"    bind_address: 127.0.0.1\n"
+		"    credentials_file: %s\n"
+		"    endpoints:\n"
+		ENDPOINT("prompt", "prompt",
+		         "        prompt: \"Before {{body}} after\"\n")
+		ENDPOINT("raw", "raw", "")
+		ENDPOINT("shell", "shell_command",
+		         "        shell_command: \"echo hook-shell\"\n"),
+		tokens);
+#undef ENDPOINT
+	more_ai = g_strdup_printf("  subagent:\n"
+	                          "    enabled: true\n"
+	                          "    state_dir: %s/subagent\n", fx->dir);
+	fx_init_ex(fx, settings, rules,
+	           "cron:\n"
+	           "  - name: ai\n"
+	           "    schedule: \"0-9 23 31 12 *\"\n"
+	           "    payload_kind: ai_prompt\n"
+	           "    prompt: w-cron\n"
+	           "    output:\n"
+	           "      channel: sink\n"
+	           "      room: r\n"
+	           "  - name: shell\n"
+	           "    schedule: \"30-39 23 31 12 *\"\n"
+	           "    payload_kind: shell_command\n"
+	           "    command: \"echo cron-shell\"\n"
+	           "    output:\n"
+	           "      channel: sink\n"
+	           "      room: r\n"
+	           "heartbeat:\n"
+	           "  enabled: true\n"
+	           "  interval_seconds: 86400\n"
+	           "  file: HEARTBEAT.md\n"
+	           "  prompt: w-heart\n"
+	           "  output:\n"
+	           "    channel: sink\n"
+	           "    room: r\n"
+	           "commands:\n"
+	           "  - name: ask\n"
+	           "    payload_kind: ai_prompt\n"
+	           "    prompt: w-command\n"
+	           "  - name: run\n"
+	           "    payload_kind: shell_command\n"
+	           "    command: \"echo command-shell\"\n");
+}
+
+static void
+jobs_clear(Fx *fx)
+{
+	g_clear_pointer(&more_channels, g_free);
+	g_clear_pointer(&more_ai, g_free);
+	fx_clear(fx);
+}
+
+/* Posts @body to @path as a caller does, and returns "STATUS ANSWER". */
+static gchar *
+post(Fx *fx, const gchar *path, const gchar *body)
+{
+	LcChannel *channel = lc_channel_manager_get_channel(
+		lc_app_get_channel_manager(fx->app), "webhook");
+	g_autoptr(GSocketClient) client = g_socket_client_new();
+	g_autoptr(GSocketConnection) stream = NULL;
+	g_autofree gchar *request = NULL;
+	g_autofree gchar *got = NULL;
+	GPollableInputStream *in;
+	GString *answer = g_string_new(NULL);
+	gboolean over = FALSE;
+	gint status = 0;
+
+	PUMP_UNTIL(lc_webhook_channel_get_bound_port(
+		LC_WEBHOOK_CHANNEL(channel)) != 0);
+	stream = g_socket_client_connect_to_host(client, "127.0.0.1",
+		(guint16)lc_webhook_channel_get_bound_port(
+			LC_WEBHOOK_CHANNEL(channel)), NULL, NULL);
+	g_assert_nonnull(stream);
+	request = g_strdup_printf("POST /%s HTTP/1.1\r\nHost: x\r\n"
+		"Authorization: Bearer token\r\nConnection: close\r\n"
+		"Content-Length: %" G_GSIZE_FORMAT "\r\n\r\n%s",
+		path, strlen(body), body);
+	g_assert_true(g_output_stream_write_all(
+		g_io_stream_get_output_stream(G_IO_STREAM(stream)), request,
+		strlen(request), NULL, NULL, NULL));
+	in = G_POLLABLE_INPUT_STREAM(
+		g_io_stream_get_input_stream(G_IO_STREAM(stream)));
+	while (!over) {
+		gchar chunk[512];
+		gssize n;
+
+		g_main_context_iteration(NULL, FALSE);
+		n = g_pollable_input_stream_read_nonblocking(in, chunk,
+			sizeof chunk, NULL, NULL);
+		over = n == 0;
+		if (n > 0)
+			g_string_append_len(answer, chunk, n);
+		else if (!over)
+			g_usleep(500);
+	}
+	got = g_string_free(answer, FALSE);
+	g_assert_cmpint(sscanf(got, "HTTP/1.%*d %d", &status), ==, 1);
+	g_assert_nonnull(strstr(got, "\r\n\r\n"));
+	return g_strdup_printf("%d %s", status,
+	                       strstr(got, "\r\n\r\n") + 4);
+}
+
+#define ACCEPTED "200 {\"status\":\"accepted\"}"
+
+static void
+fire(Fx *fx, Job job)
+{
+	static gint minute;    /* a job runs once in one */
+	g_autofree gchar *state = g_build_filename(fx->dir, "subagent", NULL);
+	g_autofree gchar *got = NULL;
+
+	switch (job) {
+	case JOB_CRON:
+	case JOB_CRON_SHELL:
+		lc_cron_scheduler_test_tick_at(
+			lc_app_get_cron_scheduler(fx->app),
+			cron_when((job == JOB_CRON ? 0 : 30) + minute++ % 10));
+		break;
+	case JOB_HEARTBEAT:
+		lc_app_test_heartbeat(fx->app);
+		break;
+	case JOB_COMMAND:
+		say(fx, "r", "!ask");
+		break;
+	case JOB_COMMAND_SHELL:
+		say(fx, "r", "!run");
+		break;
+	case JOB_HOOK:
+		got = post(fx, "prompt", "w-hook");
+		g_assert_cmpstr(got, ==, ACCEPTED);
+		break;
+	case JOB_HOOK_RAW:
+		got = post(fx, "raw", "w-hook");
+		g_assert_cmpstr(got, ==, ACCEPTED);
+		break;
+	case JOB_HOOK_SHELL:
+		got = post(fx, "shell", "w-hook");
+		g_assert_cmpstr(got, ==, ACCEPTED);
+		break;
+	case JOB_SUBAGENT: {
+		g_autoptr(LcSubagent) agent = lc_subagent_new(TRUE, state, 0);
+		g_autoptr(GError) error = NULL;
+		g_autofree gchar *id = lc_subagent_dispatch_full(agent,
+			"echo subagent-shell", "a label", "sink", "r", NULL,
+			"sink:r:someone", &error);
+
+		g_assert_no_error(error);
+		break;
+	}
+	default:
+		g_assert_not_reached();
+	}
+}
+
+#define TELL "lc->on_response => park->note(\"{event->origin}|" \
+             "{event->session_key}|{event->channel}|{event->room}|" \
+             "{event->body}\");\n"
+
+/* Once through the rules, which are told what it is, and out as it was. */
+static void
+test_job_passes(gconstpointer data)
+{
+	Job job = GPOINTER_TO_INT(data);
+	Fx fx = { 0 };
+	g_autofree gchar *begin = g_strdup_printf("%s|%s|sink|r|",
+		jobs[job].origin, jobs[job].key);
+
+	jobs_init(&fx, NULL, TELL);
+	fire(&fx, job);
+	PUMP_UNTIL(fx.sink->sent->len == 1);
+	pump_for(200);
+	g_assert_cmpuint(fx.sink->sent->len, ==, 1);
+	g_assert_nonnull(strstr(sent(&fx, 0), jobs[job].says));
+	g_assert_cmpuint(notes->len, ==, 1);
+	g_test_message("%s", (gchar *)g_ptr_array_index(notes, 0));
+	g_assert_true(g_str_has_prefix(g_ptr_array_index(notes, 0), begin));
+	g_assert_nonnull(strstr(g_ptr_array_index(notes, 0), jobs[job].says));
+	jobs_clear(&fx);
+}
+
+/* Blocked after a wait, and nothing is said of it, however often. */
+static void
+test_job_blocked(gconstpointer data)
+{
+	Job job = GPOINTER_TO_INT(data);
+	Fx fx = { 0 };
+	guint i;
+
+	jobs_init(&fx, NULL, "lc->on_response => park->hold(\"{event->body}\")"
+	          BLOCK);
+	for (i = 0; i < 2; i++) {
+		fire(&fx, job);
+		PUMP_UNTIL(waiting(jobs[job].says) == 1);
+		pump_for(50);
+		g_assert_cmpuint(fx.sink->sent->len, ==, 0);
+		answer(jobs[job].says, TRUE);
+		pump_for(100);
+	}
+	g_assert_cmpuint(fx.sink->sent->len, ==, 0);
+	jobs_clear(&fx);
+}
+
+/*
+ * Not filtered: held back, and the room is told.  Of what nobody asked for
+ * it is told once, and again after the rules have decided on one.
+ */
+static void
+test_job_unfiltered(gconstpointer data)
+{
+	Job job = GPOINTER_TO_INT(data);
+	const gchar *told = jobs[job].alone
+		? "An automatic message was not sent: its filter did not finish."
+		: UNSENT;
+	Fx fx = { 0 };
+	guint i;
+
+	jobs_init(&fx, NULL, "lc->on_response => park->hold(\"{event->body}\");\n");
+	for (i = 0; i < 4; i++) {
+		gboolean ok = i == 2;
+
+		lc_app_test_forget_notices(fx.app);
+		g_ptr_array_set_size(fx.sink->sent, 0);
+		fire(&fx, job);
+		PUMP_UNTIL(waiting(jobs[job].says) == 1);
+		answer(jobs[job].says, ok);
+		pump_for(150);
+		if (ok) {
+			g_assert_cmpuint(count_sent(&fx, jobs[job].says), ==, 1);
+		} else if (i == 1 && jobs[job].alone) {
+			g_assert_cmpuint(fx.sink->sent->len, ==, 0);
+		} else {
+			g_assert_cmpuint(fx.sink->sent->len, ==, 1);
+			g_assert_nonnull(strstr(sent(&fx, 0), told));
+		}
+		g_assert_cmpuint(count_sent(&fx, jobs[job].says), ==, ok);
+	}
+	jobs_clear(&fx);
+}
+
+/*
+ * !stop gives up what was asked for in the conversation, and not what comes
+ * by itself.  The app's stop gives up all, and on_unfiltered decides.
+ */
+static void
+test_job_stop(gconstpointer data)
+{
+	gboolean pass = GPOINTER_TO_INT(data);
+	Fx fx = { 0 };
+	g_autoptr(TestSink) sink = NULL;
+
+	jobs_init(&fx, pass ? PASSES : NULL,
+	          "lc->on_response => park->hold(\"{event->body}\");\n");
+	fire(&fx, JOB_CRON_SHELL);
+	fire(&fx, JOB_COMMAND_SHELL);
+	PUMP_UNTIL(parked->len == 2);
+	/* Behind the command's, in the same conversation */
+	fire(&fx, JOB_SUBAGENT);
+	pump_for(1500);
+	g_assert_cmpuint(parked->len, ==, 2);
+	say(&fx, "r", "!stop");
+	PUMP_UNTIL(fx.sink->sent->len == 1);
+	g_assert_cmpstr(sent(&fx, 0), ==, "r|th|Stopped.");
+	pump_for(200);
+	g_assert_cmpuint(cancelled, ==, 1);
+	g_assert_cmpuint(fx.sink->sent->len, ==, 1);
+
+	sink = g_object_ref(fx.sink);
+	lc_app_stop_embedded(fx.app);
+	g_assert_cmpuint(cancelled, ==, 2);
+	g_assert_cmpuint(sink->sent->len, ==, pass ? 2 : 1);
+	if (pass)
+		g_assert_nonnull(strstr(g_ptr_array_index(sink->sent, 1),
+		                        "cron-shell"));
+	jobs_clear(&fx);
+}
+
+/* A rule that sends something for each does not hear of its own. */
+static void
+test_job_no_loop(void)
+{
+	Fx fx = { 0 };
+
+	jobs_init(&fx, NULL, TELL
+	          "lc->on_response => lc_event->send_message(\"sink\", \"ops\", "
+	          "\"copy {event->body}\");\n"
+	          "lc->on_response => lc_event->send_notice(\"sink\", \"ops\", "
+	          "\"notice {event->body}\");\n");
+	fire(&fx, JOB_CRON_SHELL);
+	PUMP_UNTIL(fx.sink->sent->len == 3);
+	pump_for(300);
+	g_assert_cmpuint(fx.sink->sent->len, ==, 3);
+	g_assert_cmpuint(notes->len, ==, 1);
+	g_assert_cmpstr(sent(&fx, 0), ==, "ops||copy cron-shell");
+	g_assert_cmpstr(sent(&fx, 1), ==, "ops||notice cron-shell");
+	g_assert_cmpstr(sent(&fx, 2), ==, "r||cron-shell");
+	jobs_clear(&fx);
+}
+
+/* A caller that sends without end behind a slow rule is not kept. */
+static void
+test_job_flood(void)
+{
+	Fx fx = { 0 };
+	guint i;
+
+	jobs_init(&fx, NULL,
+	          "lc->on_response where event->body =~ \"first\"\n"
+	          "    => park->hold(\"{event->body}\");\n");
+	for (i = 0; i < 80; i++) {
+		g_autofree gchar *got = post(&fx, "raw",
+		                             i == 0 ? "first" : "more");
+
+		g_assert_cmpstr(got, ==, ACCEPTED);
+	}
+	PUMP_UNTIL(waiting("first") == 1);
+	g_assert_cmpuint(fx.sink->sent->len, ==, 0);
+	answer("first", TRUE);
+	PUMP_UNTIL(fx.sink->sent->len == 64);
+	pump_for(200);
+	g_assert_cmpuint(fx.sink->sent->len, ==, 64);
+	jobs_clear(&fx);
+}
+
+/*
+ * A request's body goes through the rules for messages, without the
+ * template around it, and its caller is answered the same whatever they
+ * say, and before they are done.
+ */
+static void
+test_hook_body(void)
+{
+	static const struct {
+		const gchar *body;
+		const gchar *turns;
+	} cases[] = {
+		{ "w-plain", "w-plain " },
+		{ "w-block", "" },
+		{ "w-fail", "" },
+		{ "w-hold", "w-hold " },
+		{ "w-change", "w-changed " },
+	};
+	guint i;
+
+	for (i = 0; i < G_N_ELEMENTS(cases); i++) {
+		Fx fx = { 0 };
+		g_autofree gchar *got = NULL;
+		g_autofree gchar *all = NULL;
+
+		jobs_init(&fx, NULL,
+		          "lc->on_message => park->note(\"{event->origin}|"
+		          "{event->sender}|{event->channel}|{event->room}|"
+		          "{event->sender_name}|{event->body}\");\n"
+		          "lc->on_message where event->body == \"w-block\"\n"
+		          "    => lc_event->block_message(\"no\");\n"
+		          "lc->on_message where event->body == \"w-fail\"\n"
+		          "    => park->fail();\n"
+		          "lc->on_message where event->body == \"w-hold\"\n"
+		          "    => park->hold(\"w-hold\");\n"
+		          "lc->on_message where event->body == \"w-change\"\n"
+		          CHANGES);
+		got = post(&fx, "prompt", cases[i].body);
+		g_assert_cmpstr(got, ==, ACCEPTED);
+		if (strcmp(cases[i].body, "w-hold") == 0) {
+			PUMP_UNTIL(waiting("w-hold") == 1);
+			pump_for(100);
+			assert_turns(&fx, "");
+			answer("w-hold", TRUE);
+		}
+		if (*cases[i].turns != '\0')
+			PUMP_UNTIL(fx.sink->sent->len == 1);
+		pump_for(150);
+		assert_turns(&fx, cases[i].turns);
+		g_assert_cmpuint(fx.sink->sent->len, ==,
+		                 *cases[i].turns != '\0' ? 1 : 0);
+		g_assert_cmpuint(notes->len, ==, 1);
+		g_assert_true(g_str_has_prefix(g_ptr_array_index(notes, 0),
+			"webhook|webhook|webhook||prompt|w-"));
+		g_assert_null(strstr(g_ptr_array_index(notes, 0), "Before"));
+		all = prompts(&fx);
+		if (strcmp(cases[i].body, "w-plain") == 0)
+			g_assert_nonnull(strstr(all, "Before w-plain after"));
+		if (strcmp(cases[i].body, "w-change") == 0)
+			g_assert_nonnull(strstr(all,
+				"Before now w-changed after"));
+		jobs_clear(&fx);
+	}
+}
+
+/* Requests go on in the order they came, and the app's stop drops them. */
+static void
+test_hook_order_and_stop(void)
+{
+	Fx fx = { 0 };
+	guint i;
+
+	jobs_init(&fx, NULL, HOLD_IN ";\n");
+	for (i = 0; i < 2; i++) {
+		g_autofree gchar *first = post(&fx, "prompt", "w-hold");
+		g_autofree gchar *second = post(&fx, "prompt", "w-two");
+
+		g_assert_cmpstr(first, ==, second);
+		PUMP_UNTIL(waiting("w-hold") == 1);
+		pump_for(200);
+		assert_turns(&fx, i == 0 ? "" : "w-hold w-two ");
+		if (i == 0) {
+			answer("w-hold", TRUE);
+			PUMP_UNTIL(fx.sink->sent->len == 2);
+			assert_turns(&fx, "w-hold w-two ");
+		}
+	}
+	lc_app_stop_embedded(fx.app);
+	g_assert_cmpuint(cancelled, ==, 1);
+	pump_for(200);
+	assert_turns(&fx, "w-hold w-two ");
+	jobs_clear(&fx);
+}
+
 /* The guardian's reason is in the log, and not in the room either. */
 static void
 test_guardian_words(void)
@@ -3414,6 +3921,34 @@ main(int argc, char *argv[])
 
 	g_test_add_func("/pod-hold/error-words", test_error_words);
 	g_test_add_func("/pod-hold/guardian-words", test_guardian_words);
+	for (i = 0; i < N_JOBS; i++) {
+		static const struct {
+			const gchar  *name;
+			GTestDataFunc test;
+		} tests[] = {
+			{ "passes", test_job_passes },
+			{ "blocked", test_job_blocked },
+			{ "unfiltered", test_job_unfiltered },
+		};
+
+		for (end = 0; end < G_N_ELEMENTS(tests); end++) {
+			g_autofree gchar *path = g_strdup_printf(
+				"/pod-hold/job/%s/%s", tests[end].name,
+				jobs[i].name);
+
+			g_test_add_data_func(path, GINT_TO_POINTER(i),
+			                     tests[end].test);
+		}
+	}
+	g_test_add_data_func("/pod-hold/job/stop/block", GINT_TO_POINTER(FALSE),
+	                     test_job_stop);
+	g_test_add_data_func("/pod-hold/job/stop/pass", GINT_TO_POINTER(TRUE),
+	                     test_job_stop);
+	g_test_add_func("/pod-hold/job/no-loop", test_job_no_loop);
+	g_test_add_func("/pod-hold/job/flood", test_job_flood);
+	g_test_add_func("/pod-hold/webhook/body", test_hook_body);
+	g_test_add_func("/pod-hold/webhook/order-and-stop",
+	                test_hook_order_and_stop);
 	g_test_add_func("/pod-hold/named/as-the-model-is-told", test_named);
 	g_test_add_func("/pod-hold/named/rules", test_named_rules);
 	g_test_add_func("/pod-hold/named/path-opens", test_named_path_opens);

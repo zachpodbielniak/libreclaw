@@ -14,6 +14,28 @@
 G_BEGIN_DECLS
 
 /*
+ * LcPodOrigin:
+ * @LC_POD_ORIGIN_MESSAGE: somebody wrote it in a channel, or it is the reply
+ *   to that
+ * @LC_POD_ORIGIN_CRON: a cron job's
+ * @LC_POD_ORIGIN_WEBHOOK: a request to a webhook endpoint, or what came of it
+ * @LC_POD_ORIGIN_HEARTBEAT: the heartbeat's
+ * @LC_POD_ORIGIN_COMMAND: a command's of the configuration
+ * @LC_POD_ORIGIN_SUBAGENT: a subagent job's
+ *
+ * The `origin` of on_message and on_response.  Whoever begins the rules
+ * knows it; it is never taken from a text, a name or a channel's id.
+ */
+typedef enum {
+	LC_POD_ORIGIN_MESSAGE,
+	LC_POD_ORIGIN_CRON,
+	LC_POD_ORIGIN_WEBHOOK,
+	LC_POD_ORIGIN_HEARTBEAT,
+	LC_POD_ORIGIN_COMMAND,
+	LC_POD_ORIGIN_SUBAGENT
+} LcPodOrigin;
+
+/*
  * lc_podomation_filter_needed:
  *
  * Returns: %FALSE when a message of @kind certainly passes: no rule is on
@@ -32,6 +54,7 @@ gboolean lc_podomation_filter_needed(LcPodomation    *self,
  * lc_pod_filters_begin() for @msg, under the configuration as it is now.
  */
 gboolean lc_podomation_filter_begin_inbound(LcPodomation            *self,
+                                            LcPodOrigin              origin,
                                             const LcInboundMessage  *msg,
                                             guint                    transcribed,
                                             const gchar             *session,
@@ -43,6 +66,7 @@ gboolean lc_podomation_filter_begin_inbound(LcPodomation            *self,
 
 /* The same for a reply, which @model wrote. */
 gboolean lc_podomation_filter_begin_outbound(LcPodomation             *self,
+                                             LcPodOrigin               origin,
                                              const LcOutboundMessage  *msg,
                                              const gchar              *session,
                                              const gchar              *model,

@@ -152,6 +152,9 @@ Output in Matrix (AI-generated): =CRITICAL: prod-db-01 disk full in ~4 hours; im
 
 --------------
 
+** Podomation Rules
+(Since 0.55.0.) A podomation rule on =on_message= sees the body of a request in =prompt= mode before the model does, and a rule on =on_response= sees whatever an endpoint sends to a room, in every mode. Both have =event->origin= set to =webhook=. The caller is answered =200= either way. See [[file:podomation.org#origin][Where a text is from]].
+
 ** Multi-Target Routing
 Send the same webhook to multiple channels simultaneously.
 

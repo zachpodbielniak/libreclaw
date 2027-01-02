@@ -102,6 +102,24 @@ lc_active_provider_free(LcActiveProvider *ap)
     g_slice_free(LcActiveProvider, ap);
 }
 
+/**
+ * WebhookFinishData:
+ * @app_ref: weak reference to the owning #LcApp
+ * @name: the webhook endpoint name (owned)
+ * @targets: (element-type LcWebhookTarget): routing targets (owned)
+ *
+ * Context carried through webhook async callbacks so the finish
+ * handler can route results to all configured targets.
+ */
+typedef struct {
+    GWeakRef  app_ref;
+    gchar    *name;
+    gchar    *key;          /* of its session: webhook::NAME */
+    gchar    *prompt;       /* the template, in prompt mode */
+    gchar    *answered_by;  /* the model that wrote the answer, or NULL */
+    GPtrArray *targets;     /* (element-type LcWebhookTarget) */
+} WebhookFinishData;
+
 /*
  * PostRecvCtx:
  *
@@ -129,6 +147,10 @@ lc_active_provider_free(LcActiveProvider *ap)
  * message is transcribed before its rules begin, which are to see what was
  * said (VENTURE #1163); with no rule on messages that is done after its
  * hooks (process_msg_after_post_receive()).
+ *
+ * The body of a request to a webhook in prompt mode waits for its rules in
+ * here as well, in a queue of its endpoint's own; its @webhook is set.  It
+ * has no hooks, and goes on to webhook_run_prompt().
  *
  * The app is a weak reference (VENTURE #342): the hooks run on a worker
  * for as long as they take, and the app can be disposed meanwhile -- a
@@ -163,6 +185,7 @@ typedef struct {
     gboolean          gone;
     LcPodFilter      *filter;        /* borrowed: on its way, see
                                       * lc_pod_filters_begin() */
+    WebhookFinishData *webhook;      /* owned: it is a request, or NULL */
 } PostRecvCtx;
 
 /* When a room was last told that a message was not processed. */
@@ -456,6 +479,7 @@ struct _LcApp {
     GQueue            stt_waiting;        /* GTask*, owned: for a worker */
     GHashTable       *filter_notices;     /* what, where -> FilterNotice */
     GHashTable       *held_replies;       /* session key -> GQueue of HeldReply */
+    GHashTable       *jobs_told;          /* set: see job_tell_unfiltered() */
     gboolean          rules_gone;         /* a reply had rules, and podomation
                                            * was stopped */
     LcCostBudget     *cost_budget;        /* nullable: cost tracking */
@@ -567,6 +591,17 @@ static void process_msg_after_post_receive(LcApp            *self,
                                            gchar            *transcript);
 
 static void post_receive_queue_free(gpointer data);
+
+static void webhook_finish_data_free(WebhookFinishData *data);
+static void webhook_run_prompt(LcApp                  *self,
+                               WebhookFinishData      *data,
+                               const LcInboundMessage *msg);
+
+static void reply_send_job(LcApp             *app,
+                           LcPodOrigin        origin,
+                           const gchar       *key,
+                           const gchar       *model,
+                           LcOutboundMessage *outbound);
 
 static gconstpointer receive_hold(LcApp                  *self,
                                   const LcInboundMessage *msg,
@@ -794,6 +829,10 @@ typedef struct {
  * @room_id: (nullable): the originating room (owned)
  * @thread_id: (nullable): the originating thread (owned)
  * @cmd_name: the command name for logging (owned)
+ * @session_key: (nullable): the conversation it was asked in (owned).  What
+ *   is sent goes through the reply rules then.  %NULL for a built-in
+ *   command, whose answers are libreclaw's own
+ * @answered_by: (nullable): the model that wrote the answer (owned)
  *
  * Context carried through custom command async callbacks so the
  * finish handler can send the response back to the right place.
@@ -804,6 +843,8 @@ typedef struct {
     gchar    *room_id;
     gchar    *thread_id;
     gchar    *cmd_name;
+    gchar    *session_key;
+    gchar    *answered_by;
 } CommandDispatchData;
 
 static CommandDispatchData *
@@ -837,6 +878,8 @@ command_dispatch_data_free(CommandDispatchData *data)
     g_free(data->room_id);
     g_free(data->thread_id);
     g_free(data->cmd_name);
+    g_free(data->session_key);
+    g_free(data->answered_by);
     g_slice_free(CommandDispatchData, data);
 }
 
@@ -922,6 +965,12 @@ command_send_response(
         html_body,
         data->thread_id
     );
+
+    if (data->session_key != NULL) {
+        reply_send_job(app, LC_POD_ORIGIN_COMMAND, data->session_key,
+                       data->answered_by, msg);
+        return;
+    }
 
     lc_channel_send_message_async(channel, msg, NULL, NULL, NULL);
     lc_outbound_message_free(msg);
@@ -3870,6 +3919,7 @@ lc_app_dispose(GObject *object)
     self->stopping = TRUE;
     app_stop_filters(self);
     g_clear_pointer(&self->held_replies, g_hash_table_unref);
+    g_clear_pointer(&self->jobs_told, g_hash_table_unref);
     g_clear_pointer(&self->filter_notices, g_hash_table_unref);
     g_clear_pointer(&self->post_receive_queues, g_hash_table_unref);
 
@@ -10327,6 +10377,7 @@ post_recv_ctx_free(PostRecvCtx *ctx)
     g_free(ctx->key);
     g_free(ctx->output);
     g_free(ctx->transcript);
+    webhook_finish_data_free(ctx->webhook);
     g_slice_free(PostRecvCtx, ctx);
 }
 
@@ -10400,6 +10451,9 @@ post_receive_drain(
         else if (head->pre)
             process_msg_after_hooks(self, head->channel, head->msg,
                                     head->output);
+        else if (head->webhook != NULL)
+            webhook_run_prompt(self, g_steal_pointer(&head->webhook),
+                               head->filtered_msg);
         else if (!head->place)
             process_msg_after_post_receive(
                 self, head->channel, head->msg,
@@ -10544,7 +10598,7 @@ receive_run_hooks(LcApp *self, PostRecvCtx *ctx)
 {
     LcInboundMessage *now = ctx->pre ? ctx->msg : ctx->filtered_msg;
 
-    if (!receive_has_hooks(self, ctx->pre, now)) {
+    if (ctx->webhook != NULL || !receive_has_hooks(self, ctx->pre, now)) {
         g_autofree gchar *key = g_strdup(ctx->key);
 
         ctx->ready = TRUE;
@@ -10727,6 +10781,10 @@ receive_tell_unfiltered(
     LcChannel              *channel,
     const LcInboundMessage *msg
 ){
+    /* A webhook's caller has had its answer, the same for every request. */
+    if (LC_IS_WEBHOOK_CHANNEL(channel))
+        return;
+
     tell_unfiltered(self, channel, lc_inbound_message_get_channel_id(msg),
                     lc_inbound_message_get_room_id(msg), NULL,
                     lc_inbound_message_get_thread_id(msg),
@@ -10836,7 +10894,9 @@ receive_begin_rules(LcApp *self, PostRecvCtx *ctx)
     if (self->podomation != NULL) {
         ctx->starting = TRUE;
         decided = lc_podomation_filter_begin_inbound(
-            self->podomation, spoken != NULL ? spoken : ctx->filtered_msg,
+            self->podomation, ctx->webhook != NULL
+                ? LC_POD_ORIGIN_WEBHOOK : LC_POD_ORIGIN_MESSAGE,
+            spoken != NULL ? spoken : ctx->filtered_msg,
             /* One that heard nothing has understood nothing. */
             ctx->transcript != NULL && *ctx->transcript != '\0' ? 1 : 0,
             ctx->key, &ctx->filter, &verdict, &body, on_receive_filtered,
@@ -10942,6 +11002,8 @@ receive_ask(LcApp *self, const gchar *key)
 /*
  * receive_filter:
  * @filtered_msg: (transfer full): the message after the plugins' filters
+ * @webhook: (transfer full) (nullable): @msg is a request's body, and this
+ *   is the request
  *
  * Step 2b: the podomation rules, and then receive_enqueue().  With no rule
  * on on_message it goes straight there.  Otherwise it is put in the queue
@@ -10950,39 +11012,61 @@ receive_ask(LcApp *self, const gchar *key)
  */
 static void
 receive_filter(
-    LcApp            *self,
-    LcChannel        *channel,
-    LcInboundMessage *msg,
-    LcInboundMessage *filtered_msg
+    LcApp             *self,
+    LcChannel         *channel,
+    LcInboundMessage  *msg,
+    LcInboundMessage  *filtered_msg,
+    WebhookFinishData *webhook
 ){
     g_autoptr(LcApp)   alive = g_object_ref(self);
-    g_autofree gchar  *key = NULL;
+    g_autofree gchar  *key = webhook != NULL
+        ? g_strconcat("post ", webhook->key, NULL) : NULL;
+    PostRecvCtx       *ctx;
 
     if (self->podomation == NULL ||
         !lc_podomation_filter_needed(self->podomation,
                                      LC_POD_FILTER_INBOUND)) {
-        receive_enqueue(self, FALSE, channel, msg, filtered_msg);
+        if (webhook == NULL) {
+            receive_enqueue(self, FALSE, channel, msg, filtered_msg);
+        } else if (self->post_receive_queues != NULL &&
+                   g_hash_table_contains(self->post_receive_queues, key)) {
+            /* Behind one that still waits for rules there were */
+            ctx = receive_push(self, key, FALSE, channel, msg, filtered_msg);
+            ctx->webhook = webhook;
+            receive_run_hooks(self, ctx);
+        } else {
+            webhook_run_prompt(self, webhook, filtered_msg);
+            lc_inbound_message_free(filtered_msg);
+        }
         return;
     }
 
-    key = receive_queue_key(self, FALSE, filtered_msg);
-    if (key == NULL || self->stopping) {
+    if (webhook == NULL)
+        key = receive_queue_key(self, FALSE, filtered_msg);
+    if (key == NULL || self->post_receive_queues == NULL || self->stopping) {
         /* On its way down: there is nowhere to wait, and no turn to have. */
         g_message("Dropping message from '%s': the app is stopping",
                   lc_inbound_message_get_sender_id(filtered_msg));
         lc_inbound_message_free(filtered_msg);
+        webhook_finish_data_free(webhook);
         return;
     }
     if (receive_is_full(self, key)) {
         /* Whatever on_unfiltered says: letting it by would be to overtake
          * those before it. */
         receive_tell_unfiltered(self, channel, filtered_msg);
+        if (webhook != NULL)
+            g_message("Webhook '%s': too many of its requests wait for "
+                      "their rules, and this one is dropped", webhook->name);
         lc_inbound_message_free(filtered_msg);
+        webhook_finish_data_free(webhook);
         return;
     }
 
-    receive_push(self, key, FALSE, channel, msg, filtered_msg)->filtering =
-        TRUE;
+    ctx = receive_push(self, key, FALSE, channel, msg, filtered_msg);
+    ctx->filtering = TRUE;
+    ctx->webhook = webhook;
+    ctx->heard = webhook != NULL;
     receive_ask(self, key);
 }
 
@@ -12380,6 +12464,8 @@ process_msg_after_hooks(
 
                         ddata = command_dispatch_data_new(
                             self, channel_id, room_id, thread_id, name);
+                        ddata->session_key = lc_router_resolve_session_key(
+                            self->router, check_msg);
 
                         if (kind == LC_CRON_PAYLOAD_SHELL_COMMAND) {
                             const gchar *argv[] = { "/bin/sh", "-c",
@@ -12521,7 +12607,7 @@ process_msg_after_hooks(
 
     /* ---- 2b. Podomation rules, waited for, and then
      * ---- 3. post_receive hooks on a worker; released in order ---- */
-    receive_filter(self, channel, msg, filtered_msg);
+    receive_filter(self, channel, msg, filtered_msg, NULL);
 }
 
 /*
@@ -14893,6 +14979,8 @@ app_send_reply(
 
 #define REPLY_UNFILTERED_TEXT \
     "The reply was not sent: its filter did not finish."
+#define JOB_UNFILTERED_TEXT \
+    "An automatic message was not sent: its filter did not finish."
 
 /*
  * HeldReply:
@@ -14902,12 +14990,14 @@ app_send_reply(
  * its verdict, or needs none, waits behind one that has not.  The next
  * turns run meanwhile.
  *
- * It is a live turn's (@data) or one resumed after a restart (@resume).
+ * It is a live turn's (@data), or one resumed after a restart (@resume), or
+ * the output of a job (neither): see reply_send_job().
  */
 typedef struct {
     GWeakRef            app;
     gchar              *key;        /* whose queue it is in */
-    LcSession          *session;    /* owned */
+    LcPodOrigin         origin;
+    LcSession          *session;    /* owned; NULL for a job's */
     MessageHandlerData *data;       /* owned, or NULL */
     ResumeData         *resume;     /* owned, or NULL */
     LcOutboundMessage  *outbound;   /* owned */
@@ -15036,6 +15126,44 @@ reply_is_held(LcApp *app, const gchar *session_key)
            g_hash_table_contains(app->held_replies, session_key);
 }
 
+/* Whether nobody asked for @held: it comes by itself, and again. */
+static gboolean
+reply_is_unattended(const HeldReply *held)
+{
+    return held->origin == LC_POD_ORIGIN_CRON ||
+           held->origin == LC_POD_ORIGIN_HEARTBEAT ||
+           held->origin == LC_POD_ORIGIN_WEBHOOK;
+}
+
+/*
+ * Whether the room of @held, which was not filtered, is told.  Of what comes
+ * by itself it is once, and then not again until the rules have decided on
+ * one: a heartbeat would fill the room with it.  The log has each.
+ */
+static gboolean
+job_tell_unfiltered(LcApp *app, const HeldReply *held, gboolean unfiltered)
+{
+    const gchar *room = lc_outbound_message_get_target_room(held->outbound);
+    const gchar *user = lc_outbound_message_get_target_user(held->outbound);
+    g_autofree gchar *job = NULL;
+
+    if (!reply_is_unattended(held))
+        return unfiltered;
+
+    job = g_strdup_printf("%s\n%s\n%s\n%s", held->key,
+                          lc_outbound_message_get_channel_id(held->outbound),
+                          room != NULL ? room : "", user != NULL ? user : "");
+    if (!unfiltered) {
+        if (app->jobs_told != NULL)
+            g_hash_table_remove(app->jobs_told, job);
+        return FALSE;
+    }
+    if (app->jobs_told == NULL)
+        app->jobs_told = g_hash_table_new_full(g_str_hash, g_str_equal,
+                                               g_free, NULL);
+    return g_hash_table_add(app->jobs_told, g_steal_pointer(&job));
+}
+
 /* A text of ours in the place of @held's reply. */
 static void
 reply_tell_unfiltered(LcApp *app, HeldReply *held)
@@ -15047,8 +15175,22 @@ reply_tell_unfiltered(LcApp *app, HeldReply *held)
                     id, lc_outbound_message_get_target_room(held->outbound),
                     lc_outbound_message_get_target_user(held->outbound),
                     lc_outbound_message_get_thread_id(held->outbound),
-                    REPLY_UNFILTERED_TEXT,
+                    reply_is_unattended(held) ? JOB_UNFILTERED_TEXT
+                                              : REPLY_UNFILTERED_TEXT,
                     "the reply's filter did not finish");
+}
+
+/* A job's output goes out as it is. */
+static void
+reply_release_job(LcApp *app, HeldReply *held)
+{
+    LcChannel *channel = lc_channel_manager_get_channel(app->channel_manager,
+        lc_outbound_message_get_channel_id(held->outbound));
+
+    if (held->verdict == LC_POD_FILTER_PASS && channel != NULL)
+        lc_channel_send_message_async(channel, held->outbound, NULL, NULL,
+                                      NULL);
+    held_reply_free(held);
 }
 
 /* The last steps of a resumed turn's reply, which goes out as it is. */
@@ -15096,8 +15238,14 @@ reply_release(LcApp *app, HeldReply *held)
 
     if (held->verdict == LC_POD_FILTER_BLOCK)
         g_info("Outbound message suppressed by podomation filter");
-    else if (held->verdict == LC_POD_FILTER_UNDECIDED)
+    if (job_tell_unfiltered(app, held,
+                            held->verdict == LC_POD_FILTER_UNDECIDED))
         reply_tell_unfiltered(app, held);
+
+    if (held->data == NULL && held->resume == NULL) {
+        reply_release_job(app, held);
+        return;
+    }
 
     if (held->resume != NULL) {
         reply_send_resumed(app, held);
@@ -15203,19 +15351,18 @@ on_reply_filtered(
 static HeldReply *
 reply_push(
     LcApp              *app,
+    const gchar        *key,
     LcSession          *session,
     MessageHandlerData *data,
     ResumeData         *resume,
     LcOutboundMessage  *outbound
 ){
     HeldReply *held = g_slice_new0(HeldReply);
-    const gchar *key = data != NULL ? data->session_key
-                                    : resume->session_key;
     GQueue *queue;
 
     g_weak_ref_init(&held->app, app);
     held->key      = g_strdup(key != NULL ? key : "");
-    held->session  = g_object_ref(session);
+    held->session  = session != NULL ? g_object_ref(session) : NULL;
     held->data     = data;
     held->resume   = resume;
     held->outbound = outbound;
@@ -15241,12 +15388,103 @@ reply_hold_notice(
     MessageHandlerData *data,
     LcOutboundMessage  *notice
 ){
-    HeldReply *held = reply_push(app, session, data, NULL, notice);
+    HeldReply *held = reply_push(app, data->session_key, session, data, NULL,
+                                 notice);
 
     held->notice = TRUE;
     held->decided = TRUE;
     held->verdict = LC_POD_FILTER_PASS;
     reply_drain(app, held->key);
+}
+
+/*
+ * Puts @held, which is in its queue, through the podomation rules and then
+ * out.  It may be sent, and freed, before this returns.
+ */
+static void
+reply_ask(LcApp *app, HeldReply *held, const gchar *model)
+{
+    g_autofree gchar  *body = NULL;
+    LcPodFilterVerdict verdict = LC_POD_FILTER_PASS;
+    gboolean           decided = TRUE;
+
+    if (app->podomation != NULL) {
+        held->starting = TRUE;
+        decided = lc_podomation_filter_begin_outbound(
+            app->podomation, held->origin, held->outbound, held->key, model,
+            &held->filter, &verdict, &body, on_reply_filtered, held);
+        held->starting = FALSE;
+        if (held->gone) {
+            held_reply_free(held);
+            return;
+        }
+    } else if (app->rules_gone &&
+               !lc_config_get_podomation_unfiltered_passes(app->config)) {
+        /* A turn that outlasted its app's stop, and its rules */
+        verdict = LC_POD_FILTER_UNDECIDED;
+    }
+
+    /* Nothing is waited for on the way down. */
+    if (!decided && app->stopping) {
+        lc_pod_filter_cancel(g_steal_pointer(&held->filter), &verdict, &body);
+        decided = TRUE;
+    }
+    if (decided)
+        reply_decided(app, held, verdict, body);
+}
+
+/* Whether @key's queue has no room for one more that nobody waits for. */
+static gboolean
+reply_queue_is_full(LcApp *app, const gchar *key)
+{
+    GQueue *queue = app->held_replies != NULL
+        ? g_hash_table_lookup(app->held_replies, key) : NULL;
+    gsize size = 0;
+    GList *l;
+
+    for (l = queue != NULL ? queue->head : NULL; l != NULL; l = l->next) {
+        const gchar *body = lc_outbound_message_get_body(
+            ((HeldReply *)l->data)->outbound);
+
+        size += body != NULL ? strlen(body) : 0;
+    }
+    return queue != NULL && (g_queue_get_length(queue) >= RECEIVE_HELD_MAX ||
+                             size >= RECEIVE_SIZE_MAX);
+}
+
+/*
+ * reply_send_job:
+ * @origin: whose output it is
+ * @key: the session it came from, or the conversation that asked for it
+ * @model: (nullable): what wrote it, if a model did
+ * @outbound: (transfer full): the message
+ *
+ * Sends what is no reply of a turn, through the same rules and the same
+ * queue as those (VENTURE #1163): in the order of @key's replies, and given
+ * up with them.
+ */
+static void
+reply_send_job(
+    LcApp             *app,
+    LcPodOrigin        origin,
+    const gchar       *key,
+    const gchar       *model,
+    LcOutboundMessage *outbound
+){
+    g_autoptr(LcApp) alive = g_object_ref(app);
+    HeldReply *held;
+
+    if (reply_queue_is_full(app, key)) {
+        g_message("Dropping a message for channel '%s': too many of '%s' "
+                  "wait for their rules",
+                  lc_outbound_message_get_channel_id(outbound), key);
+        lc_outbound_message_free(outbound);
+        return;
+    }
+
+    held = reply_push(app, key, NULL, NULL, NULL, outbound);
+    held->origin = origin;
+    reply_ask(app, held, model);
 }
 
 /*
@@ -15267,11 +15505,7 @@ reply_filter(
     ResumeData         *resume,
     LcOutboundMessage  *outbound
 ){
-    g_autoptr(LcApp)   alive = g_object_ref(app);
-    g_autofree gchar  *body = NULL;
-    LcPodFilterVerdict verdict = LC_POD_FILTER_PASS;
-    HeldReply         *held;
-    gboolean           decided = TRUE;
+    g_autoptr(LcApp) alive = g_object_ref(app);
 
     /* Only for one that may wait: the session goes on without it then. */
     if (data != NULL &&
@@ -15280,32 +15514,11 @@ reply_filter(
           lc_podomation_filter_needed(app->podomation,
                                       LC_POD_FILTER_OUTBOUND))))
         reply_take_typing(session, data);
-    held = reply_push(app, session, data, resume, outbound);
-
-    if (app->podomation != NULL) {
-        held->starting = TRUE;
-        decided = lc_podomation_filter_begin_outbound(
-            app->podomation, outbound, held->key,
-            lc_session_get_last_ai_model(session), &held->filter, &verdict,
-            &body, on_reply_filtered, held);
-        held->starting = FALSE;
-        if (held->gone) {
-            held_reply_free(held);
-            return;
-        }
-    } else if (app->rules_gone &&
-               !lc_config_get_podomation_unfiltered_passes(app->config)) {
-        /* A turn that outlasted its app's stop, and its rules */
-        verdict = LC_POD_FILTER_UNDECIDED;
-    }
-
-    /* Nothing is waited for on the way down. */
-    if (!decided && app->stopping) {
-        lc_pod_filter_cancel(g_steal_pointer(&held->filter), &verdict, &body);
-        decided = TRUE;
-    }
-    if (decided)
-        reply_decided(app, held, verdict, body);
+    reply_ask(app,
+              reply_push(app, data != NULL ? data->session_key
+                                           : resume->session_key,
+                         session, data, resume, outbound),
+              lc_session_get_last_ai_model(session));
 }
 
 /*
@@ -15343,9 +15556,13 @@ reply_drop_held(
         for (l = queue->head; l != NULL; l = next) {
             HeldReply *held = l->data;
             const LcInboundMessage *asked = held->data != NULL
-                ? held->data->inbound : held->resume->message;
+                ? held->data->inbound
+                : held->resume != NULL ? held->resume->message : NULL;
 
             next = l->next;
+            /* A daemon's cancel is for what a person asked there. */
+            if (room != NULL && reply_is_unattended(held))
+                continue;
             if (room != NULL &&
                 (g_strcmp0(lc_outbound_message_get_channel_id(
                                held->outbound), "clawtilla") != 0 ||
@@ -15372,7 +15589,7 @@ reply_drop_held(
         if (held->data != NULL) {
             turn_typing_stop(self, held->session, held->data);
             reply_row_done(self, held->data);
-        } else {
+        } else if (held->resume != NULL) {
             lc_message_tracker_remove(self->message_tracker,
                                       held->resume->tracked_message_id);
         }
@@ -15878,6 +16095,9 @@ out:
  * @out_thread: (nullable): target thread within the room (owned)
  * @suppress_heartbeat_ok: if %TRUE, responses starting with
  *   "HEARTBEAT_OK" are suppressed and not forwarded
+ * @origin: whose output it is, for the reply rules
+ * @key: the session it comes from, or was asked for in (owned)
+ * @answered_by: (nullable): the model that wrote it (owned)
  *
  * Context carried through cron async callbacks so the finish handler
  * can route results to the configured output channel.
@@ -15891,11 +16111,16 @@ typedef struct {
     gboolean  suppress_heartbeat_ok;
     gchar    *model;       /* per-job model override, nullable */
     gboolean  counted;     /* a cron run the scheduler counts as running */
+    LcPodOrigin origin;
+    gchar    *key;
+    gchar    *answered_by;
 } CronFinishData;
 
 static CronFinishData *
 cron_finish_data_new(
     LcApp       *app,
+    LcPodOrigin  origin,
+    gchar       *key,
     const gchar *name,
     const gchar *out_channel,
     const gchar *out_room,
@@ -15906,6 +16131,8 @@ cron_finish_data_new(
 
     data = g_slice_new0(CronFinishData);
     g_weak_ref_init(&data->app_ref, app);
+    data->origin                = origin;
+    data->key                   = key;
     data->name                  = g_strdup(name);
     data->out_channel           = g_strdup(out_channel);
     data->out_room              = g_strdup(out_room);
@@ -15938,6 +16165,8 @@ cron_finish_data_free(CronFinishData *data)
     g_free(data->out_room);
     g_free(data->out_thread);
     g_free(data->model);
+    g_free(data->key);
+    g_free(data->answered_by);
     g_slice_free(CronFinishData, data);
 }
 
@@ -16004,7 +16233,8 @@ heartbeat_ai_prepare(LcSession *session, gpointer user_data)
  * @data: the cron finish context
  * @body: the message body to send
  *
- * Sends a cron job result to the configured output channel.
+ * Sends a cron job result to the configured output channel, through the
+ * podomation reply rules (reply_send_job()).
  * If no output channel is configured, this is a no-op.
  * Fire-and-forget -- errors are logged but do not propagate.
  */
@@ -16055,8 +16285,7 @@ cron_send_to_channel(
         data->out_thread
     );
 
-    lc_channel_send_message_async(channel, msg, NULL, NULL, NULL);
-    lc_outbound_message_free(msg);
+    reply_send_job(app, data->origin, data->key, data->answered_by, msg);
 }
 
 /* ------------------------------------------------------------------ */
@@ -16493,8 +16722,12 @@ on_subagent_job_completed(
     report = lc_app_subagent_report_text(job, output);
     name   = g_strdup_printf("subagent:%s", lc_subagent_job_get_id(job));
 
+    /* In the conversation that asked for the job, and its replies' order */
     data = cron_finish_data_new(
         self,
+        LC_POD_ORIGIN_SUBAGENT,
+        g_strdup(lc_subagent_job_get_session_key(job) != NULL
+                     ? lc_subagent_job_get_session_key(job) : name),
         name,
         origin_channel,
         lc_subagent_job_get_origin_room(job),
@@ -16709,7 +16942,7 @@ on_cron_job_triggered(
     }
 
     data = cron_finish_data_new(
-        self, name,
+        self, LC_POD_ORIGIN_CRON, g_strdup_printf("cron::%s", name), name,
         lc_cron_job_get_output_channel(job),
         lc_cron_job_get_output_room(job),
         lc_cron_job_get_output_thread(job),
@@ -16966,6 +17199,7 @@ on_cron_ai_finish(
         const gchar *body = lc_outbound_message_get_body(outbound);
         g_info("Cron '%s': AI response received (%zu bytes)",
                data->name, strlen(body));
+        data->answered_by = g_strdup(lc_session_get_last_ai_model(session));
 
         /* Suppress HEARTBEAT_OK responses when configured */
         if (data->suppress_heartbeat_ok) {
@@ -16987,21 +17221,6 @@ out:
 /* ------------------------------------------------------------------ */
 /* Webhook handlers                                                    */
 /* ------------------------------------------------------------------ */
-
-/**
- * WebhookFinishData:
- * @app_ref: weak reference to the owning #LcApp
- * @name: the webhook endpoint name (owned)
- * @targets: (element-type LcWebhookTarget): routing targets (owned)
- *
- * Context carried through webhook async callbacks so the finish
- * handler can route results to all configured targets.
- */
-typedef struct {
-    GWeakRef  app_ref;
-    gchar    *name;
-    GPtrArray *targets;     /* (element-type LcWebhookTarget) */
-} WebhookFinishData;
 
 /* The configured default, which a webhook's prompt has no say in; its
  * session is made with a client that knows nothing of the config. */
@@ -17027,6 +17246,7 @@ webhook_finish_data_new(
     data = g_slice_new0(WebhookFinishData);
     g_weak_ref_init(&data->app_ref, app);
     data->name = g_strdup(name);
+    data->key = g_strdup_printf("webhook::%s", name);
 
     /* Deep-copy targets */
     data->targets = g_ptr_array_new_with_free_func(
@@ -17048,6 +17268,9 @@ webhook_finish_data_free(WebhookFinishData *data)
 
     g_weak_ref_clear(&data->app_ref);
     g_free(data->name);
+    g_free(data->key);
+    g_free(data->prompt);
+    g_free(data->answered_by);
     g_clear_pointer(&data->targets, g_ptr_array_unref);
     g_slice_free(WebhookFinishData, data);
 }
@@ -17058,7 +17281,8 @@ webhook_finish_data_free(WebhookFinishData *data)
  * @body: the message body to send
  *
  * Sends a webhook result to all configured targets. For each target,
- * sends to all rooms and all users on that channel.
+ * sends to all rooms and all users on that channel, each message through
+ * the podomation reply rules (reply_send_job()).
  * Fire-and-forget -- errors are logged but do not propagate.
  */
 static void
@@ -17105,8 +17329,8 @@ webhook_send_to_channel(
                 const gchar *room = (const gchar *)g_ptr_array_index(rooms, ri);
                 msg = lc_outbound_message_new(
                     channel_id, room, NULL, body, NULL, NULL);
-                lc_channel_send_message_async(channel, msg, NULL, NULL, NULL);
-                lc_outbound_message_free(msg);
+                reply_send_job(app, LC_POD_ORIGIN_WEBHOOK, data->key,
+                               data->answered_by, msg);
             }
         }
 
@@ -17116,8 +17340,8 @@ webhook_send_to_channel(
                 const gchar *user = (const gchar *)g_ptr_array_index(users, ui);
                 msg = lc_outbound_message_new(
                     channel_id, NULL, user, body, NULL, NULL);
-                lc_channel_send_message_async(channel, msg, NULL, NULL, NULL);
-                lc_outbound_message_free(msg);
+                reply_send_job(app, LC_POD_ORIGIN_WEBHOOK, data->key,
+                               data->answered_by, msg);
             }
         }
     }
@@ -17195,11 +17419,40 @@ on_webhook_ai_finish(
         const gchar *body = lc_outbound_message_get_body(outbound);
         g_info("Webhook '%s': AI response (%zu bytes)",
                data->name, strlen(body));
+        data->answered_by = g_strdup(lc_session_get_last_ai_model(session));
         webhook_send_to_channel(data, body);
     }
 
 out:
     webhook_finish_data_free(data);
+}
+
+/*
+ * webhook_run_prompt:
+ * @data: (transfer full): the request
+ * @msg: its body, as the rules left it
+ *
+ * Gives the endpoint's session its prompt, with the body in the place of
+ * {{body}}.
+ */
+static void
+webhook_run_prompt(
+    LcApp                  *self,
+    WebhookFinishData      *data,
+    const LcInboundMessage *msg
+){
+    g_auto(GStrv) parts = g_strsplit(data->prompt, "{{body}}", -1);
+    g_autofree gchar *rendered = g_strjoinv(
+        lc_inbound_message_get_body(msg), parts);
+    g_autoptr(LcInboundMessage) prompt = lc_inbound_message_with_body(
+        msg, rendered);
+
+    /* Now, or once a session is free -- never dropped silently */
+    lc_session_manager_process_when_free(
+        self->session_manager, data->key, prompt, NULL,
+        webhook_ai_prepare, NULL,
+        on_webhook_ai_finish, data,
+        (GDestroyNotify)webhook_finish_data_free);
 }
 
 /**
@@ -17214,7 +17467,11 @@ out:
  * the endpoint's mode:
  *   - "raw": sends body directly to target channel
  *   - "shell_command": spawns subprocess, sends stdout to target
- *   - "prompt": sends rendered prompt through AI, routes response
+ *   - "prompt": puts the body through the podomation message rules, then
+ *     sends the rendered prompt through AI, routes response
+ *
+ * The caller is answered 200 when this returns, whatever becomes of the
+ * body: what a rule says of it is not for the caller to know.
  */
 static void
 on_webhook_request_received(
@@ -17230,7 +17487,6 @@ on_webhook_request_received(
     GPtrArray         *targets;
     WebhookFinishData *data;
 
-    (void)channel;
     (void)token_name;
 
     name    = lc_webhook_endpoint_get_name(endpoint);
@@ -17290,8 +17546,6 @@ on_webhook_request_received(
     } else if (g_str_equal(mode, "prompt")) {
         /* Prompt mode: substitute {{body}}, process through AI session */
         const gchar      *prompt_template;
-        g_autofree gchar *rendered = NULL;
-        g_autofree gchar *session_key = NULL;
         LcInboundMessage *msg;
 
         prompt_template = lc_webhook_endpoint_get_prompt(endpoint);
@@ -17302,32 +17556,13 @@ on_webhook_request_received(
             return;
         }
 
-        /* Replace {{body}} placeholder */
-        {
-            g_auto(GStrv) parts = g_strsplit(prompt_template, "{{body}}", -1);
-            rendered = g_strjoinv(body, parts);
-        }
-
-        session_key = g_strdup_printf("webhook::%s", name);
-
-        /* Build synthetic inbound message for the AI session */
-        msg = lc_inbound_message_new(
-            "webhook",     /* channel_id */
-            "webhook",     /* sender_id  */
-            name,          /* sender_name */
-            NULL,          /* room_id    */
-            NULL,          /* thread_id  */
-            rendered,      /* body       */
-            0              /* timestamp  */
-        );
-
-        /* Now, or once a session is free -- never dropped silently */
-        lc_session_manager_process_when_free(
-            self->session_manager, session_key, msg, NULL,
-            webhook_ai_prepare, NULL,
-            on_webhook_ai_finish, data,
-            (GDestroyNotify)webhook_finish_data_free);
-
+        /* The body as a message, for its rules: the template around it is
+         * the operator's. */
+        data->prompt = g_strdup(prompt_template);
+        msg = lc_inbound_message_new("webhook", "webhook", name, NULL, NULL,
+                                     body, 0);
+        receive_filter(self, LC_CHANNEL(channel), msg,
+                       lc_inbound_message_copy(msg), data);
         lc_inbound_message_free(msg);
 
     } else {
@@ -17452,7 +17687,7 @@ on_heartbeat_file_read_done(
 
     /* Reuse CronFinishData for output routing -- identical semantics */
     data = cron_finish_data_new(
-        self, "heartbeat",
+        self, LC_POD_ORIGIN_HEARTBEAT, g_strdup("heartbeat::"), "heartbeat",
         lc_config_get_heartbeat_output_channel(self->config),
         lc_config_get_heartbeat_output_room(self->config),
         lc_config_get_heartbeat_output_thread(self->config),
@@ -17631,6 +17866,7 @@ on_heartbeat_ai_finish(
         body = lc_outbound_message_get_body(outbound);
         g_info("Heartbeat: AI response received (%zu bytes)",
                body ? strlen(body) : 0);
+        data->answered_by = g_strdup(lc_session_get_last_ai_model(session));
 
         /* Suppress HEARTBEAT_OK responses when configured */
         if (data->suppress_heartbeat_ok) {
@@ -18009,6 +18245,7 @@ on_command_ai_finish(
         const gchar *body = lc_outbound_message_get_body(outbound);
         g_info("Command '!%s': AI response received (%zu bytes)",
                data->cmd_name, body ? strlen(body) : (gsize)0);
+        data->answered_by = g_strdup(lc_session_get_last_ai_model(session));
         command_send_response(data, body);
     }
 
@@ -18274,6 +18511,20 @@ lc_app_test_count_received(LcApp *self)
     while (g_hash_table_iter_next(&iter, NULL, &value))
         n += g_queue_get_length(value);
     return n;
+}
+
+/*
+ * lc_app_test_forget_notices:
+ *
+ * See lc-app-private.h.
+ */
+void
+lc_app_test_forget_notices(LcApp *self)
+{
+    g_return_if_fail(LC_IS_APP(self));
+
+    if (self->filter_notices != NULL)
+        g_hash_table_remove_all(self->filter_notices);
 }
 
 /*
