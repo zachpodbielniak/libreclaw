@@ -8,6 +8,7 @@
  */
 
 #include "libreclaw.h"
+#include "core/lc-audio-manager-private.h"
 #include "util/lc-text-transform.h"
 #include "util/lc-audio-compress.h"
 
@@ -303,6 +304,19 @@ synthesize_cb(GObject *source, GAsyncResult *result, gpointer user_data)
 
 /* ---- High-level operations ---- */
 
+/* On the worker's own context: the provider hears of it where it was
+ * started, as of the time limit. */
+static gboolean
+cancel_on_cancelled(
+    GCancellable *cancellable,
+    gpointer      user_data
+){
+    (void)cancellable;
+
+    g_cancellable_cancel(G_CANCELLABLE(user_data));
+    return G_SOURCE_REMOVE;
+}
+
 gchar *
 lc_audio_manager_transcribe_sync(LcAudioManager  *self,
                                  GBytes          *audio_data,
@@ -312,6 +326,22 @@ lc_audio_manager_transcribe_sync(LcAudioManager  *self,
                                  const gchar     *sender_id,
                                  const gchar     *stt_override,
                                  GError         **error)
+{
+    return lc_audio_manager_transcribe_cancellable(
+        self, audio_data, mime_type, channel_id, room_id, sender_id,
+        stt_override, NULL, error);
+}
+
+gchar *
+lc_audio_manager_transcribe_cancellable(LcAudioManager  *self,
+                                        GBytes          *audio_data,
+                                        const gchar     *mime_type,
+                                        const gchar     *channel_id,
+                                        const gchar     *room_id,
+                                        const gchar     *sender_id,
+                                        const gchar     *stt_override,
+                                        GCancellable    *stop,
+                                        GError         **error)
 {
     LcSttProvider *provider;
     GBytes        *filtered_audio;
@@ -359,6 +389,7 @@ lc_audio_manager_transcribe_sync(LcAudioManager  *self,
     {
         g_autoptr(GCancellable) cancellable = g_cancellable_new();
         GSource *timeout_src;
+        GSource *stop_src = NULL;
 
         ctx = g_main_context_new();
         g_main_context_push_thread_default(ctx);
@@ -368,6 +399,14 @@ lc_audio_manager_transcribe_sync(LcAudioManager  *self,
                               cancel_on_sync_timeout,
                               cancellable, NULL);
         g_source_attach(timeout_src, ctx);
+
+        if (stop != NULL) {
+            stop_src = g_cancellable_source_new(stop);
+            g_source_set_callback(stop_src,
+                                  G_SOURCE_FUNC(cancel_on_cancelled),
+                                  cancellable, NULL);
+            g_source_attach(stop_src, ctx);
+        }
 
         lc_stt_provider_transcribe_async(
             provider, filtered_audio, mime_type,
@@ -379,6 +418,10 @@ lc_audio_manager_transcribe_sync(LcAudioManager  *self,
 
         g_source_destroy(timeout_src);
         g_source_unref(timeout_src);
+        if (stop_src != NULL) {
+            g_source_destroy(stop_src);
+            g_source_unref(stop_src);
+        }
 
         g_main_context_pop_thread_default(ctx);
         g_main_context_unref(ctx);
@@ -389,9 +432,13 @@ lc_audio_manager_transcribe_sync(LcAudioManager  *self,
         if (g_error_matches(sr.error, G_IO_ERROR,
                             G_IO_ERROR_CANCELLED)) {
             g_clear_error(&sr.error);
-            g_set_error(error, LC_ERROR, LC_ERROR_STT_FAILED,
-                        "STT transcription timed out after %d ms",
-                        self->sync_timeout_ms);
+            if (stop != NULL && g_cancellable_is_cancelled(stop))
+                g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_CANCELLED,
+                                    "the transcription was stopped");
+            else
+                g_set_error(error, LC_ERROR, LC_ERROR_STT_FAILED,
+                            "STT transcription timed out after %d ms",
+                            self->sync_timeout_ms);
         } else {
             g_propagate_error(error, sr.error);
         }

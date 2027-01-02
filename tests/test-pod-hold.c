@@ -23,6 +23,7 @@
 #include <glib/gstdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #define NOTICE "Your message was not processed: its filter did not finish."
 #define UNSENT "The reply was not sent: its filter did not finish."
@@ -1965,7 +1966,7 @@ begin(
 	g_autofree gchar *changed = NULL;
 
 	memset(told, 0, sizeof *told);
-	if (lc_podomation_filter_begin_inbound(pod, msg, session, request,
+	if (lc_podomation_filter_begin_inbound(pod, msg, 0, session, request,
 	                                       &told->verdict, &changed,
 	                                       on_told, told)) {
 		told->told = TRUE;
@@ -2486,6 +2487,7 @@ G_DECLARE_FINAL_TYPE(TestEar, test_ear, TEST, EAR, GObject)
 struct _TestEar { GObject parent_instance; };
 
 static gint ears;        /* transcriptions begun */
+static gint ears_busy;   /* and not over */
 static gint ear_closed;  /* they wait for this to be 0 */
 
 static const gchar *
@@ -2514,9 +2516,11 @@ ear_thread(GTask *task, gpointer source, gpointer data,
 	                                   g_bytes_get_size(audio));
 
 	(void)source;
-	(void)cancellable;
-	while (g_atomic_int_get(&ear_closed))
+	g_atomic_int_inc(&ears_busy);
+	while (g_atomic_int_get(&ear_closed) &&
+	       !g_cancellable_is_cancelled(cancellable))
 		g_usleep(2000);
+	g_atomic_int_add(&ears_busy, -1);
 	if (strcmp(text, "deaf") == 0)
 		g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_FAILED,
 		                        "nothing understood");
@@ -2583,6 +2587,7 @@ ear_register(Fx *fx)
 	g_autoptr(TestEar) ear = g_object_new(TEST_TYPE_EAR, NULL);
 
 	g_atomic_int_set(&ears, 0);
+	g_atomic_int_set(&ears_busy, 0);
 	g_atomic_int_set(&ear_closed, 0);
 	lc_audio_manager_register_stt(lc_app_peek_audio_manager(fx->app),
 	                              LC_STT_PROVIDER(ear));
@@ -2766,6 +2771,8 @@ test_voice_stop(gconstpointer data)
 	PUMP_UNTIL(fx.sink->sent->len == 1);
 	g_assert_cmpstr(sent(&fx, 0), ==, "r|th|Stopped.");
 	g_assert_cmpuint(lc_app_test_count_received(fx.app), ==, 0);
+	/* The transcriber is told, and does not go on for nobody. */
+	PUMP_UNTIL(g_atomic_int_get(&ears_busy) == 0);
 	g_atomic_int_set(&ear_closed, 0);
 	pump_for(300);
 	g_assert_cmpuint(parked->len, ==, rule ? 1 : 0);
@@ -2881,6 +2888,164 @@ test_voice_without_rules(gconstpointer data)
 	if (rule)
 		g_assert_cmpstr(g_ptr_array_index(notes, 0), ==,
 		                "[Transcribed audio]: w-heard\na caption");
+	fx_clear(&fx);
+}
+
+/*
+ * Voice from a sender a rule blocks, in many rooms, with a transcriber that
+ * hangs: four are at it, somebody else is answered at once, and what is past
+ * those that may wait goes on as not transcribed.
+ */
+static void
+test_voice_rooms(void)
+{
+	Fx fx = { 0 };
+	gint64 begin;
+	guint i;
+
+	ear_init(&fx, "lc->on_message where event->room != \"r\"\n"
+	         "    => park->note(\"{event->transcribed}\")" BLOCK, NULL);
+	g_atomic_int_set(&ear_closed, 1);
+	for (i = 0; i < 70; i++) {
+		g_autofree gchar *room = g_strdup_printf("room-%u", i);
+
+		speak(&fx, room, "", "w-hang");
+	}
+	PUMP_UNTIL(g_atomic_int_get(&ears) >= 4);
+	begin = g_get_monotonic_time();
+	say(&fx, "r", "w-text");
+	PUMP_UNTIL(count_sent(&fx, "re w-text") == 1);
+	g_test_message("answered after %" G_GINT64_FORMAT " ms",
+	               (g_get_monotonic_time() - begin) / 1000);
+	g_assert_cmpint(g_get_monotonic_time() - begin, <, 2 * G_USEC_PER_SEC);
+	g_assert_cmpint(g_atomic_int_get(&ears_busy), ==, 4);
+	g_assert_cmpuint(notes->len, ==, 2);
+	g_assert_cmpstr(g_ptr_array_index(notes, 0), ==, "0");
+
+	g_atomic_int_set(&ear_closed, 0);
+	PUMP_UNTIL(notes->len == 70);
+	g_assert_cmpint(g_atomic_int_get(&ears), ==, 68);
+	g_assert_cmpstr(g_ptr_array_index(notes, 69), ==, "1");
+	assert_turns(&fx, "w-text ");
+	fx_clear(&fx);
+}
+
+/* Given up again and again, they do not add up. */
+static void
+test_voice_stop_often(void)
+{
+	Fx fx = { 0 };
+	guint i;
+
+	ear_init(&fx, HOLD_IN ";\n", NULL);
+	g_atomic_int_set(&ear_closed, 1);
+	for (i = 0; i < 12; i++) {
+		speak(&fx, "r", "", "w-hang");
+		PUMP_UNTIL(g_atomic_int_get(&ears) == (gint)i + 1);
+		say(&fx, "r", "!stop");
+		PUMP_UNTIL(fx.sink->sent->len == i + 1);
+	}
+	PUMP_UNTIL(g_atomic_int_get(&ears_busy) == 0);
+	g_atomic_int_set(&ear_closed, 0);
+	speak(&fx, "r", "", "w-next");
+	PUMP_UNTIL(count_sent(&fx, "re w-next") == 1);
+	fx_clear(&fx);
+}
+
+/* With no rule it is transcribed on the same workers, and the app's stop
+ * ends it, whether it runs or waits for one. */
+static void
+test_voice_app_stop_without_rules(void)
+{
+	Fx fx = { 0 };
+	guint i;
+
+	ear_init(&fx, "", NULL);
+	g_atomic_int_set(&ear_closed, 1);
+	for (i = 0; i < 6; i++) {
+		g_autofree gchar *room = g_strdup_printf("room-%u", i);
+
+		speak(&fx, room, "", "w-hang");
+	}
+	PUMP_UNTIL(g_atomic_int_get(&ears_busy) == 4);
+	pump_for(100);
+	g_assert_cmpint(g_atomic_int_get(&ears), ==, 4);
+	fx_stop(&fx);
+	PUMP_UNTIL(g_atomic_int_get(&ears_busy) == 0);
+	pump_for(100);
+	g_assert_cmpint(g_atomic_int_get(&ears), ==, 4);
+	assert_turns(&fx, "");
+	fx_clear(&fx);
+}
+
+/*
+ * transcribed says whether a voice message was understood: not one that
+ * failed, held no words or is too large.  The first audio there is a file
+ * of is the one; the rule of docs/podomation.org keeps the others out.
+ */
+static void
+test_voice_not_understood(void)
+{
+	static const struct {
+		const gchar *caption;
+		const gchar *first;    /* what it says, or NULL for no file */
+		const gchar *second;   /* the same, "" for none */
+		const gchar *sees;
+	} cases[] = {
+		{ "w-heard", "hello", "", "1" },
+		{ "w-deaf", "deaf", "", "0" },
+		{ "w-silent", "-", "", "0" },
+		{ "w-large", "LARGE", "", "0" },
+		{ "w-lost", NULL, "hello", "1" },
+		{ "w-two", "hello", "secret", "1" },
+	};
+	Fx fx = { 0 };
+	guint i;
+
+	ear_init(&fx, "lc->on_message => park->note(\"{event->transcribed}\");\n"
+	         "lc->on_message where event->attachment_types =~ "
+	         "\"(?m)^audio/\" && event->transcribed == 0\n"
+	         "    => lc_event->block_message(\"no\");\n"
+	         "lc->on_message where event->attachment_types =~ "
+	         "\"(?ms)^audio/.*^audio/\"\n"
+	         "    => lc_event->block_message(\"no\");\n", NULL);
+	for (i = 0; i < G_N_ELEMENTS(cases); i++) {
+		g_autoptr(LcInboundMessage) msg = lc_inbound_message_new(
+			"sink", "someone", "Someone", "r", "th",
+			cases[i].caption, 0);
+		const gchar *says[2];
+		guint k;
+
+		says[0] = cases[i].first;
+		says[1] = cases[i].second;
+		for (k = 0; k < 2; k++) {
+			g_autofree gchar *path = g_strdup_printf("%s/v-%u-%u.ogg",
+			                                         fx.dir, i, k);
+			g_autoptr(LcAttachment) audio = NULL;
+
+			if (says[k] != NULL && *says[k] == '\0')
+				continue;
+			if (says[k] != NULL)
+				g_assert_true(g_file_set_contents(path, says[k], -1,
+				                                  NULL));
+			if (g_strcmp0(says[k], "LARGE") == 0)
+				g_assert_cmpint(truncate(path,
+					32 * 1024 * 1024 + 1), ==, 0);
+			audio = lc_attachment_new(LC_ATTACHMENT_KIND_AUDIO, "v",
+				"audio/ogg", NULL, says[k] != NULL ? path : NULL,
+				1);
+			lc_inbound_message_add_attachment(msg, audio);
+		}
+		g_signal_emit_by_name(fx.sink, "message-received", msg);
+		PUMP_UNTIL(notes->len == i + 1);
+		g_test_message("%s", cases[i].caption);
+		g_assert_cmpstr(g_ptr_array_index(notes, i), ==, cases[i].sees);
+	}
+	PUMP_UNTIL(fx.sink->sent->len == 2);
+	pump_for(100);
+	assert_turns(&fx, "w-heard w-lost ");
+	/* The large one was not handed to the transcriber. */
+	g_assert_cmpint(g_atomic_int_get(&ears), ==, 5);
 	fx_clear(&fx);
 }
 
@@ -3216,6 +3381,12 @@ main(int argc, char *argv[])
 			                     stops[end].test);
 		}
 	}
+	g_test_add_func("/pod-hold/voice/rooms", test_voice_rooms);
+	g_test_add_func("/pod-hold/voice/stop/often", test_voice_stop_often);
+	g_test_add_func("/pod-hold/voice/app/no-rule",
+	                test_voice_app_stop_without_rules);
+	g_test_add_func("/pod-hold/voice/not-understood",
+	                test_voice_not_understood);
 	g_test_add_func("/pod-hold/voice/settled-before",
 	                test_voice_settled_before);
 	g_test_add_data_func("/pod-hold/voice/hooks/no-rule",

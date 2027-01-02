@@ -1006,7 +1006,7 @@ field(const gchar *text)
  * condition on one that is missing is false and would let the message by.
  */
 static GVariant *
-inbound_fields(const LcInboundMessage *msg)
+inbound_fields(const LcInboundMessage *msg, guint transcribed)
 {
 	g_autofree gchar *name = lc_clean_label(
 		lc_inbound_message_get_sender_name(msg));
@@ -1043,6 +1043,7 @@ inbound_fields(const LcInboundMessage *msg)
 		"attachment_count", g_variant_new_int64(count),
 		"attachment_names", field(names->str),
 		"attachment_types", field(types->str),
+		"transcribed",      g_variant_new_int64(transcribed),
 		NULL);
 }
 
@@ -1107,6 +1108,7 @@ gboolean
 lc_podomation_filter_begin_inbound(
 	LcPodomation            *self,
 	const LcInboundMessage  *msg,
+	guint                    transcribed,
 	const gchar             *session,
 	LcPodFilter            **request,
 	LcPodFilterVerdict      *verdict,
@@ -1115,7 +1117,7 @@ lc_podomation_filter_begin_inbound(
 	gpointer                 user_data
 ){
 	return filter_begin(self, LC_POD_FILTER_INBOUND, session,
-	                    inbound_fields(msg), request, verdict, body, done,
+	                    inbound_fields(msg, transcribed), request, verdict, body, done,
 	                    user_data);
 }
 
@@ -1157,7 +1159,7 @@ lc_podomation_filter_inbound(LcPodomation           *self,
 	g_return_val_if_fail(LC_IS_PODOMATION(self), NULL);
 	g_return_val_if_fail(msg != NULL, NULL);
 
-	lc_podomation_filter_begin_inbound(self, msg, NULL, NULL, &verdict,
+	lc_podomation_filter_begin_inbound(self, msg, 0, NULL, NULL, &verdict,
 	                                   &body, NULL, NULL);
 	if (verdict != LC_POD_FILTER_PASS)
 		return NULL;

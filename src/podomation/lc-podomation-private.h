@@ -26,12 +26,14 @@ gboolean lc_podomation_filter_needed(LcPodomation    *self,
 /*
  * lc_podomation_filter_begin_inbound:
  * @msg: the message
+ * @transcribed: how many of its audio files @msg has a transcript of
  * @session: its session's key
  *
  * lc_pod_filters_begin() for @msg, under the configuration as it is now.
  */
 gboolean lc_podomation_filter_begin_inbound(LcPodomation            *self,
                                             const LcInboundMessage  *msg,
+                                            guint                    transcribed,
                                             const gchar             *session,
                                             LcPodFilter            **request,
                                             LcPodFilterVerdict      *verdict,

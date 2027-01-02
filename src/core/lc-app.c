@@ -20,6 +20,8 @@
 #include "core/lc-message-private.h"
 #include "core/lc-app-private.h"
 #include "channel/lc-channel-private.h"
+#include "core/lc-audio-manager-private.h"
+#include "hooks/lc-hooks-private.h"
 
 #include <cmark.h>
 #include <errno.h>
@@ -149,8 +151,8 @@ typedef struct {
     gboolean          filtering;     /* its podomation rules are not done */
     gboolean          heard;         /* transcribed for its rules, or found
                                       * to need none: not again after them */
-    gboolean          transcribing;  /* on a worker, whose callback frees it
-                                      * when it is @gone */
+    GTask            *transcribing;  /* borrowed: its stt_start() task, whose
+                                      * callback frees it when it is @gone */
     gboolean          asked;         /* its rules have begun */
     gchar            *transcript;    /* of its audio, or NULL */
     gboolean          dropped;       /* goes no further, once its hooks are
@@ -204,6 +206,8 @@ typedef struct {
  * All data needed to perform STT on a worker thread: file read,
  * pre/post-STT hooks, and the transcribe call itself.
  *
+ * It runs on the app's own pool for that (stt_start()).
+ *
  * The audio manager is a strong reference (VENTURE #342).  It used to
  * be borrowed from the app, which drops its own reference in dispose,
  * so disposing the app while a transcription ran freed the manager
@@ -212,6 +216,8 @@ typedef struct {
  * gone; the worker never touches it.
  */
 typedef struct {
+    GCancellable   *cancellable;   /* ends it, wherever it is */
+    GQueue         *waiting_in;    /* the app's, while it waits for a worker */
     LcAudioManager *audio_manager; /* ref: the worker uses it (VENTURE #342) */
     GWeakRef        app;           /* main thread only, in on_stt_done() */
     LcHooks        *hooks;         /* owned deep copy */
@@ -445,6 +451,9 @@ struct _LcApp {
     LcGuardianManager *guardian_manager;   /* nullable: guardian middleware */
     LcPodomation     *podomation;         /* nullable: podomation integration */
     gsize             receive_size;       /* text in the receive queues */
+    GThreadPool      *stt_pool;           /* see stt_start() */
+    GQueue            stt_running;        /* GTask*, borrowed: in the pool */
+    GQueue            stt_waiting;        /* GTask*, owned: for a worker */
     GHashTable       *filter_notices;     /* what, where -> FilterNotice */
     GHashTable       *held_replies;       /* session key -> GQueue of HeldReply */
     gboolean          rules_gone;         /* a reply had rules, and podomation
@@ -582,13 +591,13 @@ static void receive_enqueue(LcApp            *self,
                             LcInboundMessage *msg,
                             LcInboundMessage *filtered_msg);
 
+static void stt_start(LcApp *self, GTask *task);
+static void stt_cancel(GTask *task);
+static void stt_ended(LcApp *self, GTask *task);
+static void stt_stop(LcApp *self);
+
 static void process_msg_after_stt(SttCtx *ctx, gchar *transcript);
 static void stt_ctx_free(SttCtx *ctx);
-
-static void stt_transcribe_thread(GTask        *task,
-                                  gpointer      source_obj,
-                                  gpointer      task_data,
-                                  GCancellable *cancellable);
 
 static void on_stt_done(GObject      *source,
                         GAsyncResult *res,
@@ -3934,6 +3943,12 @@ lc_app_dispose(GObject *object)
         lc_subagent_stop_watch(self->subagent);
         g_clear_object(&self->subagent);
     }
+
+    /* What runs still holds what it needs, and ends by itself. */
+    stt_stop(self);
+    g_queue_clear(&self->stt_running);
+    if (self->stt_pool != NULL)
+        g_thread_pool_free(g_steal_pointer(&self->stt_pool), FALSE, FALSE);
 
     g_clear_object(&self->audio_manager);
     g_clear_object(&self->guardian_manager);
@@ -8794,6 +8809,7 @@ stt_thread_data_free(gpointer ptr)
     if (d == NULL)
         return;
 
+    g_clear_object(&d->cancellable);
     g_clear_object(&d->audio_manager);
     g_weak_ref_clear(&d->app);
     lc_hooks_free(d->hooks);
@@ -8809,8 +8825,9 @@ stt_thread_data_free(gpointer ptr)
 }
 
 /*
- * The audio of @msg that is to be transcribed: its first, when speech to
- * text is on for its room or @stt_override turns it on.
+ * The audio of @msg that is to be transcribed: the first that there is a
+ * file of, when speech to text is on for its room or @stt_override turns it
+ * on.
  *
  * Returns: (transfer none) (nullable): the attachment
  */
@@ -8827,11 +8844,14 @@ stt_attachment(
     if (self->audio_manager == NULL || g_strcmp0(stt_override, "off") == 0)
         return NULL;
 
-    for (i = 0; atts != NULL && audio == NULL && i < atts->len; i++)
-        if (lc_attachment_get_kind(g_ptr_array_index(atts, i)) ==
-            LC_ATTACHMENT_KIND_AUDIO)
-            audio = g_ptr_array_index(atts, i);
-    if (audio == NULL || lc_attachment_get_file_path(audio) == NULL)
+    for (i = 0; atts != NULL && audio == NULL && i < atts->len; i++) {
+        LcAttachment *one = g_ptr_array_index(atts, i);
+
+        if (lc_attachment_get_kind(one) == LC_ATTACHMENT_KIND_AUDIO &&
+            lc_attachment_is_told(one))
+            audio = one;
+    }
+    if (audio == NULL)
         return NULL;
 
     if (stt_override == NULL) {
@@ -8859,6 +8879,7 @@ stt_thread_data_new(
     SttThreadData *td = g_slice_new0(SttThreadData);
     LcHooks *hooks = lc_config_get_hooks(self->config);
 
+    td->cancellable = g_cancellable_new();
     td->audio_manager = g_object_ref(self->audio_manager);
     g_weak_ref_init(&td->app, self);
     td->hooks        = hooks != NULL ? lc_hooks_copy(hooks) : NULL;
@@ -8890,36 +8911,49 @@ message_with_transcript(
     return lc_inbound_message_with_body(msg, text);
 }
 
+/* Transcriptions at a time, and that may wait for one of those to end. */
+#define STT_RUNNING_MAX (4)
+#define STT_WAITING_MAX (64)
+
+/* A longer audio file is not transcribed: each is held in memory whole. */
+#define STT_AUDIO_MAX ((gsize)32 * 1024 * 1024)
+
 /*
  * stt_transcribe_thread:
  *
- * GTask thread function that performs all blocking STT work:
- *   1. reads the audio file from disk
+ * Performs all blocking STT work, on a thread of the app's pool:
+ *   1. reads the audio file from disk, if it is not too large
  *   2. runs pre_stt hooks
- *   3. calls lc_audio_manager_transcribe_sync()
+ *   3. calls lc_audio_manager_transcribe_cancellable()
  *   4. runs post_stt hooks (may replace transcript)
  *
  * Returns the transcript string (or NULL) via g_task_return_pointer.
  */
 static void
-stt_transcribe_thread(
-    GTask        *task,
-    gpointer      source_obj,
-    gpointer      task_data,
-    GCancellable *cancellable
-){
-    SttThreadData *d = (SttThreadData *)task_data;
+stt_transcribe_thread(GTask *task)
+{
+    SttThreadData *d = g_task_get_task_data(task);
+    GStatBuf       info;
     gchar         *contents = NULL;
     gsize          len = 0;
     GError        *ferr = NULL;
     GBytes        *audio_bytes = NULL;
     gchar         *transcript = NULL;
 
-    (void)source_obj;
-    (void)cancellable;
+    if (g_cancellable_is_cancelled(d->cancellable)) {
+        g_task_return_pointer(task, NULL, NULL);
+        return;
+    }
 
     /* 1. Read audio file */
-    if (!lc_guarded_get_contents(d->att_path, LC_GUARDED_STORE_MAX, &contents,
+    if (g_stat(d->att_path, &info) == 0 &&
+        (guint64)info.st_size > STT_AUDIO_MAX) {
+        g_warning("STT: %s is not transcribed: it is larger than %"
+                  G_GSIZE_FORMAT " bytes", d->att_path, STT_AUDIO_MAX);
+        g_task_return_pointer(task, NULL, NULL);
+        return;
+    }
+    if (!lc_guarded_get_contents(d->att_path, STT_AUDIO_MAX, &contents,
                                  &len, &ferr)) {
         g_warning("STT: failed to read %s: %s",
                   d->att_path, ferr->message);
@@ -8935,19 +8969,19 @@ stt_transcribe_thread(
                                               d->channel_id,
                                               LC_HOOK_PRE_STT))
     {
-        lc_hooks_run(
+        g_free(lc_hooks_run_cancellable(
             d->hooks, LC_HOOK_PRE_STT,
             d->channel_id, d->room_id, d->sender_id,
             NULL, d->body,
             NULL, NULL,
-            d->att_path, d->att_mime);
+            d->att_path, d->att_mime, d->cancellable));
     }
 
     /* 3. Transcribe */
     {
         GError *stt_err = NULL;
 
-        transcript = lc_audio_manager_transcribe_sync(
+        transcript = lc_audio_manager_transcribe_cancellable(
             d->audio_manager,
             audio_bytes,
             d->att_mime,
@@ -8955,11 +8989,13 @@ stt_transcribe_thread(
             d->room_id,
             d->sender_id,
             d->stt_override,
+            d->cancellable,
             &stt_err);
 
         if (transcript == NULL && stt_err != NULL) {
-            g_warning("STT: transcription failed: %s",
-                      stt_err->message);
+            if (!g_cancellable_is_cancelled(d->cancellable))
+                g_warning("STT: transcription failed: %s",
+                          stt_err->message);
             g_error_free(stt_err);
         }
     }
@@ -8975,11 +9011,11 @@ stt_transcribe_thread(
     {
         gchar *hook_out;
 
-        hook_out = lc_hooks_run(
+        hook_out = lc_hooks_run_cancellable(
             d->hooks, LC_HOOK_POST_STT,
             d->channel_id, d->room_id, d->sender_id,
             NULL, transcript,
-            NULL, NULL, NULL, NULL);
+            NULL, NULL, NULL, NULL, d->cancellable);
 
         if (hook_out != NULL && hook_out[0] != '\0') {
             g_free(transcript);
@@ -8995,6 +9031,111 @@ stt_transcribe_thread(
     }
 
     g_task_return_pointer(task, transcript, g_free);
+}
+
+static void
+stt_pool_run(gpointer data, gpointer user_data)
+{
+    g_autoptr(GTask) task = data;
+
+    (void)user_data;
+    stt_transcribe_thread(task);
+}
+
+/* Gives the workers what waits, in the order it came. */
+static void
+stt_pump(LcApp *self)
+{
+    while (!self->stopping &&
+           g_queue_get_length(&self->stt_running) < STT_RUNNING_MAX &&
+           !g_queue_is_empty(&self->stt_waiting)) {
+        GTask *task = g_queue_pop_head(&self->stt_waiting);
+
+        ((SttThreadData *)g_task_get_task_data(task))->waiting_in = NULL;
+        if (self->stt_pool == NULL)
+            self->stt_pool = g_thread_pool_new(stt_pool_run, NULL,
+                                               STT_RUNNING_MAX, FALSE, NULL);
+        g_queue_push_tail(&self->stt_running, task);
+        g_thread_pool_push(self->stt_pool, task, NULL);
+    }
+}
+
+/*
+ * stt_start:
+ * @task: (transfer full): returns the transcript, or %NULL for none
+ *
+ * Has @task's audio transcribed.  On a pool of its own: a transcription can
+ * hold its thread for half a minute, and GIO's shared one runs the turns, so
+ * that voice messages in many rooms kept everybody else waiting.  Past what
+ * may wait a message goes on as one that was not transcribed.
+ */
+static void
+stt_start(LcApp *self, GTask *task)
+{
+    SttThreadData *td = g_task_get_task_data(task);
+
+    if (self->stopping ||
+        g_queue_get_length(&self->stt_waiting) >= STT_WAITING_MAX) {
+        if (!self->stopping)
+            g_warning("STT: %u voice messages wait already, and one more is "
+                      "not transcribed", STT_WAITING_MAX);
+        g_task_return_pointer(task, NULL, NULL);
+        g_object_unref(task);
+        return;
+    }
+    td->waiting_in = &self->stt_waiting;
+    g_queue_push_tail(&self->stt_waiting, task);
+    stt_pump(self);
+}
+
+static gboolean
+stt_return_nothing(gpointer user_data)
+{
+    g_task_return_pointer(G_TASK(user_data), NULL, NULL);
+    return G_SOURCE_REMOVE;
+}
+
+/*
+ * Ends @task, whose callback is still called, and not from in here.  One
+ * that waits gives up its turn at once; of one that runs the hook is killed
+ * or the provider told.
+ */
+static void
+stt_cancel(GTask *task)
+{
+    SttThreadData *td = g_task_get_task_data(task);
+
+    g_cancellable_cancel(td->cancellable);
+    if (td->waiting_in != NULL) {
+        g_autoptr(GSource) idle = g_idle_source_new();
+
+        g_queue_remove(td->waiting_in, task);
+        td->waiting_in = NULL;
+        g_source_set_priority(idle, G_PRIORITY_DEFAULT);
+        g_source_set_callback(idle, stt_return_nothing, task,
+                              g_object_unref);
+        g_source_attach(idle, g_task_get_context(task));
+    }
+}
+
+/* In each callback of stt_start(), while there is an app. */
+static void
+stt_ended(LcApp *self, GTask *task)
+{
+    if (g_queue_remove(&self->stt_running, task))
+        stt_pump(self);
+}
+
+/* On the way down: no turn starts any more that could use one. */
+static void
+stt_stop(LcApp *self)
+{
+    GList *l;
+
+    for (l = self->stt_running.head; l != NULL; l = l->next)
+        stt_cancel(l->data);
+    while (!g_queue_is_empty(&self->stt_waiting))
+        stt_cancel(g_queue_peek_head(&self->stt_waiting));
 }
 
 /*
@@ -9030,6 +9171,16 @@ on_stt_done(
     if (app == NULL) {
         g_message("Dropping transcribed message from '%s': the app was "
                   "disposed while it was transcribed",
+                  lc_inbound_message_get_sender_id(ctx->filtered_msg));
+        g_free(transcript);
+        stt_ctx_free(ctx);
+        return;
+    }
+    stt_ended(app, G_TASK(res));
+    if (g_cancellable_is_cancelled(td->cancellable)) {
+        /* As for a message whose hooks the stop ended. */
+        g_message("Dropping message from '%s': the app is stopping, and "
+                  "its transcription with it",
                   lc_inbound_message_get_sender_id(ctx->filtered_msg));
         g_free(transcript);
         stt_ctx_free(ctx);
@@ -10184,10 +10335,12 @@ post_recv_ctx_free(PostRecvCtx *ctx)
 static void
 post_recv_ctx_discard(PostRecvCtx *ctx)
 {
-    if (ctx->starting || ctx->transcribing) {
+    if (ctx->starting || ctx->transcribing != NULL) {
         ctx->gone = TRUE;
         if (ctx->filter != NULL)
             lc_pod_filter_cancel(g_steal_pointer(&ctx->filter), NULL, NULL);
+        if (ctx->transcribing != NULL)
+            stt_cancel(ctx->transcribing);
     } else if (!ctx->running) {
         post_recv_ctx_free(ctx);
     }
@@ -10668,18 +10821,24 @@ receive_begin_rules(LcApp *self, PostRecvCtx *ctx)
 {
     g_autoptr(LcInboundMessage) spoken = NULL;
     g_autofree gchar *body = NULL;
-    LcPodFilterVerdict verdict = LC_POD_FILTER_PASS;
+    LcPodFilterVerdict verdict = LC_POD_FILTER_UNDECIDED;
     gboolean decided = TRUE;
 
     ctx->asked = TRUE;
     if (ctx->transcript != NULL)
         spoken = message_with_transcript(ctx->filtered_msg, ctx->transcript);
 
-    /* Gone while it was transcribed: a reload turned podomation off. */
+    /*
+     * It is there whenever a message waits for its rules: a reload keeps
+     * it, and the app's stop drops what waits before it goes.  Without it
+     * the message was asked about by nobody, and does not pass.
+     */
     if (self->podomation != NULL) {
         ctx->starting = TRUE;
         decided = lc_podomation_filter_begin_inbound(
             self->podomation, spoken != NULL ? spoken : ctx->filtered_msg,
+            /* One that heard nothing has understood nothing. */
+            ctx->transcript != NULL && *ctx->transcript != '\0' ? 1 : 0,
             ctx->key, &ctx->filter, &verdict, &body, on_receive_filtered,
             ctx);
         ctx->starting = FALSE;
@@ -10708,7 +10867,9 @@ on_receive_heard(
     (void)source;
 
     ctx->transcript = g_task_propagate_pointer(G_TASK(res), NULL);
-    ctx->transcribing = FALSE;
+    ctx->transcribing = NULL;
+    if (self != NULL)
+        stt_ended(self, G_TASK(res));
     if (ctx->gone || self == NULL) {
         /* Dropped meanwhile, or its queue went with the app */
         post_recv_ctx_free(ctx);
@@ -10723,7 +10884,7 @@ static gboolean
 receive_hear(LcApp *self, PostRecvCtx *ctx)
 {
     g_autoptr(GHashTable) overrides = NULL;
-    g_autoptr(GTask) task = NULL;
+    GTask *task;
     const gchar *own_id = NULL;
     const gchar *override;
     LcAttachment *audio;
@@ -10738,13 +10899,13 @@ receive_hear(LcApp *self, PostRecvCtx *ctx)
     if (audio == NULL)
         return FALSE;
 
-    ctx->transcribing = TRUE;
     task = g_task_new(NULL, NULL, on_receive_heard, ctx);
     g_task_set_task_data(task,
                          stt_thread_data_new(self, ctx->filtered_msg, audio,
                                              override),
                          stt_thread_data_free);
-    g_task_run_in_thread(task, stt_transcribe_thread);
+    ctx->transcribing = task;
+    stt_start(self, task);
     return TRUE;
 }
 
@@ -10767,7 +10928,7 @@ receive_ask(LcApp *self, const gchar *key)
             if (ctx->filtering && !ctx->asked)
                 break;
         }
-        if (l == NULL || ctx->transcribing)
+        if (l == NULL || ctx->transcribing != NULL)
             return;
         if (!ctx->heard) {
             ctx->heard = TRUE;
@@ -12730,8 +12891,7 @@ process_msg_after_post_receive(
 
             task = g_task_new(NULL, NULL, on_stt_done, stt_ctx);
             g_task_set_task_data(task, td, stt_thread_data_free);
-            g_task_run_in_thread(task, stt_transcribe_thread);
-            g_object_unref(task);
+            stt_start(self, task);
             return;  /* process_msg_after_stt runs from callback */
         }
 
@@ -15242,6 +15402,8 @@ app_stop_filters(LcApp *self)
     guint i;
 
     messages = receive_drop_held(self, NULL, NULL, NULL);
+    /* And those that no rule is on, which are transcribed after */
+    stt_stop(self);
 
     if (self->held_replies != NULL) {
         g_hash_table_iter_init(&iter, self->held_replies);

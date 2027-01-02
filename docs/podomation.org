@@ -127,7 +127,7 @@ These events are emitted by the =lc_event= module when the corresponding librecl
 *** Message Lifecycle
 | Event                  | Payload                                                        | Description                                     |
 |------------------------+----------------------------------------------------------------+-------------------------------------------------|
-| =on_message=           | =sender=, =channel=, =room=, =body=, =thread_id=, =origin=, =sender_name=, =attachment_count=, =attachment_names=, =attachment_types= | Inbound message received (before AI processing) |
+| =on_message=           | =sender=, =channel=, =room=, =body=, =thread_id=, =origin=, =sender_name=, =attachment_count=, =attachment_names=, =attachment_types=, =transcribed= | Inbound message received (before AI processing) |
 | =on_response=          | =session_key=, =body=, =html_body=, =model=, =channel=, =room=, =thread_id= | AI response generated (before delivery) |
 | =on_message_delivered= | =channel=, =room=, =body=                                      | Message successfully delivered to channel       |
 | =on_message_failed=    | =channel=, =room=, =body=, =error=                             | Message delivery failed                         |
@@ -164,6 +164,8 @@ lc->on_message where event->attachment_count > 5
 A backslash of a pattern is written twice in the DSL.
 
 Names, types and the other things that stand around a message in the prompt (the sender's address, the channel, the room) are cleaned before, in the prompt and in these four fields: =[=, =]=, =(= and =)=, also in their wide form, line breaks, control characters, and the invisible ones that only change how a text is shown become =_=. =sender=, =channel= and =room= hold the values as they are. A file that could not be fetched is not told to the model and is in no field.
+
+A type is what the sender says it is, and nobody compares it with the file: the rule for pictures above keeps out who sends something else by mistake, not who lies about it.
 
 The path of a file is in the prompt and in no field: the channel makes it, where it stores the file, of the name it has. It is not cleaned, or it would not open the file. One with a line break or the like in it is given as a symbolic link beside the file, =attachment-= and sixteen letters and digits. What is /in/ a file no rule sees, except for a voice message.
 
@@ -301,6 +303,18 @@ Thirty-two more messages of a conversation wait for a place, and 192 in all; one
 **** A voice message
 (Since 0.55.0, VENTURE #1163; before, the rules saw a voice message as it came and never what was said in it.) Where =audio.stt= is on, a voice message is transcribed first and its rules run after that, and after the =pre_stt= and =post_stt= hooks: once, on =[Transcribed audio]: ...= with the caption in the next line, which is what the model is given. With a transcription that failed they see the message without that line. A =modify_message= replaces the transcript and the caption.
 
+=event->transcribed= is the number of the message's audio files that were transcribed: 1, or 0. Only the first that there is a file of is. It is 0 for a transcription that failed or gave no words, for a file larger than 32 MiB, and for one that found sixty-four others waiting already; the model is still told of the file. To let no voice by that nobody heard:
+
+#+begin_example
+lc->on_message where event->attachment_types =~ "(?m)^audio/" && event->transcribed == 0
+    => lc_event->block_message("not understood");
+
+lc->on_message where event->attachment_types =~ "(?ms)^audio/.*^audio/"
+    => lc_event->block_message("one voice message at a time");
+#+end_example
+
+Transcriptions have threads of their own, four for the whole agent. So they hold up no turn, and with many at once a voice message waits for its turn. One that is given up is ended: the transcriber is told, and its hook is killed.
+
 One of a conversation is transcribed at a time. What comes after it waits, and its rules do not begin before those of the voice message. =!stop= and =chat.cancel= reach it in that time as well, and the deadline runs from the end of the transcription. Who may write to the agent at all is settled before, by the channel, and filter plugins come before it too; a rule on =event->sender= does not save the transcription, since a message is asked about once.
 
 Whether it is transcribed is settled before the rules. A rule that takes =$OVERRIDE(stt=off)= out of the text does not have it transcribed behind them.
@@ -327,6 +341,7 @@ When the agent is stopped, held messages are dropped; the log says how many. The
 The rules see the fields in the tables above and nothing else. These reach the model, or a room, past them:
 
 - What is in a message's files, and where they are stored. Their number, names and types are fields.
+- What is said in audio that was not transcribed: where the transcription failed or the file was too large, every audio file after the first, and audio that was sent as a plain file. =event->transcribed= tells the first two from a voice message that was heard.
 - What =pre_receive= hooks prepend is seen; what =post_receive= hooks and skills do is not.
 - What cron jobs, webhooks, the heartbeat, AI commands and subagents are asked and what they answer. So with the API's inject endpoint and the dashboard.
 - Command answers. =!upgrade= and =!check-upgrade= give an error of git or of the build as it is, in the room they are used in; who may use them is in =session.command_allowed_users=.

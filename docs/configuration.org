@@ -1169,7 +1169,7 @@ audio:
 
 | Key                       | Type    | Required | Default | Description                                                                          |
 |---------------------------+---------+----------+---------+--------------------------------------------------------------------------------------|
-| =stt.enabled=             | boolean | no       | =false= | Transcribe inbound voice messages.                                                   |
+| =stt.enabled=             | boolean | no       | =false= | Transcribe inbound voice messages. Four at a time, and no file larger than 32 MiB (since 0.55.0). |
 | =stt.provider=            | string  | no       | ---     | =whisper=, =whisper-cpp=, =whisper-cli=.                                             |
 | =stt.options=             | mapping | no       | ---     | Provider-specific options, string to string.                                         |
 | =tts.enabled=             | boolean | no       | =false= | Synthesise an audio attachment for outbound replies.                                 |
@@ -2383,7 +2383,7 @@ The =lc_event= module is automatically registered by libreclaw. It implements bo
 
 | Event                     | Payload Fields                                                 | Description                             |
 |---------------------------+----------------------------------------------------------------+-----------------------------------------|
-| =on_message=              | =sender=, =channel=, =room=, =body=, =thread_id=, =origin=, =sender_name=, =attachment_count=, =attachment_names=, =attachment_types= | Inbound message received (before AI) |
+| =on_message=              | =sender=, =channel=, =room=, =body=, =thread_id=, =origin=, =sender_name=, =attachment_count=, =attachment_names=, =attachment_types=, =transcribed= | Inbound message received (before AI) |
 | =on_response=             | =session_key=, =body=, =html_body=, =model=, =channel=, =room= | AI response generated (before delivery) |
 | =on_message_delivered=    | =channel=, =room=, =body=                                      | Message successfully delivered          |
 | =on_message_failed=       | =channel=, =room=, =body=, =error=                             | Message delivery failed                 |
