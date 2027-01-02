@@ -136,4 +136,16 @@ void lc_pod_filter_cancel(LcPodFilter         *self,
 void lc_pod_filters_set_pause(LcPodFilters *self,
                               gint64        pause_us);
 
+/*
+ * lc_pod_filters_advance:
+ * @us: microseconds
+ *
+ * For tests: time goes on by @us, and from the first call on only by this.
+ * Deadlines that pass do so in here, in their order; whoever waits for one of
+ * them is told from the main context, as ever.  To be called with no message
+ * on its way the first time.
+ */
+void lc_pod_filters_advance(LcPodFilters *self,
+                            gint64        us);
+
 G_END_DECLS

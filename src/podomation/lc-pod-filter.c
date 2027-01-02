@@ -80,6 +80,8 @@ struct _LcPodFilters {
 	/* What the log last said */
 	gint64        logged_at;
 	guint         left_out;
+
+	gint64        by_hand;      /* the time, when a test has the clock, or 0 */
 };
 
 struct _LcPodFilter {
@@ -91,7 +93,8 @@ struct _LcPodFilter {
 	LcPodFilterRules  rules;
 	LcPodFilterDone   done;        /* NULL once cancelled */
 	gpointer          user_data;
-	GSource          *deadline;    /* owned */
+	GSource          *deadline;    /* owned; NULL with the clock of a test */
+	gint64            due;         /* the time it stands for */
 
 	LcPodInterceptCtx *ctx;        /* owned: what its rules decided */
 	GPtrArray        *runs;        /* PodRun*, owned */
@@ -203,6 +206,13 @@ request_unref(gpointer data)
 	g_free(self);
 }
 
+/* All times in here, which are on the monotonic clock. */
+static gint64
+filters_now(const LcPodFilters *self)
+{
+	return self->by_hand != 0 ? self->by_hand : g_get_monotonic_time();
+}
+
 /* ── Its end ─────────────────────────────────────────────────────── */
 
 /* At most one line a minute, without a word of any message. */
@@ -211,7 +221,7 @@ log_unfiltered(
 	LcPodFilters *self,
 	LcPodFilter  *request
 ){
-	gint64 now = g_get_monotonic_time();
+	gint64 now = filters_now(self);
 
 	if (self->logged_at != 0 && now - self->logged_at < LOG_INTERVAL_US) {
 		self->left_out++;
@@ -455,7 +465,7 @@ breaker_deadline(LcPodFilter *self)
 	LcPodFilters *set = self->set;
 	Breaker *all = &set->all[self->kind];
 	GHashTable *causes = set->causes[self->kind];
-	gint64 now = g_get_monotonic_time();
+	gint64 now = filters_now(set);
 	gboolean first_of_all = !g_hash_table_contains(causes, self->session);
 	Breaker *own;
 	GHashTableIter iter;
@@ -546,7 +556,7 @@ breaker_admits(LcPodFilter *self)
 	Breaker *own = breaker_of(self, FALSE);
 	Breaker *all = &set->all[self->kind];
 	GHashTable *causes = set->causes[self->kind];
-	gint64 now = g_get_monotonic_time();
+	gint64 now = filters_now(set);
 	gboolean own_open = own != NULL && own->strikes >= DEADLINES_MAX;
 
 	if (own_open && (now < own->open_until ||
@@ -587,6 +597,11 @@ on_deadline(gpointer user_data)
 static void
 request_arm(LcPodFilter *self)
 {
+	self->due = filters_now(self->set) +
+		(gint64)self->rules.deadline_ms * 1000;
+	if (self->set->by_hand != 0)
+		return;
+
 	self->deadline = g_timeout_source_new(self->rules.deadline_ms);
 	g_source_set_callback(self->deadline, on_deadline, request_ref(self),
 	                      request_unref);
@@ -720,7 +735,7 @@ request_start(
 		request_unref(self);
 		return;
 	}
-	self->started_at = g_get_monotonic_time();
+	self->started_at = filters_now(set);
 
 	self->dispatching = TRUE;
 	set->on_stack++;
@@ -966,6 +981,39 @@ lc_pod_filters_set_pause(
 	gint64        pause_us
 ){
 	self->pause_us = pause_us;
+}
+
+void
+lc_pod_filters_advance(
+	LcPodFilters *self,
+	gint64        us
+){
+	gint64 till = filters_now(self) + us;
+
+	self->by_hand = till - us;
+	for (;;) {
+		LcPodFilter *next = NULL;
+		GList *l;
+		guint i;
+
+		for (i = 0; i < self->active->len; i++) {
+			LcPodFilter *one = g_ptr_array_index(self->active, i);
+
+			if (!one->given_up && (next == NULL || one->due < next->due))
+				next = one;
+		}
+		for (l = self->waiting.head; l != NULL; l = l->next)
+			if (next == NULL || ((LcPodFilter *)l->data)->due < next->due)
+				next = l->data;
+		if (next == NULL || next->due > till)
+			break;
+
+		self->by_hand = MAX(self->by_hand, next->due);
+		request_ref(next);
+		on_deadline(next);
+		request_unref(next);
+	}
+	self->by_hand = till;
 }
 
 gboolean

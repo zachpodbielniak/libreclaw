@@ -86,4 +86,8 @@ void lc_podomation_set_filter_times(LcPodomation *self,
                                     guint         deadline_ms,
                                     gint64        pause_us);
 
+/* For tests: see lc_pod_filters_advance(). */
+void lc_podomation_advance_filters(LcPodomation *self,
+                                   gint64        us);
+
 G_END_DECLS

@@ -1160,6 +1160,16 @@ lc_podomation_set_filter_times(
 		lc_pod_filters_set_pause(self->filters, pause_us);
 }
 
+void
+lc_podomation_advance_filters(
+	LcPodomation *self,
+	gint64        us
+){
+	g_return_if_fail(self->filters != NULL);
+
+	lc_pod_filters_advance(self->filters, us);
+}
+
 LcInboundMessage *
 lc_podomation_filter_inbound(LcPodomation           *self,
                              const LcInboundMessage *msg)
