@@ -8052,6 +8052,73 @@ lc_app_skip_mention_prefix(const gchar *user_id, const gchar *body)
 /* Error -> user-facing message helper                                 */
 /* ------------------------------------------------------------------ */
 
+/* @words, and when it is over: the time is read from the error and written by
+ * us.  @reset is 0 when it says none. */
+static gchar *
+limit_words(const gchar *words, gint64 reset)
+{
+    g_autoptr(GDateTime) then = reset > 0
+        ? g_date_time_new_from_unix_local(reset) : NULL;
+    g_autofree gchar *at = then != NULL
+        ? g_date_time_format(then, "%Y-%m-%d %H:%M") : NULL;
+
+    return at != NULL ? g_strdup_printf("%s It is lifted at %s.", words, at)
+                      : g_strdup_printf("%s Try again later.", words);
+}
+
+/*
+ * What a room is told of @error: one of a few sentences, by its kind.  Never
+ * a word of its message, which can hold a path, a command line or a piece of
+ * a prompt (VENTURE #1163); that is in the log.  The kinds are those a person
+ * can do something about, and the rest is one.
+ *
+ * Returns: (transfer full): the sentence
+ */
+static gchar *
+error_words(const GError *error)
+{
+    const gchar *words =
+        "the message could not be processed. The agent's log says why.";
+    gint64 reset = 0;
+
+    /* What a CLI only says in words is told apart there. */
+    switch (g_error_matches(error, AI_ERROR, AI_ERROR_CLI_NOT_FOUND)
+                ? LC_FAILOVER_REASON_NONE
+                : lc_failover_classify(error, g_get_real_time() /
+                                       G_USEC_PER_SEC, &reset)) {
+    case LC_FAILOVER_REASON_USAGE_LIMIT:
+        return limit_words("the AI account has used up its limit.", reset);
+    case LC_FAILOVER_REASON_RATE_LIMIT:
+        return limit_words("the AI provider is limiting requests.", reset);
+    case LC_FAILOVER_REASON_SIGNED_OUT:
+        return g_strdup("the AI login has expired or was refused. It has to "
+                        "be renewed on the agent's machine.");
+    case LC_FAILOVER_REASON_UNAVAILABLE:
+        return g_strdup("the AI provider is not available now. Try again "
+                        "later.");
+    case LC_FAILOVER_REASON_NONE:
+        break;
+    }
+
+    if (g_error_matches(error, AI_ERROR, AI_ERROR_TIMEOUT) ||
+        g_error_matches(error, G_IO_ERROR, G_IO_ERROR_TIMED_OUT) ||
+        g_error_matches(error, LC_ERROR, LC_ERROR_NETWORK_TIMEOUT))
+        words = "the answer took too long. Try again.";
+    else if (g_error_matches(error, AI_ERROR, AI_ERROR_NETWORK_ERROR))
+        words = "the AI provider could not be reached. Try again later.";
+    else if (g_error_matches(error, AI_ERROR, AI_ERROR_MODEL_NOT_FOUND))
+        words = "the AI provider does not have the model that is set.";
+    else if (g_error_matches(error, AI_ERROR, AI_ERROR_CONTENT_FILTERED))
+        words = "the AI provider refused the text.";
+    else if (g_error_matches(error, LC_ERROR, LC_ERROR_BUDGET_EXCEEDED))
+        words = "the daily token limit here is used up. It starts again at "
+                "midnight.";
+    else if (g_error_matches(error, LC_ERROR, LC_ERROR_QUEUE_FULL))
+        words = "too many messages are waiting, and this one was dropped.";
+
+    return g_strdup(words);
+}
+
 gchar *
 lc_app_error_to_user_message(const GError *error)
 {
@@ -8076,19 +8143,10 @@ lc_app_error_to_user_message(const GError *error)
         return g_strdup("My context window is full. I need to start a fresh conversation. "
                         "Use !new to create a new session when ready.");
 
-    /*
-     * Everything else: pass the underlying detail through so the
-     * failure is visible without digging through the journal -- its
-     * first line, cut as a failure reason is.  A CLI error can carry
-     * its stderr after that line (up to 4 KiB), which stays in the log
-     * and the recorded refusal and never reaches a room.  The cut text
-     * is the printf ARGUMENT here, so any '%' in it is treated
-     * literally -- no format-string hazard.
-     */
     {
-        g_autofree gchar *first = lc_failure_reason_cut(error->message);
+        g_autofree gchar *words = error_words(error);
 
-        return g_strdup_printf("Error: %s", first != NULL ? first : "");
+        return g_strconcat("Error: ", words, NULL);
     }
 }
 
@@ -15492,10 +15550,12 @@ on_process_message_finish(
                 );
 
                 /*
-                 * Not an answer: the turn failed, and says why.  The
-                 * setter keeps the first line only, at most 300
-                 * characters: a CLI error can carry its stderr after
-                 * that, which belongs in the log above, not the room.
+                 * Not an answer: the turn failed.  The mark has the
+                 * error's own words, its first line, which the body no
+                 * longer has (VENTURE #1163).  No room shows it: only the
+                 * clawtilla channel reads it, for the operator's daemon,
+                 * which settles a task with it and has to tell a refusal
+                 * by the provider from an expired login or a crash.
                  */
                 lc_outbound_message_set_failure(err_reply, err_msg);
 
@@ -17708,8 +17768,8 @@ on_command_shell_finish(
 
         g_warning("Command '!%s': communication failed: %s",
                   data->cmd_name, error->message);
-        err_msg = g_strdup_printf("Error running !%s: %s",
-                                  data->cmd_name, error->message);
+        err_msg = g_strdup_printf("Error running !%s. The agent's log says "
+                                  "why.", data->cmd_name);
         command_send_response(data, err_msg);
         g_error_free(error);
     } else if (g_subprocess_get_successful(proc)) {
@@ -17769,11 +17829,12 @@ on_command_ai_finish(
     }
     if (outbound == NULL && error != NULL) {
         g_autofree gchar *err_msg = NULL;
+        g_autofree gchar *words = error_words(error);
 
         g_warning("Command '!%s': AI processing failed: %s",
                   data->cmd_name, error->message);
         err_msg = g_strdup_printf("Error running !%s: %s",
-                                  data->cmd_name, error->message);
+                                  data->cmd_name, words);
         command_send_response(data, err_msg);
         g_clear_error(&error);
     } else if (outbound != NULL) {
@@ -17941,8 +18002,8 @@ on_command_shell_spawn_failed(
 
     g_warning("Command '!%s': spawn failed: %s",
               ddata->cmd_name, error->message);
-    err_msg = g_strdup_printf("Error running !%s: %s",
-                              ddata->cmd_name, error->message);
+    err_msg = g_strdup_printf("Error running !%s. The agent's log says why.",
+                              ddata->cmd_name);
     command_send_response(ddata, err_msg);
     command_dispatch_data_free(ddata);
 }

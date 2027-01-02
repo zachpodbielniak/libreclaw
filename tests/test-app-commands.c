@@ -825,126 +825,93 @@ test_error_msg_context_length(void)
                     "ready.");
 }
 
-/**
- * test_error_msg_generic_ai_error:
+#define NO_KIND "Error: the message could not be processed. The agent's log " \
+                "says why."
+
+/*
+ * test_error_msg_kinds:
  *
- * A non-context AI error passes its detail through as "Error: <msg>".
+ * A fixed sentence for each kind somebody can act on, and one for the rest.
+ * No word of the error itself: each has a path and a piece of a prompt in it
+ * (VENTURE #1163).
  */
 static void
-test_error_msg_generic_ai_error(void)
+test_error_msg_kinds(void)
 {
-    g_autoptr(GError) error = g_error_new_literal(
-        AI_ERROR, AI_ERROR_CLI_EXECUTION,
-        "claude exited 1: authentication required");
-    g_autofree gchar *msg = lc_app_error_to_user_message(error);
-
-    g_assert_cmpstr(msg, ==,
-                    "Error: claude exited 1: authentication required");
-}
-
-/**
- * test_error_msg_io_error_not_cancelled:
- *
- * An error in the SAME domain as cancellation but a different code
- * must NOT be dropped -- only G_IO_ERROR_CANCELLED is silent.
- */
-static void
-test_error_msg_io_error_not_cancelled(void)
-{
-    g_autoptr(GError) error = g_error_new_literal(
-        G_IO_ERROR, G_IO_ERROR_FAILED, "broken pipe");
-    g_autofree gchar *msg = lc_app_error_to_user_message(error);
-
-    g_assert_cmpstr(msg, ==, "Error: broken pipe");
-}
-
-/**
- * test_error_msg_other_domain:
- *
- * An error from an unrelated domain still passes through verbatim.
- */
-static void
-test_error_msg_other_domain(void)
-{
-    g_autoptr(GError) error = g_error_new_literal(
-        G_FILE_ERROR, G_FILE_ERROR_NOENT, "no such file or directory");
-    g_autofree gchar *msg = lc_app_error_to_user_message(error);
-
-    g_assert_cmpstr(msg, ==, "Error: no such file or directory");
-}
-
-/**
- * test_error_msg_percent_in_message:
- *
- * The error message is passed as a printf ARGUMENT, not a format
- * string -- literal '%', '%s', '%d' sequences must survive verbatim.
- */
-static void
-test_error_msg_percent_in_message(void)
-{
-    g_autoptr(GError) error = g_error_new_literal(
-        AI_ERROR, AI_ERROR_INVALID_REQUEST,
-        "rate limit: 100% used, retry %s in %d s");
-    g_autofree gchar *msg = lc_app_error_to_user_message(error);
-
-    g_assert_cmpstr(msg, ==,
-                    "Error: rate limit: 100% used, retry %s in %d s");
-}
-
-/**
- * test_error_msg_empty_message:
- *
- * An error carrying an empty message still produces a well-formed
- * "Error: " prefix rather than crashing or emitting "(null)".
- */
-static void
-test_error_msg_empty_message(void)
-{
-    g_autoptr(GError) error = g_error_new_literal(
-        AI_ERROR, AI_ERROR_NETWORK_ERROR, "");
-    g_autofree gchar *msg = lc_app_error_to_user_message(error);
-
-    g_assert_cmpstr(msg, ==, "Error: ");
-}
-
-/**
- * test_error_msg_stderr_is_cut:
- *
- * A CLI error that carries its stderr after the first line -- ai-glib
- * 0.20.0 appends "(exit N; stderr: ...)", up to 4 KiB -- reaches the
- * room as "Error: " and the first line only: no newline, and no more
- * than "Error: " plus 300 bytes for an ASCII message.
- */
-static void
-test_error_msg_stderr_is_cut(void)
-{
-    g_autoptr(GString) text = g_string_new("CLI error: x\n(exit 1; stderr: ");
-    g_autoptr(GError) error = NULL;
-    g_autoptr(GString) long_line = g_string_new(NULL);
-    g_autoptr(GError) long_error = NULL;
-    g_autofree gchar *msg = NULL;
-    g_autofree gchar *long_msg = NULL;
+    const struct {
+        GQuark       domain;
+        gint         code;
+        const gchar *text;
+        const gchar *told;
+    } cases[] = {
+        { AI_ERROR, AI_ERROR_SESSION_LIMIT, "at a wall",
+          "Error: the AI account has used up its limit. Try again later." },
+        { AI_ERROR, AI_ERROR_CLI_EXECUTION, "Claude usage limit reached",
+          "Error: the AI account has used up its limit. Try again later." },
+        { AI_ERROR, AI_ERROR_RATE_LIMITED, "slow down",
+          "Error: the AI provider is limiting requests. Try again later." },
+        { AI_ERROR, AI_ERROR_CLI_EXECUTION, "not logged in",
+          "Error: the AI login has expired or was refused. It has to be "
+          "renewed on the agent's machine." },
+        { AI_ERROR, AI_ERROR_INVALID_API_KEY, "bad key",
+          "Error: the AI login has expired or was refused. It has to be "
+          "renewed on the agent's machine." },
+        { AI_ERROR, AI_ERROR_SERVICE_UNAVAILABLE, "down",
+          "Error: the AI provider is not available now. Try again later." },
+        { AI_ERROR, AI_ERROR_TIMEOUT, "late",
+          "Error: the answer took too long. Try again." },
+        { G_IO_ERROR, G_IO_ERROR_TIMED_OUT, "late",
+          "Error: the answer took too long. Try again." },
+        { AI_ERROR, AI_ERROR_NETWORK_ERROR, "no route",
+          "Error: the AI provider could not be reached. Try again later." },
+        { AI_ERROR, AI_ERROR_MODEL_NOT_FOUND, "what model",
+          "Error: the AI provider does not have the model that is set." },
+        { AI_ERROR, AI_ERROR_CONTENT_FILTERED, "no",
+          "Error: the AI provider refused the text." },
+        { LC_ERROR, LC_ERROR_BUDGET_EXCEEDED, "used up",
+          "Error: the daily token limit here is used up. It starts again at "
+          "midnight." },
+        { LC_ERROR, LC_ERROR_QUEUE_FULL, "full",
+          "Error: too many messages are waiting, and this one was "
+          "dropped." },
+        /* A program that is not there is nothing to try again later. */
+        { AI_ERROR, AI_ERROR_CLI_NOT_FOUND, "no claude", NO_KIND },
+        { AI_ERROR, AI_ERROR_CLI_EXECUTION, "claude exited 1", NO_KIND },
+        { AI_ERROR, AI_ERROR_INVALID_REQUEST, "100% of %s in %d", NO_KIND },
+        { G_IO_ERROR, G_IO_ERROR_FAILED, "broken pipe", NO_KIND },
+        { G_FILE_ERROR, G_FILE_ERROR_NOENT, "no such file", NO_KIND },
+        { LC_ERROR, LC_ERROR_CONFIG_INVALID, "", NO_KIND },
+    };
     guint i;
 
-    for (i = 0; i < 5000; i++)
-        g_string_append_c(text, 'e');
-    g_string_append_c(text, ')');
-    error = g_error_new_literal(AI_ERROR, AI_ERROR_CLI_EXECUTION,
-                                text->str);
+    for (i = 0; i < G_N_ELEMENTS(cases); i++) {
+        g_autofree gchar *text = g_strconcat(cases[i].text,
+            ": /home/me/.secret/file: \"what I asked\"\n(exit 1)", NULL);
+        g_autoptr(GError) error = g_error_new_literal(
+            cases[i].domain, cases[i].code, text);
+        g_autofree gchar *told = lc_app_error_to_user_message(error);
 
-    msg = lc_app_error_to_user_message(error);
-    g_assert_cmpstr(msg, ==, "Error: CLI error: x");
-    g_assert_null(strchr(msg, '\n'));
-    g_assert_cmpuint(strlen(msg), <=, 307);
+        g_assert_cmpstr(told, ==, cases[i].told);
+    }
+}
 
-    /* One long ASCII line: "Error: " and 300 of it. */
-    for (i = 0; i < 5000; i++)
-        g_string_append_c(long_line, 'w');
-    long_error = g_error_new_literal(AI_ERROR, AI_ERROR_CLI_EXECUTION,
-                                     long_line->str);
-    long_msg = lc_app_error_to_user_message(long_error);
-    g_assert_cmpuint(strlen(long_msg), ==, 307);
-    g_assert_true(g_str_has_prefix(long_msg, "Error: www"));
+/* When a limit is lifted is read from the error, and written by us. */
+static void
+test_error_msg_limit_time(void)
+{
+    g_autoptr(GDateTime) then = g_date_time_new_from_unix_local(
+        g_get_real_time() / G_USEC_PER_SEC + 7200);
+    g_autofree gchar *day = g_date_time_format(then, "%Y-%m-%d %H:");
+    g_autofree gchar *begin = g_strconcat(
+        "Error: the AI account has used up its limit. It is lifted at ", day,
+        NULL);
+    g_autoptr(GError) error = g_error_new_literal(
+        AI_ERROR, AI_ERROR_CLI_EXECUTION,
+        "Claude usage limit reached for /home/me, try again in 2 hours");
+    g_autofree gchar *told = lc_app_error_to_user_message(error);
+
+    g_assert_true(g_str_has_prefix(told, begin));
+    g_assert_cmpuint(strlen(told), ==, strlen(begin) + strlen("00."));
 }
 
 /* ========================================================================= */
@@ -1141,18 +1108,8 @@ main(int argc, char *argv[])
                     test_error_msg_task_ended);
     g_test_add_func("/app/error-to-user-message/context-length",
                     test_error_msg_context_length);
-    g_test_add_func("/app/error-to-user-message/generic-ai-error",
-                    test_error_msg_generic_ai_error);
-    g_test_add_func("/app/error-to-user-message/io-error-not-cancelled",
-                    test_error_msg_io_error_not_cancelled);
-    g_test_add_func("/app/error-to-user-message/other-domain",
-                    test_error_msg_other_domain);
-    g_test_add_func("/app/error-to-user-message/percent-in-message",
-                    test_error_msg_percent_in_message);
-    g_test_add_func("/app/error-to-user-message/empty-message",
-                    test_error_msg_empty_message);
-    g_test_add_func("/app/error-to-user-message/stderr-is-cut",
-                    test_error_msg_stderr_is_cut);
+    g_test_add_func("/app/error-to-user-message/kinds", test_error_msg_kinds);
+    g_test_add_func("/app/error-to-user-message/limit-time", test_error_msg_limit_time);
 
     g_test_add_func("/app/subagent-verbs/help-form",
                     test_subagent_verbs_help_form);

@@ -2884,6 +2884,35 @@ test_voice_without_rules(gconstpointer data)
 	fx_clear(&fx);
 }
 
+/* ── Why a turn failed (VENTURE #1163) ───────────────────────────── */
+
+/* The CLI's own words, "broken" here, are not in the room.  The failure mark,
+ * which no room shows, has them. */
+static void
+test_error_words(void)
+{
+#define WORDS "the message could not be processed. The agent's log says why."
+	Fx fx = { 0 };
+
+	fx_init_ex(&fx, NULL, "",
+	           "commands:\n"
+	           "  - name: ask\n"
+	           "    payload_kind: ai_prompt\n"
+	           "    prompt: w-error\n");
+	say(&fx, "r", "w-error");
+	PUMP_UNTIL(fx.sink->sent->len == 1);
+	g_assert_cmpstr(sent(&fx, 0), ==, "r|th|Error: " WORDS);
+	g_assert_nonnull(strstr(g_ptr_array_index(fx.sink->failed, 0),
+	                        "broken"));
+	g_assert_null(strstr(g_ptr_array_index(fx.sink->failed, 0), WORDS));
+	say(&fx, "r", "!ask");
+	PUMP_UNTIL(fx.sink->sent->len == 2);
+	g_assert_cmpstr(sent(&fx, 1), ==, "r|th|Error running !ask: " WORDS);
+	g_assert_cmpuint(count_sent(&fx, "broken"), ==, 0);
+	fx_clear(&fx);
+#undef WORDS
+}
+
 /* ── Names and files, in fields of their own (VENTURE #1163) ─────── */
 
 /* @files: a name, a type and a path for each, "" for none, and NULL */
@@ -3170,6 +3199,7 @@ main(int argc, char *argv[])
 	g_test_add_data_func("/pod-hold/voice/hooks/rule",
 	                     GINT_TO_POINTER(TRUE), test_voice_without_rules);
 
+	g_test_add_func("/pod-hold/error-words", test_error_words);
 	g_test_add_func("/pod-hold/named/as-the-model-is-told", test_named);
 	g_test_add_func("/pod-hold/named/rules", test_named_rules);
 	g_test_add_func("/pod-hold/named/path-opens", test_named_path_opens);

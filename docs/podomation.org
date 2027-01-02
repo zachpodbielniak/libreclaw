@@ -329,7 +329,8 @@ The rules see the fields in the tables above and nothing else. These reach the m
 - What is in a message's files, and where they are stored. Their number, names and types are fields.
 - What =pre_receive= hooks prepend is seen; what =post_receive= hooks and skills do is not.
 - What cron jobs, webhooks, the heartbeat, AI commands and subagents are asked and what they answer. So with the API's inject endpoint and the dashboard.
-- Command answers, and the first line of the error when a turn fails.
+- Command answers. =!upgrade= and =!check-upgrade= give an error of git or of the build as it is, in the room they are used in; who may use them is in =session.command_allowed_users=.
+- The sentence that says why a turn failed. That is one of a few of libreclaw's own, by the kind of the error: a limit that is used up, a login that has expired, a provider that is down, a timeout. What the error itself said is in the log, and clawtilla gets its first line with the failed reply (since 0.55.0; before, the room was sent that line).
 
 Do not rely on a rule for these. Who may write to the agent at all is the channel's allow list to say.
 

@@ -281,11 +281,11 @@ lc_app_parse_message_override(const gchar *body, gchar **stripped_body);
  *   nothing to tell the user, and the caller drops these silently.
  * - A context-window-exceeded error returns a tailored, actionable
  *   message pointing the user at !new.
- * - Every other error passes its detail through as "Error: <message>"
- *   so the failure is visible without digging through the journal.
- *   Only the message's first line is used, at most 300 characters, cut
- *   on a UTF-8 character boundary (since 0.33.0): a CLI error can carry
- *   its stderr after that line, which stays in the log.
+ * - Every other error becomes "Error: " and a fixed sentence for its
+ *   kind: a used up or rate limit, a login that has expired, a provider
+ *   that is down, a timeout, the daily budget, a full queue, and one for
+ *   all others.  Nothing of the error's own message, which can hold a
+ *   path or a piece of a prompt and is in the log (since 0.55.0).
  *
  * Returns: (transfer full) (nullable): a newly-allocated user-facing
  *   message, or %NULL if the failure should be dropped silently.

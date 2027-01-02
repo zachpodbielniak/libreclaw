@@ -926,7 +926,7 @@ test_usage_of_a_failed_turn(void)
 	write_config(&fx, CODEX_AI "  codex:\n    transport: app-server\n");
 	fx.sink = g_object_new(TEST_TYPE_SINK_CHANNEL, NULL);
 	fx_start(&fx);
-	g_assert_nonnull(strstr(ask(&fx, "room", "hello"), "it broke"));
+	g_assert_true(g_str_has_prefix(ask(&fx, "room", "hello"), "Error: "));
 
 	rows = usage_rows(&fx);
 	g_assert_cmpuint(rows->len, ==, 1);
