@@ -4708,8 +4708,9 @@ test_guardian_stop(gconstpointer data)
 	           "    model: judge\n"
 	           "    timeout: \"60\"\n");
 	say(&fx, "r", "w-slow");
-	say(&fx, "r", "w-behind");
 	PUMP_UNTIL(g_file_test(at_work, G_FILE_TEST_EXISTS));
+	/* Judged beside the first, and the loop has no time to hear of it */
+	say(&fx, "r", "w-behind");
 	say(&fx, "r", "!stop");
 	PUMP_UNTIL(fx.sink->sent->len == 1);
 	g_assert_cmpstr(sent(&fx, 0), ==, "r|th|Stopped.");
