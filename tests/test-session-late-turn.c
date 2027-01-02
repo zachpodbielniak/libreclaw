@@ -248,6 +248,47 @@ test_background_wait_is_bounded(Fixture *fx, gconstpointer data)
     g_assert_nonnull(strstr(fx->marker_text, "a540"));
 }
 
+/*
+ * Grok keeps the bound itself: it stops the work, writes an error result
+ * and exits 1, after a turn that was answered.
+ */
+#define FAKE_GROK                                                              \
+    "#!/bin/sh\n"                                                              \
+    "cat > /dev/null\n"                                                        \
+    "cat <<'EOF'\n"                                                            \
+    "{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"s-1\"}\n"     \
+    "{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_delta\"," \
+    "\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"INTERIM\"}}}\n"  \
+    "{\"type\":\"result\",\"subtype\":\"error_during_execution\","           \
+    "\"is_error\":true,\"errors\":[\"the wait for background work ran out "   \
+    "after 600s and exit stopped 1 background task (task-1). Pass "            \
+    "--background-wait-timeout <secs> to wait longer, or "                     \
+    "--no-wait-for-background to exit as soon as the prompt's turn ends\"],"   \
+    "\"session_id\":\"s-1\"}\n"                                               \
+    "EOF\n"                                                                    \
+    "exit 1\n"
+
+static void
+test_grok_background_wait_keeps_the_reply(Fixture *fx, gconstpointer data)
+{
+    g_autofree gchar *cli = g_build_filename(fx->dir, "claude", NULL);
+    const gchar *body;
+
+    (void)data;
+    g_assert_true(g_file_set_contents(cli, FAKE_GROK, -1, NULL));
+    g_assert_cmpint(g_chmod(cli, 0700), ==, 0);
+    g_setenv("GROK_PATH", cli, TRUE);
+    lc_session_swap_cli_client(fx->session, "grok-code", "grok-build");
+
+    run_turn(fx);
+    g_unsetenv("GROK_PATH");
+
+    body = lc_outbound_message_get_body(fx->out);
+    g_assert_true(g_str_has_prefix(body, "INTERIM\n\n[ai-glib] "));
+    g_assert_nonnull(strstr(body, "task-1"));
+    g_assert_cmpuint(fx->abandoned_at_finish, ==, 1);
+}
+
 /* Absent, the key keeps ai-glib's default rather than a stale value. */
 static void
 test_background_wait_default(void)
@@ -271,6 +312,9 @@ main(int argc, char *argv[])
                fixture_setup, test_late_turn_is_the_reply, fixture_teardown);
     g_test_add("/session/late-turn/background-wait-bounded", Fixture, "stuck",
                fixture_setup, test_background_wait_is_bounded,
+               fixture_teardown);
+    g_test_add("/session/late-turn/grok-background-wait", Fixture, "stuck",
+               fixture_setup, test_grok_background_wait_keeps_the_reply,
                fixture_teardown);
     g_test_add_func("/session/late-turn/background-wait-default",
                     test_background_wait_default);
