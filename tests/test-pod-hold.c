@@ -2555,22 +2555,27 @@ second_passes(LcPodomation *pod)
 		;
 }
 
+/* Whose the slow texts are: a new conversation's each; one of three; one of
+ * three, and each has one that is answered before its slow one. */
+typedef enum { FOE_THREE, FOE_FRESH, FOE_ANSWERED } FoeKind;
+
 /*
- * @foe has a slow text on its way whenever it can, each from a conversation
- * of its own, or else from one of three.  Strangers write every @every
- * seconds, and their rules are answered a second later; or nobody writes,
- * and it is only asked each second whether somebody would be waited for.
+ * A foe has a slow text on its way whenever it can.  Strangers write every
+ * @every seconds, and their rules are answered a second later; or nobody
+ * writes, and it is only asked each second whether somebody would be waited
+ * for.
  *
  * Returns: the percentage, of the strangers or of the seconds
  */
 static guint
-served_beside_foe(LcPodomation *pod, gboolean fresh, guint every)
+served_beside_foe(LcPodomation *pod, FoeKind kind, guint every)
 {
 	LcPodFilter *request = NULL;
 	Told *strangers = g_new0(Told, 1501);
 	Told foe = { 0 };
 	gboolean busy = FALSE;
 	guint sent_by_foe = 0;
+	guint turn = 0;
 	guint good = 0;
 	guint all = 0;
 	guint i;
@@ -2579,11 +2584,14 @@ served_beside_foe(LcPodomation *pod, gboolean fresh, guint every)
 	/* Ten pauses of a minute, with what it took to bring each about */
 	for (t = 0; t < 1500; t++) {
 		if (!busy || foe.told) {
+			gboolean quick = kind == FOE_ANSWERED && turn % 6 < 3;
 			g_autofree gchar *name = g_strdup_printf(
-				"foe%u", fresh ? sent_by_foe : sent_by_foe % 3);
+				"foe%u", kind == FOE_FRESH ? turn : turn % 3);
 
-			busy = !begin(pod, name, "hold-foe", &request, &foe);
-			sent_by_foe += busy;
+			busy = !begin(pod, name, quick ? "hold-new" : "hold-foe",
+			              &request, &foe);
+			turn += busy;
+			sent_by_foe += busy && !quick;
 		}
 		if (every == 0) {
 			good += is_waited_for(pod, "stranger");
@@ -2620,11 +2628,12 @@ served_beside_foe(LcPodomation *pod, gboolean fresh, guint every)
 static void
 test_slow_trial(gconstpointer data)
 {
-	gboolean fresh = GPOINTER_TO_INT(data);
+	FoeKind kind = GPOINTER_TO_INT(data);
 	Fx fx = { 0 };
 	guint i;
-	static const struct { guint every; guint least[2]; } cases[] = {
-		{ 0, { 95, 60 } }, { 20, { 100, 100 } }, { 80, { 100, 100 } }
+	static const struct { guint every; guint least[3]; } cases[] = {
+		{ 0, { 95, 60, 95 } }, { 20, { 100, 100, 100 } },
+		{ 80, { 100, 100, 100 } }
 	};
 
 	fx_init(&fx, NULL, "");
@@ -2634,8 +2643,8 @@ test_slow_trial(gconstpointer data)
 
 		lc_podomation_set_filter_times(pod, 30 * 1000,
 		                               60 * G_USEC_PER_SEC);
-		g_assert_cmpuint(served_beside_foe(pod, fresh, cases[i].every),
-		                 >=, cases[i].least[fresh]);
+		g_assert_cmpuint(served_beside_foe(pod, kind, cases[i].every),
+		                 >=, cases[i].least[kind]);
 		lc_podomation_stop(pod);
 		g_clear_object(&pod);
 		pod_engine_stop(engine);
@@ -4716,9 +4725,11 @@ main(int argc, char *argv[])
 	g_test_add_func("/pod-hold/dead-rule/session", test_slow_session);
 	g_test_add_func("/pod-hold/dead-rule/all", test_dead_rule);
 	g_test_add_data_func("/pod-hold/dead-rule/slow-trial/one-each",
-	                     GINT_TO_POINTER(TRUE), test_slow_trial);
+	                     GINT_TO_POINTER(FOE_FRESH), test_slow_trial);
 	g_test_add_data_func("/pod-hold/dead-rule/slow-trial/three",
-	                     GINT_TO_POINTER(FALSE), test_slow_trial);
+	                     GINT_TO_POINTER(FOE_THREE), test_slow_trial);
+	g_test_add_data_func("/pod-hold/dead-rule/slow-trial/answered",
+	                     GINT_TO_POINTER(FOE_ANSWERED), test_slow_trial);
 	g_test_add_func("/pod-hold/dead-rule/goes-on", test_dead_rule_goes_on);
 	g_test_add_func("/pod-hold/dead-rule/inside", test_dead_rule_inside);
 	g_test_add_func("/pod-hold/dead-rule/late-start",

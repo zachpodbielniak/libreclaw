@@ -57,8 +57,9 @@ typedef struct {
 	gint64       open_until;  /* nobody is waited for till then */
 	LcPodFilter *trial;       /* of a session: the one that is waited for
 	                           * after that */
-	gboolean     blamed;      /* of a session: it had part in a pause for
-	                           * all */
+	gint64       blamed_until; /* of a session: it had part in a pause for
+	                            * all, and its deadlines do not count for
+	                            * another till then */
 } Breaker;
 
 struct _LcPodFilters {
@@ -420,8 +421,10 @@ request_give_up(
  * enough, one slow message a minute and a half would keep everybody out.
  * Only where a handler is waited for inside the engine it is enough, since
  * each holds the whole agent.  A session that had part in one pause does not
- * count for another, until it has had an answer: three rooms of somebody's
- * are not to bring it about again and again.  They have pauses of their own.
+ * count for another, until it had no deadline for ten: three rooms of
+ * somebody's are not to bring it about again and again, and an answer does
+ * not change that, since they can have one whenever they like.  They have
+ * pauses of their own.
  *
  * Messages and replies are counted apart: they have other rules.
  */
@@ -449,6 +452,13 @@ breaker_close_all(
 	g_hash_table_remove_all(self->causes[kind]);
 }
 
+/* How long a deadline is remembered: ten pauses. */
+static gint64
+breaker_memory(const LcPodFilters *self)
+{
+	return 10 * MAX(self->pause_us, PAUSE_US / 10);
+}
+
 /* What was counted so long ago says nothing about now. */
 static gboolean
 breaker_is_old(
@@ -456,9 +466,9 @@ breaker_is_old(
 	const Breaker *one,
 	gint64         now
 ){
-	return one->trial == NULL &&
+	return one->trial == NULL && now >= one->blamed_until &&
 	       now - MAX(one->struck_at, one->open_until) >
-	           10 * MAX(self->pause_us, PAUSE_US / 10);
+	           breaker_memory(self);
 }
 
 /* Counts a deadline of a wait that began at @began; one that overlaps with
@@ -514,8 +524,10 @@ breaker_deadline(LcPodFilter *self)
 		set->all_open[self->kind] = FALSE;
 		breaker_close_all(set, self->kind);
 	}
-	if (own->blamed)
+	if (now < own->blamed_until) {
+		own->blamed_until = now + breaker_memory(set);
 		return;
+	}
 
 	g_hash_table_add(causes, g_strdup(self->session));
 	breaker_strike(all, self->started_at, now);
@@ -538,7 +550,7 @@ breaker_deadline(LcPodFilter *self)
 		Breaker *one = g_hash_table_lookup(set->sessions[self->kind], name);
 
 		if (one != NULL)
-			one->blamed = TRUE;
+			one->blamed_until = now + breaker_memory(set);
 	}
 	if (inside) {
 		all->strikes = DEADLINES_MAX - 1;
@@ -553,12 +565,20 @@ static void
 breaker_answer(LcPodFilter *self)
 {
 	LcPodFilters *set = self->set;
+	Breaker *own = breaker_of(self, FALSE);
+	gint64 now = filters_now(set);
 
-	g_hash_table_remove(set->sessions[self->kind], self->session);
+	if (own != NULL && now < own->blamed_until) {
+		own->strikes = 0;
+		own->open_until = 0;
+		own->struck_at = now;
+	} else {
+		g_hash_table_remove(set->sessions[self->kind], self->session);
+	}
 	set->all_open[self->kind] = FALSE;
 	breaker_close_all(set, self->kind);
 	/* One that is waited for already says nothing against that. */
-	set->all[self->kind].struck_at = filters_now(set);
+	set->all[self->kind].struck_at = now;
 	set->blind = FALSE;
 }
 
