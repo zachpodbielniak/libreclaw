@@ -141,7 +141,8 @@ lc_guardian_result_format_context(const LcGuardianResult *result);
  * @result: an #LcGuardianResult
  *
  * Formats a human-readable explanation of why a message was blocked.
- * Suitable for sending back to the channel.
+ * For the log and the audit log: it may quote the message, so it is not
+ * for the room.
  *
  * Returns: (transfer full): formatted block reason
  */

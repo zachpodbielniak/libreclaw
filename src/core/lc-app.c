@@ -9694,12 +9694,18 @@ on_guardian_evaluate_done(
 		broadcast_guardian_verdict(app, "block",
 		                           ctx->filtered_msg, reason);
 
-		/* Send the block reason back to the channel */
+		/*
+		 * Not the reason: the model guardian's is a model's own
+		 * sentence about the message, and may quote it (VENTURE
+		 * #1163).  That is in the log and the audit log.
+		 */
 		block_reply = lc_outbound_message_new(
 		    lc_inbound_message_get_channel_id(ctx->filtered_msg),
 		    lc_inbound_message_get_room_id(ctx->filtered_msg),
 		    NULL,   /* target_user */
-		    reason,
+		    "Message blocked by guardian. If you believe this is an "
+		    "error, an authorized user can bypass with "
+		    "$OVERRIDE(guardian=off).",
 		    NULL,   /* html_body */
 		    lc_inbound_message_get_thread_id(ctx->filtered_msg)
 		);

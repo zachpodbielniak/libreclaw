@@ -2913,6 +2913,30 @@ test_error_words(void)
 #undef WORDS
 }
 
+/* The guardian's reason is in the log, and not in the room either. */
+static void
+test_guardian_words(void)
+{
+	Fx fx = { 0 };
+
+	fx_init_ex(&fx, NULL, "",
+	           "guardian:\n"
+	           "  enabled: true\n"
+	           "  constraints:\n"
+	           "    - name: the-name\n"
+	           "      pattern: \"w-bad\"\n"
+	           "      severity: block\n"
+	           "      description: the-description\n");
+	say(&fx, "r", "w-bad");
+	PUMP_UNTIL(fx.sink->sent->len == 1);
+	g_assert_cmpstr(sent(&fx, 0), ==,
+	                "r|th|Message blocked by guardian. If you believe this "
+	                "is an error, an authorized user can bypass with "
+	                "$OVERRIDE(guardian=off).");
+	assert_turns(&fx, "");
+	fx_clear(&fx);
+}
+
 /* ── Names and files, in fields of their own (VENTURE #1163) ─────── */
 
 /* @files: a name, a type and a path for each, "" for none, and NULL */
@@ -3200,6 +3224,7 @@ main(int argc, char *argv[])
 	                     GINT_TO_POINTER(TRUE), test_voice_without_rules);
 
 	g_test_add_func("/pod-hold/error-words", test_error_words);
+	g_test_add_func("/pod-hold/guardian-words", test_guardian_words);
 	g_test_add_func("/pod-hold/named/as-the-model-is-told", test_named);
 	g_test_add_func("/pod-hold/named/rules", test_named_rules);
 	g_test_add_func("/pod-hold/named/path-opens", test_named_path_opens);

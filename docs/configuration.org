@@ -2207,7 +2207,7 @@ Guardian verdicts:
 |---------+-----------------------------------------------------------------------------------------------------|
 | =allow= | Message proceeds normally                                                                           |
 | =warn=  | Message proceeds, but a =[GUARDIAN ADVISORY]= is injected into the AI prompt with violation details |
-| =block= | Message is rejected. A reply is sent to the originating channel/room/email explaining the reason    |
+| =block= | Message is rejected. The originating channel/room/email is told so, and not why                     |
 
 *** Quick Start
 #+begin_src yaml
@@ -2230,11 +2230,11 @@ Each constraint is a compiled PCRE regex (case-insensitive) with a severity and 
 
 | Field         | Type    | Required | Description                                      |
 |---------------+---------+----------+--------------------------------------------------|
-| =name=        | string  | yes      | Unique identifier for logging and block messages |
+| =name=        | string  | yes      | Unique identifier for logging                    |
 | =pattern=     | string  | yes      | PCRE regex pattern (case-insensitive)            |
 | =severity=    | string  | no       | ="block"= or ="warn"= (default: ="warn"=)        |
 | =priority=    | integer | no       | Higher = evaluated first (default: =100=)        |
-| =description= | string  | no       | Human-readable text shown in block/warn output   |
+| =description= | string  | no       | Human-readable text for the log and a =warn= advisory |
 
 Constraints are evaluated in priority order (descending). The worst severity seen across all matching constraints determines the final verdict.
 
@@ -2302,7 +2302,7 @@ hooks:
 #+end_src
 
 *** Audit Integration
-Guardian blocks are recorded in the audit log with action =guardian_block=, including the full block reason and all matched violations.
+Guardian blocks are recorded in the audit log with action =guardian_block=, including the full block reason and all matched violations. The room gets a fixed sentence without the reason (since 0.55.0, VENTURE #1163): the model guardian's reason is a model's own text and may quote the message. Before, the room was sent it, with the =description= and =name= of each constraint.
 
 *** Full Example
 #+begin_src yaml
