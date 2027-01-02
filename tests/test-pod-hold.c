@@ -1920,6 +1920,182 @@ test_flood_is_not_kept(gconstpointer data)
 	fx_clear(&fx);
 }
 
+/* A message of @size bytes that has @word in it. */
+static void
+say_large(Fx *fx, const gchar *room, const gchar *word, gsize size)
+{
+	g_autofree gchar *pad = g_strnfill(size - strlen(word) - 1, 'x');
+	g_autofree gchar *body = g_strconcat(word, " ", pad, NULL);
+
+	say(fx, room, body);
+}
+
+/* How many of @n messages of @size bytes are kept. */
+static guint
+kept_of(Fx *fx, const gchar *room, guint n, gsize size)
+{
+	guint before = lc_app_test_count_received(fx->app);
+	guint i;
+
+	for (i = 0; i < n; i++)
+		say_large(fx, room, "w-plain", size);
+	return lc_app_test_count_received(fx->app) - before;
+}
+
+/*
+ * The text that is kept behind a rule that waits: 2 MiB of one session, and
+ * 16 MiB of all.  Who has little is still let in when those are full, and
+ * only who has little.
+ */
+static void
+test_flood_of_text(void)
+{
+	Fx fx = { 0 };
+	guint i;
+
+	fx_init(&fx, NULL, HOLD_IN ";\n");
+	for (i = 0; i < 8; i++) {
+		g_autofree gchar *room = g_strdup_printf("foe%u", i);
+
+		say(&fx, room, "w-hold-foe");
+		/* 31 of 64 KiB, and the first */
+		g_assert_cmpuint(kept_of(&fx, room, 63, 64 * 1024), ==, 31);
+	}
+	/* What they have left of the 16 MiB, but for 46 bytes */
+	say(&fx, "foe8", "w-hold-foe");
+	g_assert_cmpuint(kept_of(&fx, "foe8", 30, 64 * 1024), ==, 7);
+	g_assert_cmpuint(kept_of(&fx, "foe8", 1, 65400), ==, 1);
+
+	g_assert_cmpuint(kept_of(&fx, "victim", 1, 100 * 1024), ==, 0);
+	say(&fx, "victim", "w-hold-v1");
+	g_assert_cmpuint(kept_of(&fx, "victim", 1, 64 * 1024), ==, 0);
+	g_assert_cmpuint(kept_of(&fx, "victim", 5, 100), ==, 3);
+	g_assert_cmpuint(count_sent(&fx, "victim|th|" NOTICE), ==, 1);
+
+	/* All of it is given back. */
+	for (i = 0; i < 9; i++) {
+		g_autofree gchar *room = g_strdup_printf("foe%u", i);
+
+		say(&fx, room, "!stop");
+	}
+	g_assert_cmpuint(lc_app_test_count_received(fx.app), ==, 4);
+	say(&fx, "victim", "!stop");
+	g_assert_cmpuint(lc_app_test_count_received(fx.app), ==, 0);
+
+	/* The bytes too: one with no small share has room behind another. */
+	say(&fx, "again", "w-hold-again");
+	g_assert_cmpuint(kept_of(&fx, "again", 1, 100 * 1024), ==, 1);
+	say(&fx, "again", "!stop");
+
+	/* One that is larger than any of this goes in where nothing waits. */
+	say_large(&fx, "one", "w-hold-large", 17 * 1024 * 1024);
+	g_assert_cmpuint(lc_app_test_count_received(fx.app), ==, 1);
+	g_assert_cmpuint(kept_of(&fx, "one", 1, 100), ==, 0);
+	say(&fx, "two", "w-hold-small");
+	g_assert_cmpuint(kept_of(&fx, "two", 1, 100), ==, 1);
+	say(&fx, "one", "!stop");
+	say(&fx, "two", "!stop");
+	g_assert_cmpuint(lc_app_test_count_received(fx.app), ==, 0);
+	fx_clear(&fx);
+}
+
+/* ── What waits for hooks ────────────────────────────────────────── */
+
+#define CROWDED "Your message was not processed: too many others wait " \
+                "before it."
+
+/* The app with a hook at @point that notes what it is called for, and ends
+ * when there is a file "go". */
+static void
+fx_init_gate(Fx *fx, const gchar *point, const gchar *rules)
+{
+	g_autofree gchar *extra = NULL;
+
+	fx->dir = g_dir_make_tmp("lc-hold-XXXXXX", NULL);
+	extra = g_strdup_printf(
+		"hooks:\n"
+		"  enabled: true\n"
+		"  %s:\n"
+		"    - 'echo \"$LC_HOOK_BODY\" >> %s/seen; "
+		"while [ ! -e %s/go ]; do sleep 0.02; done'\n",
+		point, fx->dir, fx->dir);
+	fx_init_ex(fx, NULL, rules, extra);
+}
+
+static void
+open_gate(Fx *fx)
+{
+	g_autofree gchar *path = g_build_filename(fx->dir, "go", NULL);
+
+	g_assert_true(g_file_set_contents(path, "", -1, NULL));
+}
+
+/*
+ * A session has 64 messages that wait for a slow hook, and all of them 512;
+ * past that four for whoever has no more, for 256 of those.  Each room is
+ * told once.
+ */
+static void
+test_hook_flood(gconstpointer data)
+{
+	const gchar *point = data;
+	Fx fx = { 0 };
+	guint before = 0;
+	guint i;
+	guint k;
+
+	fx_init_gate(&fx, point, "");
+	for (i = 0; i < 8; i++) {
+		g_autofree gchar *room = g_strdup_printf("foe%u", i);
+		g_autofree gchar *told = g_strdup_printf("%s|th|" CROWDED, room);
+
+		for (k = 0; k < 100; k++)
+			say(&fx, room, "w-foe");
+		g_assert_cmpuint(lc_app_test_count_received(fx.app), ==,
+		                 64 * (i + 1));
+		g_assert_cmpuint(count_sent(&fx, told), ==, 1);
+	}
+	for (i = 0; i < 260; i++) {
+		g_autofree gchar *room = g_strdup_printf("new%u", i);
+
+		before = lc_app_test_count_received(fx.app);
+		for (k = 0; k < 6; k++)
+			say(&fx, room, "w-new");
+		g_assert_cmpuint(lc_app_test_count_received(fx.app) - before, ==,
+		                 i < 256 ? 4 : 0);
+	}
+	g_assert_cmpuint(before, ==, 512 + 1024);
+	fx_clear(&fx);
+}
+
+/* What was kept is answered, in its order, and more is taken after that. */
+static void
+test_hook_queue_goes_on(void)
+{
+	Fx fx = { 0 };
+	g_autofree gchar *expected = NULL;
+	GString *all = g_string_new(NULL);
+	guint i;
+
+	fx_init_gate(&fx, "pre_receive", "");
+	for (i = 0; i < 70; i++) {
+		g_autofree gchar *body = g_strdup_printf("w-%u", i);
+
+		say(&fx, "r", body);
+		if (i < 64)
+			g_string_append_printf(all, "%s ", body);
+	}
+	open_gate(&fx);
+	PUMP_UNTIL(lc_app_test_count_received(fx.app) == 0);
+	say(&fx, "r", "w-after");
+	g_string_append(all, "w-after ");
+	expected = g_string_free(all, FALSE);
+	PUMP_UNTIL(count_sent(&fx, "re w-after") == 1);
+	assert_turns(&fx, expected);
+	g_assert_cmpuint(count_sent(&fx, CROWDED), ==, 1);
+	fx_clear(&fx);
+}
+
 /* As of a message: once a minute for a room, and apart from that one. */
 static void
 test_reply_notice(void)
@@ -4292,6 +4468,12 @@ main(int argc, char *argv[])
 	                     test_flood_is_not_kept);
 	g_test_add_data_func("/pod-hold/flood/behind", GINT_TO_POINTER(TRUE),
 	                     test_flood_is_not_kept);
+	g_test_add_func("/pod-hold/flood/text", test_flood_of_text);
+	g_test_add_data_func("/pod-hold/hooks/flood/pre", "pre_receive",
+	                     test_hook_flood);
+	g_test_add_data_func("/pod-hold/hooks/flood/post", "post_receive",
+	                     test_hook_flood);
+	g_test_add_func("/pod-hold/hooks/goes-on", test_hook_queue_goes_on);
 	g_test_add_func("/pod-hold/reply/notice", test_reply_notice);
 	g_test_add_func("/pod-hold/stop/daemon", test_daemon_cancel);
 #ifndef HOLD_BASE

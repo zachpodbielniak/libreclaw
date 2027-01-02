@@ -179,7 +179,9 @@ typedef struct {
     gchar            *transcript;    /* of its audio, or NULL */
     gboolean          dropped;       /* goes no further, once its hooks are
                                       * done */
-    gsize             size;          /* of its text, in receive_size */
+    gsize             size;          /* of its text */
+    guint             account;       /* of receive_accounts it is in ... */
+    gboolean          counted;       /* ... if it is */
     gboolean          starting;      /* receive_filter() is on the stack with
                                       * it, and frees it when it is @gone */
     gboolean          gone;
@@ -473,7 +475,11 @@ struct _LcApp {
     gchar           **guarded_roots;       /* app_guard_agent_dirs() */
     LcGuardianManager *guardian_manager;   /* nullable: guardian middleware */
     LcPodomation     *podomation;         /* nullable: podomation integration */
-    gsize             receive_size;       /* text in the receive queues */
+    /* What is in the receive queues: see receive_admit() */
+    struct {
+        guint n;
+        gsize size;                       /* of text */
+    } receive_accounts[2];
     GThreadPool      *stt_pool;           /* see stt_start() */
     GQueue            stt_running;        /* GTask*, borrowed: in the pool */
     GQueue            stt_waiting;        /* GTask*, owned: for a worker */
@@ -10361,13 +10367,25 @@ process_msg_after_stt(SttCtx *ctx, gchar *transcript)
 /* Receive hooks: on a worker, messages released in order (#712)       */
 /* ------------------------------------------------------------------ */
 
+/* @ctx does not count any more for what the receive queues hold. */
+static void
+receive_uncount(LcApp *self, PostRecvCtx *ctx)
+{
+    if (!ctx->counted)
+        return;
+
+    ctx->counted = FALSE;
+    self->receive_accounts[ctx->account].n--;
+    self->receive_accounts[ctx->account].size -= ctx->size;
+}
+
 static void
 post_recv_ctx_free(PostRecvCtx *ctx)
 {
     g_autoptr(LcApp) app = g_weak_ref_get(&ctx->app);
 
     if (app != NULL)
-        app->receive_size -= ctx->size;
+        receive_uncount(app, ctx);
     if (ctx->filter != NULL)
         lc_pod_filter_cancel(g_steal_pointer(&ctx->filter), NULL, NULL);
     g_weak_ref_clear(&ctx->app);
@@ -10446,6 +10464,8 @@ post_receive_drain(
         if (head == NULL)
             return;
 
+        /* It may go into the next queue from here. */
+        receive_uncount(self, head);
         if (head->dropped)
             ;
         else if (head->pre)
@@ -10621,11 +10641,85 @@ receive_run_hooks(LcApp *self, PostRecvCtx *ctx)
         ctx);
 }
 
+/* What one receive queue holds, which is one session's: messages, and text
+ * in them. */
+#define RECEIVE_HELD_MAX (64)
+#define RECEIVE_HELD_SIZE (2 * 1024 * 1024)
+
+/* A session with no more than this has a small share of the whole. */
+#define RECEIVE_SHARE_MAX (4)
+#define RECEIVE_SHARE_SIZE (64 * 1024)
+
+/* What all of them hold: the first account is for everybody, and the second
+ * for who has a small share when that is full. */
+static const struct {
+    guint n;
+    gsize size;
+} receive_max[] = {
+    { 512,  16 * 1024 * 1024 },
+    { 1024, 16 * 1024 * 1024 }
+};
+
+/*
+ * receive_admit:
+ * @key: the queue @msg would go in
+ * @account: (out): where it counts, for receive_push()
+ *
+ * Whether there is room for @msg behind what its session has waiting: for
+ * hooks, for a transcript, for the guardian or for rules.  The scheduler of
+ * the rules refuses what has to wait for a place, but not what has passed and
+ * waits for its turn, and a flood would be kept in memory, or have a hook
+ * each, for as long as the first one takes.
+ *
+ * Each session has its limits, and all of them together have others.  Those
+ * keep out who has much waiting already: a few sessions that are full do not
+ * shut anybody else out.  One message, however large, goes in when nothing
+ * else is there.
+ */
+static gboolean
+receive_admit(
+    LcApp                  *self,
+    const gchar            *key,
+    const LcInboundMessage *msg,
+    guint                  *account
+){
+    GQueue *queue = g_hash_table_lookup(self->post_receive_queues, key);
+    const gchar *body = lc_inbound_message_get_body(msg);
+    gsize own = body != NULL ? strlen(body) : 0;
+    gsize size = own;
+    guint n = 0;
+    GList *l;
+    guint i;
+
+    for (l = queue != NULL ? queue->head : NULL; l != NULL; l = l->next) {
+        const PostRecvCtx *ctx = l->data;
+
+        n += !ctx->place;
+        size += ctx->size;
+    }
+    if (n >= RECEIVE_HELD_MAX || (n > 0 && size > RECEIVE_HELD_SIZE))
+        return FALSE;
+
+    for (i = 0; i < G_N_ELEMENTS(receive_max); i++) {
+        guint all = self->receive_accounts[i].n;
+
+        if (i == 1 && (n >= RECEIVE_SHARE_MAX || size > RECEIVE_SHARE_SIZE))
+            break;
+        *account = i;
+        if (all == 0 ||
+            (all < receive_max[i].n &&
+             self->receive_accounts[i].size + own <= receive_max[i].size))
+            return TRUE;
+    }
+    return FALSE;
+}
+
 /* Puts a message at the end of the queue called @key. */
 static PostRecvCtx *
 receive_push(
     LcApp            *self,
     const gchar      *key,
+    guint             account,
     gboolean          pre,
     LcChannel        *channel,
     LcInboundMessage *msg,
@@ -10642,7 +10736,10 @@ receive_push(
     ctx->key          = g_strdup(key);
     ctx->pre          = pre;
     ctx->size         = body != NULL ? strlen(body) : 0;
-    self->receive_size += ctx->size;
+    ctx->account      = account;
+    ctx->counted      = TRUE;
+    self->receive_accounts[account].n++;
+    self->receive_accounts[account].size += ctx->size;
 
     if (queue == NULL) {
         queue = g_queue_new();
@@ -10652,6 +10749,10 @@ receive_push(
     g_queue_push_tail(queue, ctx);
     return ctx;
 }
+
+static void receive_tell_full(LcApp                  *self,
+                              LcChannel              *channel,
+                              const LcInboundMessage *msg);
 
 /*
  * receive_enqueue:
@@ -10675,6 +10776,7 @@ receive_enqueue(
     /* What the hooks are shown: the message as it is now */
     LcInboundMessage *now = pre ? msg : filtered_msg;
     g_autofree gchar *key = receive_queue_key(self, pre, now);
+    guint account;
 
     if (key == NULL ||
         (!receive_has_hooks(self, pre, now) &&
@@ -10687,8 +10789,13 @@ receive_enqueue(
         return;
     }
 
-    receive_run_hooks(self, receive_push(self, key, pre, channel, msg,
-                                         filtered_msg));
+    if (!receive_admit(self, key, now, &account)) {
+        receive_tell_full(self, channel, now);
+        lc_inbound_message_free(filtered_msg);
+        return;
+    }
+    receive_run_hooks(self, receive_push(self, key, account, pre, channel,
+                                         msg, filtered_msg));
 }
 
 /* ------------------------------------------------------------------ */
@@ -10697,19 +10804,14 @@ receive_enqueue(
 
 #define FILTER_NOTICE_US (60 * G_USEC_PER_SEC)
 
-/* Messages of one session from the first whose rules wait on, and the text
- * of all that wait in the receive queues, before no more is taken. */
-#define RECEIVE_HELD_MAX (64)
-#define RECEIVE_SIZE_MAX (16 * 1024 * 1024)
-
 /*
  * tell_unfiltered:
  * @channel: (nullable): where @room_id is
  * @text: what is said, a sentence of ours
  * @failure: the mark it gets, so that it is not taken for the answer
  *
- * Tells a room that a message or a reply was not filtered, each at most once
- * a minute, and then how many more there were.  Never the message's words,
+ * Tells a room that a message or a reply was not filtered, or that there was
+ * no room for a message, each at most once a minute, and then how many more there were.  Never the message's words,
  * nor what rule it was or what went wrong.  Sent unreported, so that no rule
  * on on_message_delivered answers it.
  */
@@ -10774,6 +10876,25 @@ tell_unfiltered(
 }
 
 static void receive_ask(LcApp *self, const gchar *key);
+
+static void
+receive_tell_full(
+    LcApp                  *self,
+    LcChannel              *channel,
+    const LcInboundMessage *msg
+){
+    g_info("Dropping message from '%s': too many wait before it",
+           lc_inbound_message_get_sender_id(msg));
+    if (LC_IS_WEBHOOK_CHANNEL(channel))
+        return;
+
+    tell_unfiltered(self, channel, lc_inbound_message_get_channel_id(msg),
+                    lc_inbound_message_get_room_id(msg), NULL,
+                    lc_inbound_message_get_thread_id(msg),
+                    "Your message was not processed: too many others wait "
+                    "before it.",
+                    "too many messages wait");
+}
 
 static void
 receive_tell_unfiltered(
@@ -10848,28 +10969,6 @@ on_receive_filtered(
     ctx->filter = NULL;
     g_return_if_fail(self != NULL);
     receive_filtered(self, ctx, verdict, body);
-}
-
-/*
- * Whether there is no more room behind a message of the session whose rules
- * wait.  The scheduler refuses what has to wait for a place, but not what
- * has passed and waits for its turn, and a flood would be kept in memory
- * for as long as the first rule takes.
- */
-static gboolean
-receive_is_full(LcApp *self, const gchar *key)
-{
-    GQueue *queue = g_hash_table_lookup(self->post_receive_queues, key);
-    gboolean held = FALSE;
-    guint n = 0;
-    GList *l;
-
-    for (l = queue != NULL ? queue->head : NULL; l != NULL; l = l->next) {
-        held = held || ((PostRecvCtx *)l->data)->filtering;
-        n += held;
-    }
-    return held && (n >= RECEIVE_HELD_MAX ||
-                    self->receive_size >= RECEIVE_SIZE_MAX);
 }
 
 /* Begins the rules for @ctx, which is in its queue, and may be freed in
@@ -11022,22 +11121,19 @@ receive_filter(
     g_autofree gchar  *key = webhook != NULL
         ? g_strconcat("post ", webhook->key, NULL) : NULL;
     PostRecvCtx       *ctx;
+    gboolean           rules = self->podomation != NULL &&
+        lc_podomation_filter_needed(self->podomation, LC_POD_FILTER_INBOUND);
+    guint              account;
 
-    if (self->podomation == NULL ||
-        !lc_podomation_filter_needed(self->podomation,
-                                     LC_POD_FILTER_INBOUND)) {
-        if (webhook == NULL) {
-            receive_enqueue(self, FALSE, channel, msg, filtered_msg);
-        } else if (self->post_receive_queues != NULL &&
-                   g_hash_table_contains(self->post_receive_queues, key)) {
-            /* Behind one that still waits for rules there were */
-            ctx = receive_push(self, key, FALSE, channel, msg, filtered_msg);
-            ctx->webhook = webhook;
-            receive_run_hooks(self, ctx);
-        } else {
-            webhook_run_prompt(self, webhook, filtered_msg);
-            lc_inbound_message_free(filtered_msg);
-        }
+    if (!rules && webhook == NULL) {
+        receive_enqueue(self, FALSE, channel, msg, filtered_msg);
+        return;
+    }
+    /* A request goes behind one that still waits for rules there were. */
+    if (!rules && (self->post_receive_queues == NULL ||
+                   !g_hash_table_contains(self->post_receive_queues, key))) {
+        webhook_run_prompt(self, webhook, filtered_msg);
+        lc_inbound_message_free(filtered_msg);
         return;
     }
 
@@ -11051,7 +11147,7 @@ receive_filter(
         webhook_finish_data_free(webhook);
         return;
     }
-    if (receive_is_full(self, key)) {
+    if (!receive_admit(self, key, filtered_msg, &account)) {
         /* Whatever on_unfiltered says: letting it by would be to overtake
          * those before it. */
         receive_tell_unfiltered(self, channel, filtered_msg);
@@ -11063,9 +11159,13 @@ receive_filter(
         return;
     }
 
-    ctx = receive_push(self, key, FALSE, channel, msg, filtered_msg);
-    ctx->filtering = TRUE;
+    ctx = receive_push(self, key, account, FALSE, channel, msg, filtered_msg);
     ctx->webhook = webhook;
+    if (!rules) {
+        receive_run_hooks(self, ctx);
+        return;
+    }
+    ctx->filtering = TRUE;
     ctx->heard = webhook != NULL;
     receive_ask(self, key);
 }
@@ -15433,6 +15533,10 @@ reply_ask(LcApp *app, HeldReply *held, const gchar *model)
         reply_decided(app, held, verdict, body);
 }
 
+/* Text of one session's replies and jobs that wait for their rules, before
+ * no more of a job's is taken. */
+#define JOBS_SIZE_MAX (16 * 1024 * 1024)
+
 /* Whether @key's queue has no room for one more that nobody waits for. */
 static gboolean
 reply_queue_is_full(LcApp *app, const gchar *key)
@@ -15449,7 +15553,7 @@ reply_queue_is_full(LcApp *app, const gchar *key)
         size += body != NULL ? strlen(body) : 0;
     }
     return queue != NULL && (g_queue_get_length(queue) >= RECEIVE_HELD_MAX ||
-                             size >= RECEIVE_SIZE_MAX);
+                             size >= JOBS_SIZE_MAX);
 }
 
 /*
