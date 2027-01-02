@@ -1178,7 +1178,6 @@ test_stop_does_not_drop_the_other_turn(void)
 	g_task_return_boolean(fx.sink->held, TRUE);
 	g_clear_object(&fx.sink->held);
 	PUMP_UNTIL(fx.sink->sent->len >= 2 && !fx.sink->typing);
-	g_log_set_always_fatal(old);
 	g_assert_cmpuint(count_body(&fx, "early-b"), ==, 0);
 	g_assert_cmpuint(count_body(&fx, "final-a"), ==, 1);
 	g_assert_cmpuint(count_body(&fx, "Stopped."), ==, 1);
@@ -1194,7 +1193,10 @@ test_stop_does_not_drop_the_other_turn(void)
 				                "room-b");
 		}
 	}
+	/* That the turn was cancelled is a warning, and may come last: the
+	 * other room's answer ends the typing that was waited for. */
 	fx_clear(&fx);
+	g_log_set_always_fatal(old);
 }
 
 static void
