@@ -2149,7 +2149,7 @@ test_hook_stop(void)
 	fx_clear(&fx);
 }
 
-/* As above with a queue that is full. */
+/* As above with a queue that is full: it has room again at once. */
 static void
 test_hook_stop_when_full(void)
 {
@@ -2161,11 +2161,28 @@ test_hook_stop_when_full(void)
 		say(&fx, "r", "w-flood");
 	say(&fx, "r", "!kill");
 	PUMP_UNTIL(count_sent(&fx, "r|th|Stopped.") == 1);
-	g_assert_cmpuint(lc_app_test_count_received(fx.app), ==, 64);
+	/* The hooks of those 64 run on, and so do its own; but there is room,
+	 * for 64 more and their 2 MiB. */
+	g_assert_cmpuint(lc_app_test_count_received(fx.app), ==, 65);
+	lc_app_test_forget_notices(fx.app);
+	for (i = 0; i < 65; i++) {
+		g_autofree gchar *body = g_strdup_printf("w-%u", i);
+
+		g_assert_cmpuint(count_sent(&fx, CROWDED), ==, 1);
+		say(&fx, "r", body);
+	}
+	g_assert_cmpuint(count_sent(&fx, CROWDED), ==, 2);
+	g_assert_cmpuint(lc_app_test_count_received(fx.app), ==, 65 + 64);
+	say(&fx, "r", "!stop");
+	g_assert_cmpuint(kept_of(&fx, "r", 2, 1500 * 1000), ==, 1);
+	say(&fx, "r", "!stop");
+	g_assert_cmpuint(kept_of(&fx, "r", 2, 1500 * 1000), ==, 1);
+	say(&fx, "r", "!stop");
+	say(&fx, "r", "w-last");
 	open_gate(&fx);
-	PUMP_UNTIL(lc_app_test_count_received(fx.app) == 0);
-	pump_for(100);
-	assert_turns(&fx, "");
+	PUMP_UNTIL(count_sent(&fx, "re w-last") == 1);
+	g_assert_cmpuint(lc_app_test_count_received(fx.app), ==, 0);
+	assert_turns(&fx, "w-last ");
 	fx_clear(&fx);
 }
 

@@ -10724,7 +10724,10 @@ receive_admit(
     for (l = queue != NULL ? queue->head : NULL; l != NULL; l = l->next) {
         const PostRecvCtx *ctx = l->data;
 
-        n += !ctx->place;
+        /* One that was given up is there for its worker's sake only. */
+        if (ctx->place || ctx->dropped)
+            continue;
+        n++;
         size += ctx->size;
     }
     if (n >= RECEIVE_HELD_MAX || (n > 0 && size > RECEIVE_HELD_SIZE))
