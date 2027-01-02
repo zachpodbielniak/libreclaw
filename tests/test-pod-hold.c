@@ -2180,8 +2180,62 @@ test_dead_rule(void)
 	answer("hold", TRUE);
 	PUMP_UNTIL(told.told);
 	g_assert_cmpint(told.verdict, ==, LC_POD_FILTER_PASS);
-	g_assert_true(is_waited_for(pod, "y"));
+	/* Not one at a time: they all are again. */
+	g_assert_false(begin(pod, "y", "hold-y", &first, &told));
 	g_assert_true(is_waited_for(pod, "z"));
+	answer("hold-y", TRUE);
+	PUMP_UNTIL(told.told);
+
+	/* An answer between the second and the third: none for everybody */
+	one_deadline(pod, "e");
+	one_deadline(pod, "f");
+	g_assert_false(begin(pod, "y", "hold", &first, &told));
+	answer("hold", TRUE);
+	PUMP_UNTIL(told.told);
+	one_deadline(pod, "g");
+	g_assert_true(is_waited_for(pod, "z"));
+
+	lc_podomation_stop(pod);
+	g_clear_object(&pod);
+	pod_engine_stop(engine);
+	fx_clear(&fx);
+}
+
+/*
+ * One that waited for its place has less than its time for its rules, and
+ * that it ran out says nothing about them.
+ */
+static void
+test_late_start_is_no_deadline(void)
+{
+	Fx fx = { 0 };
+	g_autoptr(PodEngine) engine = pod_engine_new();
+	g_autoptr(LcPodomation) pod = NULL;
+	guint round;
+
+	fx_init(&fx, NULL, "");
+	pod = own_pod(&fx, engine, WAITS);
+	lc_podomation_set_filter_times(pod, 300, 10 * G_USEC_PER_SEC);
+
+	for (round = 0; round < 4; round++) {
+		LcPodFilter *requests[4];
+		Told told[4];
+		guint i;
+
+		for (i = 0; i < 4; i++)
+			g_assert_false(begin(pod, "s", "hold", &requests[i],
+			                     &told[i]));
+		g_assert_cmpuint(parked->len, ==, 3);
+		pump_for(150);
+		for (i = 0; i < 3; i++)
+			lc_pod_filter_cancel(requests[i], NULL, NULL);
+		g_ptr_array_set_size(parked, 0);
+		PUMP_UNTIL(told[3].told);
+		g_assert_cmpuint(parked->len, ==, 1);
+		g_assert_cmpint(told[3].verdict, ==, LC_POD_FILTER_UNDECIDED);
+		g_ptr_array_set_size(parked, 0);
+	}
+	g_assert_true(is_waited_for(pod, "s"));
 
 	lc_podomation_stop(pod);
 	g_clear_object(&pod);
@@ -2489,6 +2543,8 @@ main(int argc, char *argv[])
 	g_test_add_func("/pod-hold/places/all", test_places_of_all);
 	g_test_add_func("/pod-hold/dead-rule/session", test_slow_session);
 	g_test_add_func("/pod-hold/dead-rule/all", test_dead_rule);
+	g_test_add_func("/pod-hold/dead-rule/late-start",
+	                test_late_start_is_no_deadline);
 	g_test_add_func("/pod-hold/dead-rule/busy-room",
 	                test_dead_rule_in_a_busy_room);
 	g_test_add_func("/pod-hold/cancel", test_cancel);
