@@ -1142,7 +1142,8 @@ lc_attachment_dup_label(const LcAttachment *attachment)
 {
     const gchar *name = lc_attachment_get_filename(attachment);
 
-    return name != NULL ? lc_clean_label(name) : g_strdup("(unknown)");
+    return name != NULL && *name != '\0' ? lc_clean_label(name)
+                                         : g_strdup("(unknown)");
 }
 
 gchar *
@@ -1150,7 +1151,8 @@ lc_attachment_dup_type_label(const LcAttachment *attachment)
 {
     const gchar *mime = lc_attachment_get_mime_type(attachment);
 
-    return lc_clean_label(mime != NULL ? mime : "application/octet-stream");
+    return lc_clean_label(mime != NULL && *mime != '\0'
+                              ? mime : "application/octet-stream");
 }
 
 void

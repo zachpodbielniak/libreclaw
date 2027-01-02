@@ -3205,6 +3205,8 @@ test_named_rules(void)
 	/* Nothing but pictures, as docs/podomation.org has it */
 	fx.dir = NULL;
 	fx_init(&fx, NULL,
+	        "lc->on_message => park->note(\"{event->attachment_names}|"
+	        "{event->attachment_types}\");\n"
 	        "lc->on_message where event->attachment_types =~ "
 	        "\"(?m)^(?!image/).\"\n"
 	        "    => lc_event->block_message(\"no\");\n");
@@ -3214,6 +3216,18 @@ test_named_rules(void)
 	say_with(&fx, "Alice", "w-pictures", (const gchar *const[]){
 		"p", "image/png", "/nowhere/p", "q", "image/gif", "/nowhere/q",
 		NULL });
+	{
+		/* A type and a name that are there and empty are none. */
+		g_autoptr(LcInboundMessage) msg = lc_inbound_message_new(
+			"sink", "someone", "Alice", "r", "th", "w-empty", 0);
+		g_autoptr(LcAttachment) one = lc_attachment_new(
+			LC_ATTACHMENT_KIND_FILE, "", "", NULL, "/nowhere/e", 1);
+
+		lc_inbound_message_add_attachment(msg, one);
+		g_signal_emit_by_name(fx.sink, "message-received", msg);
+	}
+	g_assert_cmpstr(g_ptr_array_index(notes, notes->len - 1), ==,
+	                "(unknown)|application/octet-stream");
 	say_with(&fx, "Alice", "w-none", NULL);
 	PUMP_UNTIL(fx.sink->sent->len == 2);
 	pump_for(200);

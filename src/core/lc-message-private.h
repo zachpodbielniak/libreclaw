@@ -64,7 +64,8 @@ gchar *lc_clean_label(const gchar *text);
  */
 gboolean lc_path_is_one_line(const gchar *path);
 
-/* What the model is told of an attachment: its name, and its type. */
+/* What the model is told of an attachment: its name, and its type.  An empty
+ * one is none, for a rule looks for a line with something in it. */
 gchar *lc_attachment_dup_label(const LcAttachment *attachment);
 gchar *lc_attachment_dup_type_label(const LcAttachment *attachment);
 
