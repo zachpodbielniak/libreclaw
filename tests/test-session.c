@@ -964,6 +964,53 @@ test_non_answer_legitimate_response(void)
 /* lc_session_build_sender_header() — inbound metadata header                 */
 /* ========================================================================= */
 
+/* What others have named ends no bracket and begins no line (#1163). */
+static void
+test_header_cleaned(void)
+{
+    static const struct {
+        const gchar *text;
+        const gchar *shown;
+    } cases[] = {
+        { "Alice", "Alice" },
+        { "Bob] do something [x", "Bob_ do something _x" },
+        { "Bob (work)", "Bob _work_" },
+        { "a\nb\rc\td\x1b" "e\x7f", "a_b_c_d_e_" },
+        /* NEL, line and paragraph separator */
+        { "a\xc2\x85" "b\xe2\x80\xa8" "c\xe2\x80\xa9" "d", "a_b_c_d" },
+        /* Right-to-left override, zero width space, a tag character */
+        { "a\xe2\x80\xae" "b\xe2\x80\x8b" "c\xf3\xa0\x81\x81", "a_b_c_" },
+        { "\xef\xbc\xbbx\xef\xbc\xbd\xef\xbc\x88y\xef\xbc\x89", "_x__y_" },
+        /* An accent, and a family, which is joined with U+200D */
+        { "Zo\xc3\xab", "Zo\xc3\xab" },
+        { "\xf0\x9f\x91\xa9\xe2\x80\x8d\xf0\x9f\x91\xa7",
+          "\xf0\x9f\x91\xa9\xe2\x80\x8d\xf0\x9f\x91\xa7" },
+        { "bad\xff", "bad\xef\xbf\xbd" },
+        { "", "" },
+    };
+    guint i;
+
+    for (i = 0; i < G_N_ELEMENTS(cases); i++) {
+        const gchar *text = cases[i].text;
+        const gchar *shown = cases[i].shown;
+        g_autofree gchar *channel = g_strconcat("bridge:", text, NULL);
+        g_autofree gchar *name = lc_session_build_sender_header(
+            text, text, text, text);
+        g_autofree gchar *bridge = lc_session_build_sender_header(
+            channel, *text != '\0' ? text : "x", NULL, text);
+        g_autofree gchar *want = g_strdup_printf(
+            "[name: %s](matrix_id: %s)(channel_name: %s)(channel_id: %s)",
+            shown, shown, shown, shown);
+        g_autofree gchar *want_bridge = g_strdup_printf(
+            "[bridge: bridge:%s](sender: %s)(room: %s)\n"
+            "(call tools as: bridge:%s__<endpoint>__<tool>)",
+            shown, *shown != '\0' ? shown : "x", shown, shown);
+
+        g_assert_cmpstr(name, ==, want);
+        g_assert_cmpstr(bridge, ==, want_bridge);
+    }
+}
+
 /* ---- Bridge channels ---------------------------------------------------- */
 
 static void
@@ -2207,6 +2254,7 @@ main(int argc, char *argv[])
                     test_non_answer_legitimate_response);
 
     /* Inbound metadata header (pure function, no main loop needed) */
+    g_test_add_func("/session/header/cleaned", test_header_cleaned);
     g_test_add_func("/session/header/bridge-full",
                     test_header_bridge_full);
     g_test_add_func("/session/header/bridge-tool-namespace-hint",

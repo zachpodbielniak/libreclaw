@@ -29,7 +29,8 @@ G_BEGIN_DECLS
  * LC_POD_EVENT_MESSAGE_RECEIVED:
  *
  * Inbound message received (before processing). Payload:
- *  sender, channel, room, body, thread_id, origin
+ *  sender, channel, room, body, thread_id, origin, sender_name,
+ *  attachment_count, attachment_names, attachment_types
  */
 #define LC_POD_EVENT_MESSAGE_RECEIVED    "on_message"
 

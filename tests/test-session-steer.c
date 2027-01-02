@@ -673,6 +673,57 @@ test_steer_refused_without_asking(Fixture *fx, gconstpointer data)
 }
 
 /*
+ * A file whose path cannot be written into a prompt as it is: it gets a
+ * second name on a turn's worker, so the message is a turn of its own.
+ */
+static void
+test_steer_refused_for_a_path(Fixture *fx, gconstpointer data)
+{
+    TurnResult first = { FALSE, NULL, NULL };
+    TurnResult own = { FALSE, NULL, NULL };
+    TurnResult steered = { FALSE, NULL, NULL };
+    g_autofree gchar *path = g_build_filename(fx->dir, "a\nb.txt", NULL);
+    g_autofree gchar *stdin_log = NULL;
+    SteerReport *report;
+
+    (void)data;
+    g_assert_true(g_file_set_contents(path, "x", -1, NULL));
+    set_mode(fx, "deliver");
+    send(fx, "room-a", "m-1", FALSE, "do the thing", &first);
+    pump_until_steerable(fx);
+    pump_until_read(fx, 1);
+    set_mode(fx, "late");
+    {
+        g_autoptr(LcInboundMessage) msg = message_new("room-a", "m-2", TRUE,
+                                                      "read it");
+        g_autoptr(LcAttachment) file = lc_attachment_new(
+            LC_ATTACHMENT_KIND_FILE, "a\nb.txt", "text/plain", NULL, path, 1);
+
+        lc_inbound_message_add_attachment(msg, file);
+        lc_session_process_message_async(fx->session, msg, NULL,
+                                         on_turn_finish, &own);
+    }
+    report = report_for(fx, "m-2");
+    g_assert_nonnull(report);
+    g_assert_cmpstr(report->outcome, ==, "refused");
+    g_assert_cmpstr(report->reason, ==,
+                    "an attachment's path has to be prepared first");
+
+    send(fx, "room-a", "m-3", TRUE, "release", &steered);
+    pump_until(&steered.done);
+    pump_until(&first.done);
+    pump_until(&own.done);
+    g_assert_no_error(own.error);
+    stdin_log = read_file(fx, "stdin.log");
+    g_assert_nonnull(strstr(stdin_log, "filename: a_b.txt"));
+    g_assert_nonnull(strstr(stdin_log, "/attachment-"));
+
+    turn_result_clear(&first);
+    turn_result_clear(&own);
+    turn_result_clear(&steered);
+}
+
+/*
  * Restart safety: a message steered once and delivered again -- the
  * sender redelivering after either end restarted -- is answered from
  * the journal and reaches no CLI.  A fresh journal read back from the
@@ -898,6 +949,7 @@ main(int argc, char *argv[])
     ADD("/session/steer/refused-is-queued", test_steer_refused_is_queued);
     ADD("/session/steer/refused-without-asking",
         test_steer_refused_without_asking);
+    ADD("/session/steer/refused-for-a-path", test_steer_refused_for_a_path);
     ADD("/session/steer/once-across-restart", test_steer_once_across_restart);
     ADD("/session/steer/needs-an-id", test_steer_needs_an_id);
     g_test_add("/session/steer/limit-then-fallback", Fixture, "failover",

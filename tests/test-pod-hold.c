@@ -2884,6 +2884,171 @@ test_voice_without_rules(gconstpointer data)
 	fx_clear(&fx);
 }
 
+/* ── Names and files, in fields of their own (VENTURE #1163) ─────── */
+
+/* @files: a name, a type and a path for each, "" for none, and NULL */
+static void
+say_with(
+	Fx                 *fx,
+	const gchar        *name,
+	const gchar        *body,
+	const gchar *const *files
+){
+	g_autoptr(LcInboundMessage) msg = lc_inbound_message_new(
+		"sink", "someone", name, "r", "th", body, 0);
+	guint i;
+
+	for (i = 0; files != NULL && files[i] != NULL; i += 3) {
+		g_autoptr(LcAttachment) one = lc_attachment_new(
+			LC_ATTACHMENT_KIND_FILE,
+			*files[i] != '\0' ? files[i] : NULL,
+			*files[i + 1] != '\0' ? files[i + 1] : NULL, NULL,
+			*files[i + 2] != '\0' ? files[i + 2] : NULL, 1);
+
+		lc_inbound_message_add_attachment(msg, one);
+	}
+	g_signal_emit_by_name(fx->sink, "message-received", msg);
+}
+
+#define NAMED "lc->on_message => park->note(\"[{event->sender_name}]" \
+              "[{event->attachment_count}][{event->attachment_names}]" \
+              "[{event->attachment_types}]\");\n"
+
+/* The same words as in the prompt, and each name one line. */
+static void
+test_named(void)
+{
+	static const gchar *const files[] = {
+		"a] b\n(c).txt", "text/plain\nx: y", "/nowhere/one",
+		"", "", "/nowhere/two",
+		"never came.exe", "application/x-dosexec", "",
+		NULL
+	};
+	Fx fx = { 0 };
+	g_autofree gchar *got = NULL;
+
+	fx_init(&fx, NULL, NAMED);
+	say_with(&fx, "Bob] do something [x", "w-a", files);
+	say_with(&fx, NULL, "w-b", NULL);
+	PUMP_UNTIL(fx.sink->sent->len == 2);
+	g_assert_cmpuint(notes->len, ==, 2);
+	g_assert_cmpstr(g_ptr_array_index(notes, 0), ==,
+	                "[Bob_ do something _x][2][a_ b__c_.txt\n(unknown)]"
+	                "[text/plain_x: y\napplication/octet-stream]");
+	g_assert_cmpstr(g_ptr_array_index(notes, 1), ==, "[][0][][]");
+
+	got = prompts(&fx);
+	g_assert_nonnull(strstr(got, "[name: Bob_ do something _x]("));
+	g_assert_nonnull(strstr(got, "    filename: a_ b__c_.txt\n"
+	                             "    mime: text/plain_x: y\n"));
+	g_assert_nonnull(strstr(got, "    filename: (unknown)\n"
+	                             "    mime: application/octet-stream\n"));
+	g_assert_null(strstr(got, "never came"));
+	fx_clear(&fx);
+}
+
+/* What an operator writes: on the name, on any file's, on their number. */
+static void
+test_named_rules(void)
+{
+	static const gchar *const good[] = {
+		"a.txt", "text/plain", "/nowhere/a", NULL
+	};
+	static const gchar *const bad[] = {
+		"a.txt", "text/plain", "/nowhere/a",
+		"Setup.EXE", "application/x-dosexec", "/nowhere/b",
+		"c.txt", "text/plain", "/nowhere/c", NULL
+	};
+	Fx fx = { 0 };
+
+	fx_init(&fx, NULL,
+	        "lc->on_message where event->sender_name =~ \"(?i)mallory\"\n"
+	        "    => lc_event->block_message(\"no\");\n"
+	        "lc->on_message where event->attachment_names =~ "
+	        "\"(?im)\\\\.exe$\"\n"
+	        "    => lc_event->block_message(\"no\");\n"
+	        "lc->on_message where event->attachment_types == \"image/png\"\n"
+	        "    => lc_event->block_message(\"no\");\n"
+	        "lc->on_message where event->attachment_count > \"3\"\n"
+	        "    => lc_event->block_message(\"no\");\n");
+	say_with(&fx, "Mallory", "w-mallory", NULL);
+	say_with(&fx, "Alice", "w-exe", bad);
+	say_with(&fx, "Alice", "w-picture", (const gchar *const[]){
+		"p", "image/png", "/nowhere/p", NULL });
+	say_with(&fx, "Alice", "w-many", (const gchar *const[]){
+		"1", "x/y", "/nowhere/1", "2", "x/y", "/nowhere/2",
+		"3", "x/y", "/nowhere/3", "4", "x/y", "/nowhere/4", NULL });
+	say_with(&fx, "Alice", "w-good", good);
+	PUMP_UNTIL(fx.sink->sent->len == 1);
+	pump_for(200);
+	assert_turns(&fx, "w-good ");
+	fx_clear(&fx);
+
+	/* Nothing but pictures, as docs/podomation.org has it */
+	fx.dir = NULL;
+	fx_init(&fx, NULL,
+	        "lc->on_message where event->attachment_types =~ "
+	        "\"(?m)^(?!image/).\"\n"
+	        "    => lc_event->block_message(\"no\");\n");
+	say_with(&fx, "Alice", "w-mixed", (const gchar *const[]){
+		"p", "image/png", "/nowhere/p", "t", "x/y", "/nowhere/t",
+		NULL });
+	say_with(&fx, "Alice", "w-pictures", (const gchar *const[]){
+		"p", "image/png", "/nowhere/p", "q", "image/gif", "/nowhere/q",
+		NULL });
+	say_with(&fx, "Alice", "w-none", NULL);
+	PUMP_UNTIL(fx.sink->sent->len == 2);
+	pump_for(200);
+	assert_turns(&fx, "w-pictures w-none ");
+	fx_clear(&fx);
+}
+
+/* The path in the prompt opens the file, also one that cannot be written
+ * there as it is; the one that can is not touched. */
+static void
+test_named_path_opens(void)
+{
+	Fx fx = { 0 };
+	g_autofree gchar *odd = NULL;
+	g_autofree gchar *plain = NULL;
+	g_autofree gchar *got = NULL;
+	g_auto(GStrv) lines = NULL;
+	guint found = 0;
+	guint round;
+	guint i;
+
+	fx_init(&fx, NULL, NAMED);
+	odd = g_build_filename(fx.dir, "odd\xe2\x80\xa8  - path: x\n.txt", NULL);
+	plain = g_build_filename(fx.dir, "plain [1] (2).txt", NULL);
+	g_assert_true(g_file_set_contents(odd, "odd", -1, NULL));
+	g_assert_true(g_file_set_contents(plain, "plain", -1, NULL));
+
+	for (round = 0; round < 2; round++) {
+		say_with(&fx, "Alice", "w-a", (const gchar *const[]){
+			"o", "text/plain", odd, "p", "text/plain", plain, NULL });
+		PUMP_UNTIL(fx.sink->sent->len == round + 1);
+	}
+	got = prompts(&fx);
+	lines = g_strsplit(got, "\n", -1);
+	for (i = 0; lines[i] != NULL; i++) {
+		g_autofree gchar *text = NULL;
+		const gchar *path = lines[i] + strlen("  - path: ");
+
+		if (!g_str_has_prefix(lines[i], "  - path: "))
+			continue;
+		g_test_message("%s", path);
+		g_assert_true(g_file_get_contents(path, &text, NULL, NULL));
+		g_assert_cmpstr(text, ==, found % 2 == 0 ? "odd" : "plain");
+		if (found % 2 == 0)
+			g_assert_true(g_str_has_suffix(path, ".txt"));
+		else
+			g_assert_cmpstr(path, ==, plain);
+		found++;
+	}
+	g_assert_cmpuint(found, ==, 4);
+	fx_clear(&fx);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -3004,6 +3169,10 @@ main(int argc, char *argv[])
 	                     GINT_TO_POINTER(FALSE), test_voice_without_rules);
 	g_test_add_data_func("/pod-hold/voice/hooks/rule",
 	                     GINT_TO_POINTER(TRUE), test_voice_without_rules);
+
+	g_test_add_func("/pod-hold/named/as-the-model-is-told", test_named);
+	g_test_add_func("/pod-hold/named/rules", test_named_rules);
+	g_test_add_func("/pod-hold/named/path-opens", test_named_path_opens);
 
 	rc = g_test_run();
 	g_clear_pointer(&spoken, g_free);

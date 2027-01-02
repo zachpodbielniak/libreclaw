@@ -2364,7 +2364,7 @@ See [[file:podomation.org][Podomation Integration]] for a full guide.
 
 Any other value, or another key in =message_rules=, is an error: the agent does not start with it, and a hot reload keeps what it has. Both settings count from the next message after a reload. Before 0.54.0 a message whose rules failed or were late went through; =on_unfiltered: pass= keeps that, except that it is now waited for.
 
-The rules see a message's text, with the transcript of a voice message, and where it came from, not the sender's display name or attachments, and not the output of cron jobs, webhooks, AI commands or subagents: [[file:podomation.org#unseen][What no rule sees]].
+The rules see a message's text, with the transcript of a voice message, who wrote it, the names and types of its files and where it came from, not what is in those files, and not the output of cron jobs, webhooks, AI commands or subagents: [[file:podomation.org#unseen][What no rule sees]].
 
 *** Embedded Config (=podomation.config=)
 The =config= sub-key holds a standard podomation engine configuration, embedded directly in libreclaw's config file. This is the same structure as podomation's standalone =config.yaml=.
@@ -2383,7 +2383,7 @@ The =lc_event= module is automatically registered by libreclaw. It implements bo
 
 | Event                     | Payload Fields                                                 | Description                             |
 |---------------------------+----------------------------------------------------------------+-----------------------------------------|
-| =on_message=              | =sender=, =channel=, =room=, =body=, =thread_id=, =origin=     | Inbound message received (before AI)    |
+| =on_message=              | =sender=, =channel=, =room=, =body=, =thread_id=, =origin=, =sender_name=, =attachment_count=, =attachment_names=, =attachment_types= | Inbound message received (before AI) |
 | =on_response=             | =session_key=, =body=, =html_body=, =model=, =channel=, =room= | AI response generated (before delivery) |
 | =on_message_delivered=    | =channel=, =room=, =body=                                      | Message successfully delivered          |
 | =on_message_failed=       | =channel=, =room=, =body=, =error=                             | Message delivery failed                 |

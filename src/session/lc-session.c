@@ -4461,6 +4461,12 @@ lc_session_build_sender_header(const gchar *channel_id,
                                const gchar *sender_name,
                                const gchar *room_id)
 {
+    /* Others have chosen them, and none may end its bracket. */
+    g_autofree gchar *channel = lc_clean_label(channel_id);
+    g_autofree gchar *sender = lc_clean_label(sender_id);
+    g_autofree gchar *name = lc_clean_label(sender_name);
+    g_autofree gchar *room = lc_clean_label(room_id);
+
     /*
      * Bridge channels report a channel id of the form
      * "bridge:<key>:<seq>" (see lc-bridge-server.c).  Several bridges
@@ -4474,15 +4480,14 @@ lc_session_build_sender_header(const gchar *channel_id,
      * branch below would not.  When a bridge omits the chat sender_id
      * the bridge id stands in for it.
      */
-    if (channel_id != NULL && g_str_has_prefix(channel_id, "bridge:")) {
+    if (channel != NULL && g_str_has_prefix(channel, "bridge:")) {
         return g_strdup_printf(
             "[bridge: %s](sender: %s)(room: %s)\n"
             "(call tools as: %s__<endpoint>__<tool>)",
-            channel_id,
-            (sender_id != NULL && sender_id[0] != '\0') ? sender_id
-                                                        : channel_id,
-            room_id != NULL ? room_id : "",
-            channel_id);
+            channel,
+            (sender != NULL && sender[0] != '\0') ? sender : channel,
+            room != NULL ? room : "",
+            channel);
     }
 
     /*
@@ -4491,13 +4496,13 @@ lc_session_build_sender_header(const gchar *channel_id,
      * there is nothing useful to prepend, so return NULL and let the
      * caller forward the bare body.
      */
-    if (sender_name != NULL) {
+    if (name != NULL) {
         return g_strdup_printf(
             "[name: %s](matrix_id: %s)(channel_name: %s)(channel_id: %s)",
-            sender_name,
-            sender_id != NULL ? sender_id : "",
-            channel_id != NULL ? channel_id : "",
-            room_id != NULL ? room_id : "");
+            name,
+            sender != NULL ? sender : "",
+            channel != NULL ? channel : "",
+            room != NULL ? room : "");
     }
 
     return NULL;
@@ -4611,24 +4616,79 @@ session_show_image(
 }
 
 /*
+ * attachment_readable_path:
+ * @att: an attachment with a file
+ *
+ * A path of @att's file that can be written into the prompt and opens it.
+ * Nearly always that is its own.  One with a line break or the like in it
+ * gets a second name beside it, a symbolic link.  Runs on the worker.
+ *
+ * Returns: (transfer full) (nullable): the path, or %NULL when there is none
+ */
+static gchar *
+attachment_readable_path(const LcAttachment *att)
+{
+    const gchar *path = lc_attachment_get_file_path(att);
+    g_autofree gchar *dir = NULL;
+    g_autofree gchar *base = NULL;
+    g_autofree gchar *sum = NULL;
+    g_autofree gchar *name = NULL;
+    g_autofree gchar *link = NULL;
+    g_autofree gchar *target = NULL;
+    const gchar *extension;
+    const gchar *p;
+
+    if (lc_path_is_one_line(path))
+        return g_strdup(path);
+
+    dir = g_path_get_dirname(path);
+    if (!lc_path_is_one_line(dir)) {
+        g_warning("An attachment's directory cannot be written into a "
+                  "prompt, so its file is not named there");
+        return NULL;
+    }
+
+    base = g_path_get_basename(path);
+    sum = g_compute_checksum_for_string(G_CHECKSUM_SHA256, base, -1);
+    /* With its extension, by which a reader tells a picture from a text */
+    extension = strrchr(base, '.');
+    for (p = extension; p != NULL && p[1] != '\0'; p++)
+        if (!g_ascii_isalnum(p[1]))
+            break;
+    name = g_strdup_printf("attachment-%.16s%s", sum,
+                           p != NULL && p[1] == '\0' ? extension : "");
+    link = g_build_filename(dir, name, NULL);
+    if (symlink(base, link) != 0) {
+        gint saved = errno;
+
+        /* There from a turn before, or something else of that name */
+        target = saved == EEXIST ? g_file_read_link(link, NULL) : NULL;
+        if (g_strcmp0(target, base) != 0) {
+            g_warning("An attachment got no second name: %s",
+                      g_strerror(saved));
+            return NULL;
+        }
+    }
+    return g_steal_pointer(&link);
+}
+
+/*
  * Lists @att in @note, for the CLI to open with its Read tool, under one
  * heading for all.  One with no file (the download failed, or the feature
- * is off) is left out: there is no path to read.  @shown says the picture
- * itself is in the message too.
+ * is off) is left out: there is no path to read.  @path is what opens it,
+ * %NULL when that cannot be written.  @shown says the picture itself is in
+ * the message too.
  */
 static void
 attachment_note_add(
     GString      *note,
     LcAttachment *att,
+    const gchar  *path,
     guint        *listed,
     gboolean      shown
 ){
-    const gchar *path = lc_attachment_get_file_path(att);
-    const gchar *name = lc_attachment_get_filename(att);
-    const gchar *mime = lc_attachment_get_mime_type(att);
-
-    if (path == NULL || path[0] == '\0')
-        return;
+    g_autofree gchar *name = lc_attachment_dup_label(att);
+    g_autofree gchar *mime = lc_attachment_dup_type_label(att);
 
     if ((*listed)++ == 0)
         g_string_append(note,
@@ -4644,9 +4704,9 @@ attachment_note_add(
         "    mime: %s\n"
         "    size_bytes: %" G_GINT64_FORMAT "\n"
         "%s",
-        path,
-        name != NULL ? name : "(unknown)",
-        mime != NULL ? mime : "application/octet-stream",
+        path != NULL ? path : "(none that can be written here)",
+        name,
+        mime,
         lc_attachment_get_size(att),
         shown ? "    shown: yes, this picture is in the message\n" : "");
 }
@@ -5159,13 +5219,14 @@ process_message_thread_func(
                 gsize              shown_bytes = 0;
 
                 for (i = 0; i < atts->len; i++) {
-                    LcAttachment *att  = g_ptr_array_index(atts, i);
-                    const gchar  *path = lc_attachment_get_file_path(att);
+                    LcAttachment *att = g_ptr_array_index(atts, i);
+                    g_autofree gchar *path = NULL;
 
-                    if (path == NULL || path[0] == '\0')
+                    if (!lc_attachment_is_told(att))
                         continue;
 
-                    attachment_note_add(note, att, &listed,
+                    path = attachment_readable_path(att);
+                    attachment_note_add(note, att, path, &listed,
                                         session_show_image(self, cli_client,
                                                            att, images,
                                                            &shown_bytes));
@@ -7174,8 +7235,13 @@ session_steer_text(LcInboundMessage *msg)
     guint listed = 0;
     guint i;
 
-    for (i = 0; atts != NULL && i < atts->len; i++)
-        attachment_note_add(note, g_ptr_array_index(atts, i), &listed, FALSE);
+    for (i = 0; atts != NULL && i < atts->len; i++) {
+        LcAttachment *att = g_ptr_array_index(atts, i);
+
+        if (lc_attachment_is_told(att))
+            attachment_note_add(note, att, lc_attachment_get_file_path(att),
+                                &listed, FALSE);
+    }
 
     header = lc_session_build_sender_header(
         lc_inbound_message_get_channel_id(msg),
@@ -7186,6 +7252,25 @@ session_steer_text(LcInboundMessage *msg)
     return g_strconcat(header != NULL ? header : "",
                        header != NULL ? ": " : "",
                        body != NULL ? body : "", note->str, NULL);
+}
+
+/* Whether a file of @msg needs a second name before its path can be written
+ * into a prompt (attachment_readable_path()): a turn's worker gives it one,
+ * and nobody here may, on the main loop. */
+static gboolean
+session_steer_needs_worker(const LcInboundMessage *msg)
+{
+    GPtrArray *atts = lc_inbound_message_get_attachments(msg);
+    guint i;
+
+    for (i = 0; atts != NULL && i < atts->len; i++) {
+        LcAttachment *att = g_ptr_array_index(atts, i);
+
+        if (lc_attachment_is_told(att) &&
+            !lc_path_is_one_line(lc_attachment_get_file_path(att)))
+            return TRUE;
+    }
+    return FALSE;
 }
 
 /* Says what became of a steer, to whoever reports it onwards. */
@@ -7356,6 +7441,8 @@ session_try_steer(LcSession *self, QueuedMessage *qm)
         refusal = "the running turn has not reached its engine yet";
     else if (!ai_steerable_can_steer(AI_STEERABLE(client)))
         refusal = "the running turn's backend cannot take input";
+    else if (session_steer_needs_worker(qm->msg))
+        refusal = "an attachment's path has to be prepared first";
 
     if (refusal != NULL) {
         session_report_steer(self, qm->msg, "refused", refusal, FALSE);

@@ -1073,6 +1073,86 @@ lc_failure_reason_cut(const gchar *text)
     return g_strndup(text, end - text);
 }
 
+/* ── What others have named, in a prompt (VENTURE #1163) ─────────── */
+
+/* Whether @c breaks a line, or changes how others are shown. */
+static gboolean
+is_control(gunichar c)
+{
+    switch (g_unichar_type(c)) {
+    case G_UNICODE_CONTROL:
+    case G_UNICODE_LINE_SEPARATOR:
+    case G_UNICODE_PARAGRAPH_SEPARATOR:
+        return TRUE;
+    case G_UNICODE_FORMAT:
+        return c != 0x200c && c != 0x200d;
+    default:
+        return FALSE;
+    }
+}
+
+gchar *
+lc_clean_label(const gchar *text)
+{
+    g_autofree gchar *valid = NULL;
+    GString *clean;
+    const gchar *p;
+
+    if (text == NULL)
+        return NULL;
+
+    valid = g_utf8_make_valid(text, -1);
+    clean = g_string_sized_new(strlen(valid));
+    for (p = valid; *p != '\0'; p = g_utf8_next_char(p)) {
+        gunichar c = g_utf8_get_char(p);
+
+        /* The last four are the same brackets in their wide form. */
+        if (is_control(c) || c == '[' || c == ']' || c == '(' || c == ')' ||
+            c == 0xff3b || c == 0xff3d || c == 0xff08 || c == 0xff09)
+            g_string_append_c(clean, '_');
+        else
+            g_string_append_unichar(clean, c);
+    }
+    return g_string_free(clean, FALSE);
+}
+
+gboolean
+lc_path_is_one_line(const gchar *path)
+{
+    const gchar *p;
+
+    if (!g_utf8_validate(path, -1, NULL))
+        return FALSE;
+    for (p = path; *p != '\0'; p = g_utf8_next_char(p))
+        if (is_control(g_utf8_get_char(p)))
+            return FALSE;
+    return TRUE;
+}
+
+gboolean
+lc_attachment_is_told(const LcAttachment *attachment)
+{
+    const gchar *path = lc_attachment_get_file_path(attachment);
+
+    return path != NULL && *path != '\0';
+}
+
+gchar *
+lc_attachment_dup_label(const LcAttachment *attachment)
+{
+    const gchar *name = lc_attachment_get_filename(attachment);
+
+    return name != NULL ? lc_clean_label(name) : g_strdup("(unknown)");
+}
+
+gchar *
+lc_attachment_dup_type_label(const LcAttachment *attachment)
+{
+    const gchar *mime = lc_attachment_get_mime_type(attachment);
+
+    return lc_clean_label(mime != NULL ? mime : "application/octet-stream");
+}
+
 void
 lc_outbound_message_set_failure(LcOutboundMessage *msg,
                                 const gchar       *failure)

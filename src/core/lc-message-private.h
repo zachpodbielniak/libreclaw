@@ -44,6 +44,40 @@ G_BEGIN_DECLS
 gchar *lc_failure_reason_cut(const gchar *text);
 
 /*
+ * lc_clean_label:
+ * @text: (nullable): a name somebody else has chosen
+ *
+ * @text as it is written into a prompt beside a message: a person's or a
+ * file's name, an address, a room, a MIME type.  Brackets, of which that
+ * part of the prompt is made, line breaks and every other character that
+ * only controls how text is shown become '_'.  The two that join letters
+ * and emoji stay (U+200C, U+200D).
+ *
+ * Returns: (transfer full) (nullable): valid UTF-8 on one line, or %NULL
+ */
+gchar *lc_clean_label(const gchar *text);
+
+/*
+ * lc_path_is_one_line:
+ * @path: a path
+ *
+ * Returns: whether @path can be written into a prompt as it is: it holds
+ *   nothing lc_clean_label() would change but brackets
+ */
+gboolean lc_path_is_one_line(const gchar *path);
+
+/* What the model is told of an attachment: its name, and its type. */
+gchar *lc_attachment_dup_label(const LcAttachment *attachment);
+gchar *lc_attachment_dup_type_label(const LcAttachment *attachment);
+
+/*
+ * lc_attachment_is_told:
+ *
+ * Returns: whether the model is told of it at all: there is a file
+ */
+gboolean lc_attachment_is_told(const LcAttachment *attachment);
+
+/*
  * lc_inbound_message_set_tracked_id:
  * @msg: an inbound message
  * @id: (nullable): the tracker's id for this message

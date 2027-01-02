@@ -12,6 +12,7 @@
  */
 
 #include "libreclaw.h"
+#include "core/lc-message-private.h"
 #include "podomation/lc-pod-module-private.h"
 #include "podomation/lc-podomation-private.h"
 
@@ -1007,6 +1008,30 @@ field(const gchar *text)
 static GVariant *
 inbound_fields(const LcInboundMessage *msg)
 {
+	g_autofree gchar *name = lc_clean_label(
+		lc_inbound_message_get_sender_name(msg));
+	GPtrArray *attachments = lc_inbound_message_get_attachments(msg);
+	g_autoptr(GString) names = g_string_new(NULL);
+	g_autoptr(GString) types = g_string_new(NULL);
+	gint64 count = 0;
+	guint i;
+
+	/* As the model is told of them (lc-session.c), one on each line: a
+	 * name has no line break, and a rule's pattern can take a line. */
+	for (i = 0; attachments != NULL && i < attachments->len; i++) {
+		LcAttachment *one = g_ptr_array_index(attachments, i);
+		g_autofree gchar *label = NULL;
+		g_autofree gchar *type = NULL;
+
+		if (!lc_attachment_is_told(one))
+			continue;
+		label = lc_attachment_dup_label(one);
+		type = lc_attachment_dup_type_label(one);
+		g_string_append_printf(names, "%s%s", count > 0 ? "\n" : "", label);
+		g_string_append_printf(types, "%s%s", count > 0 ? "\n" : "", type);
+		count++;
+	}
+
 	return build_event_dict(
 		"sender",    field(lc_inbound_message_get_sender_id(msg)),
 		"channel",   field(lc_inbound_message_get_channel_id(msg)),
@@ -1014,6 +1039,10 @@ inbound_fields(const LcInboundMessage *msg)
 		"body",      field(lc_inbound_message_get_body(msg)),
 		"thread_id", field(lc_inbound_message_get_thread_id(msg)),
 		"origin",    field(NULL),
+		"sender_name",      field(name),
+		"attachment_count", g_variant_new_int64(count),
+		"attachment_names", field(names->str),
+		"attachment_types", field(types->str),
 		NULL);
 }
 

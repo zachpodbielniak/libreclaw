@@ -127,7 +127,7 @@ These events are emitted by the =lc_event= module when the corresponding librecl
 *** Message Lifecycle
 | Event                  | Payload                                                        | Description                                     |
 |------------------------+----------------------------------------------------------------+-------------------------------------------------|
-| =on_message=           | =sender=, =channel=, =room=, =body=, =thread_id=, =origin=     | Inbound message received (before AI processing) |
+| =on_message=           | =sender=, =channel=, =room=, =body=, =thread_id=, =origin=, =sender_name=, =attachment_count=, =attachment_names=, =attachment_types= | Inbound message received (before AI processing) |
 | =on_response=          | =session_key=, =body=, =html_body=, =model=, =channel=, =room=, =thread_id= | AI response generated (before delivery) |
 | =on_message_delivered= | =channel=, =room=, =body=                                      | Message successfully delivered to channel       |
 | =on_message_failed=    | =channel=, =room=, =body=, =error=                             | Message delivery failed                         |
@@ -135,6 +135,37 @@ These events are emitted by the =lc_event= module when the corresponding librecl
 =on_message_delivered= and =on_message_failed= (Since 0.45.0; before then they were listed and never emitted, VENTURE #840) come from the channel's own answer to every send made through =lc_channel_send_message_async()= -- a reply (one event per part of a reply sent in parts), a command's answer, a notice, an API-routed message -- whether or not the sender asked for the result. =error= is the channel's own message; an HTTP failure names only the origins involved, never a URL or a token. Delivered means the channel said the send succeeded, which for Matrix is the homeserver accepting the event, not a reader seeing it.
 
 A rule's own =send_message= and =send_notice= raise neither event. Otherwise a rule answering =on_message_failed= with a notice to a room that is down would fail, report the failure, and send another notice, for ever.
+
+**** Who wrote, and what came with it
+(Since 0.55.0, VENTURE #1163.) Four fields of =on_message= hold what the model is told beside the text, in the words it is told it in:
+
+| Field              | What it is                                                                                   |
+|--------------------+----------------------------------------------------------------------------------------------|
+| =sender_name=      | The sender's display name, which the sender chooses. =sender= is their address               |
+| =attachment_count= | How many files came with the message, a number                                               |
+| =attachment_names= | Their names, each on a line of its own; =(unknown)= for one that has none                    |
+| =attachment_types= | Their MIME types, in the same order; =application/octet-stream= for one that has none        |
+
+A DSL condition compares one value, as a text, a number or with a regular expression, and has no lists. So the names are lines: a name has no line break in it, =^= and =$= are the ends of a name with =(?m)=, and with one file ~==~ does as well. A comma can be part of a name.
+
+#+begin_example
+# No programs, whatever the case they are written in
+lc->on_message where event->attachment_names =~ "(?im)\\.(exe|msi|scr)$"
+    => lc_event->block_message("a program");
+
+# Nothing but pictures: some line that does not begin with image/
+lc->on_message where event->attachment_types =~ "(?m)^(?!image/)."
+    => lc_event->block_message("not a picture");
+
+lc->on_message where event->attachment_count > 5
+    => lc_event->block_message("too many files");
+#+end_example
+
+A backslash of a pattern is written twice in the DSL.
+
+Names, types and the other things that stand around a message in the prompt (the sender's address, the channel, the room) are cleaned before, in the prompt and in these four fields: =[=, =]=, =(= and =)=, also in their wide form, line breaks, control characters, and the invisible ones that only change how a text is shown become =_=. =sender=, =channel= and =room= hold the values as they are. A file that could not be fetched is not told to the model and is in no field.
+
+The path of a file is in the prompt and in no field: the channel makes it, where it stores the file, of the name it has. It is not cleaned, or it would not open the file. One with a line break or the like in it is given as a symbolic link beside the file, =attachment-= and sixteen letters and digits. What is /in/ a file no rule sees, except for a voice message.
 
 *** Provider Health
 /libreclaw does not emit these./ It keeps no provider health (VENTURE #1002), so a rule on them never fires unless the embedding program owns an =LcProviderHealth= and forwards its signal. What a conversation does when its backend refuses is =ai.fallbacks=. For the same reason =dump_providers= has nothing to list and =reset_provider= nothing to reset.
@@ -295,7 +326,7 @@ When the agent is stopped, held messages are dropped; the log says how many. The
 :END:
 The rules see the fields in the tables above and nothing else. These reach the model, or a room, past them:
 
-- The sender's display name, which the sender chooses, and a message's attachments: that there are any, their names and what is in them.
+- What is in a message's files, and where they are stored. Their number, names and types are fields.
 - What =pre_receive= hooks prepend is seen; what =post_receive= hooks and skills do is not.
 - What cron jobs, webhooks, the heartbeat, AI commands and subagents are asked and what they answer. So with the API's inject endpoint and the dashboard.
 - Command answers, and the first line of the error when a turn fails.
