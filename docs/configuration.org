@@ -2206,7 +2206,7 @@ Guardian verdicts:
 | Verdict | Behaviour                                                                                           |
 |---------+-----------------------------------------------------------------------------------------------------|
 | =allow= | Message proceeds normally                                                                           |
-| =warn=  | Message proceeds, but a =[GUARDIAN ADVISORY]= is injected into the AI prompt with violation details |
+| =warn=  | Message proceeds, but a =[GUARDIAN ADVISORY]= is injected into the AI prompt with violation details; the model guardian's reason is one line of at most 300 characters there, in the logs and on the dashboard (since 0.55.0) |
 | =block= | Message is rejected. The originating channel/room/email is told so, and not why                     |
 
 *** Quick Start

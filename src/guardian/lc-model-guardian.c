@@ -8,6 +8,7 @@
  */
 
 #include "libreclaw.h"
+#include "core/lc-message-private.h"
 #include "util/lc-source.h"
 #include "guardian/lc-guardian-manager-private.h"
 #include <json-glib/json-glib.h>
@@ -262,11 +263,19 @@ lc_model_guardian_parse_response(const gchar *response_text)
 
 	result = lc_guardian_result_new(verdict, "model", confidence);
 	if (verdict != LC_GUARDIAN_VERDICT_ALLOW) {
+		/*
+		 * A model wrote it, which has just read the message: whoever
+		 * sent that may have a say in it.  It goes into the prompt as
+		 * an advisory, and into the logs, so it is one line with no
+		 * bracket in it and no longer than a failure's reason.
+		 */
+		g_autofree gchar *clean = lc_clean_label(reason);
+		g_autofree gchar *cut = lc_failure_reason_cut(clean);
 		g_autofree gchar *desc = NULL;
 
 		desc = g_strdup_printf(
 		    "Model classifier: %s (confidence: %.2f)",
-		    reason, confidence);
+		    cut != NULL ? cut : "", confidence);
 		lc_guardian_result_add_violation(result, desc);
 	}
 

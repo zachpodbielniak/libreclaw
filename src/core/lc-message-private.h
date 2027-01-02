@@ -2,8 +2,9 @@
  * lc-message-private.h - Library-internal message helpers.
  *
  * Not installed and not part of the GIR.  lc_failure_reason_cut() is the
- * one rule for how long the reason is that
- * lc_outbound_message_set_failure() stores.  Include after libreclaw.h.
+ * one rule for how long a reason is that somebody else wrote: the one that
+ * lc_outbound_message_set_failure() stores, and the model guardian's.
+ * Include after libreclaw.h.
  *
  * Copyright (C) 2026
  * SPDX-License-Identifier: AGPL-3.0-or-later
