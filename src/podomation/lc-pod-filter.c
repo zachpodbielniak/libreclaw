@@ -471,6 +471,20 @@ breaker_is_old(
 	           breaker_memory(self);
 }
 
+/* Nor does a pause of all: with nobody there to end it, it would be one
+ * message of a session at a time for good. */
+static void
+breaker_forget_old(
+	LcPodFilters    *self,
+	LcPodFilterKind  kind,
+	gint64           now
+){
+	if (!breaker_is_old(self, &self->all[kind], now))
+		return;
+	self->all_open[kind] = FALSE;
+	breaker_close_all(self, kind);
+}
+
 /* Counts a deadline of a wait that began at @began; one that overlaps with
  * the last is the same. */
 static void
@@ -520,10 +534,7 @@ breaker_deadline(LcPodFilter *self)
 	if (own->strikes >= DEADLINES_MAX)
 		own->open_until = now + set->pause_us;
 
-	if (breaker_is_old(set, all, now)) {
-		set->all_open[self->kind] = FALSE;
-		breaker_close_all(set, self->kind);
-	}
+	breaker_forget_old(set, self->kind, now);
 	if (now < own->blamed_until) {
 		own->blamed_until = now + breaker_memory(set);
 		return;
@@ -628,8 +639,10 @@ breaker_admits(LcPodFilter *self)
 	LcPodFilters *set = self->set;
 	Breaker *own = breaker_of(self, FALSE);
 	gint64 now = filters_now(set);
-	gboolean own_open = own != NULL && own->strikes >= DEADLINES_MAX;
+	gboolean own_open = own != NULL && own->strikes >= DEADLINES_MAX &&
+		!breaker_is_old(set, own, now);
 
+	breaker_forget_old(set, self->kind, now);
 	if (own_open && (now < own->open_until ||
 	                 (own->trial != NULL && own->trial != self)))
 		return FALSE;

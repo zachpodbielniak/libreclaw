@@ -2654,6 +2654,57 @@ test_slow_trial(gconstpointer data)
 }
 
 /*
+ * A pause that nobody has ended is over after ten of them, for all and for a
+ * session of its own: somebody who writes twice has both waited for.
+ */
+static void
+test_dead_rule_is_forgotten(gconstpointer data)
+{
+	gboolean own = GPOINTER_TO_INT(data);
+	Fx fx = { 0 };
+	g_autoptr(PodEngine) engine = pod_engine_new();
+	g_autoptr(LcPodomation) pod = NULL;
+	LcPodFilter *request = NULL;
+	Told slow[3];
+	Told told[4];
+	guint i;
+	guint t;
+
+	fx_init(&fx, NULL, "");
+	pod = own_pod(&fx, engine, WAITS);
+	lc_podomation_set_filter_times(pod, 30 * 1000, 60 * G_USEC_PER_SEC);
+	second_passes(pod);
+	for (i = 0; i < 3; i++) {
+		g_autofree gchar *name = own ? g_strdup("v")
+		                             : g_strdup_printf("s%u", i);
+
+		g_assert_false(begin(pod, name, "hold", &request, &slow[i]));
+		for (t = 0; t < 31; t++)
+			second_passes(pod);
+		g_assert_true(slow[i].told);
+	}
+	g_assert_false(is_waited_for(pod, "v"));
+
+	/* Nine pauses on, one at a time still */
+	for (t = 0; t < 9 * 60; t++)
+		second_passes(pod);
+	g_assert_false(begin(pod, "v", "hold", &request, &told[0]));
+	g_assert_false(is_waited_for(pod, "v"));
+	lc_pod_filter_cancel(request, NULL, NULL);
+
+	lc_podomation_advance_filters(pod, 8 * G_TIME_SPAN_HOUR);
+	for (i = 1; i < 4; i++)
+		g_assert_false(begin(pod, "v", "hold", &request, &told[i]));
+
+	lc_podomation_stop(pod);
+	while (g_main_context_iteration(NULL, FALSE))
+		;
+	g_clear_object(&pod);
+	pod_engine_stop(engine);
+	fx_clear(&fx);
+}
+
+/*
  * Nobody answers any more, and twenty sessions write each ten seconds.  After
  * the first pause it is tried again and again, but one in four messages at
  * most waits out its deadline for that.
@@ -4731,6 +4782,11 @@ main(int argc, char *argv[])
 	g_test_add_data_func("/pod-hold/dead-rule/slow-trial/answered",
 	                     GINT_TO_POINTER(FOE_ANSWERED), test_slow_trial);
 	g_test_add_func("/pod-hold/dead-rule/goes-on", test_dead_rule_goes_on);
+	g_test_add_data_func("/pod-hold/dead-rule/forgotten/all",
+	                     GINT_TO_POINTER(FALSE),
+	                     test_dead_rule_is_forgotten);
+	g_test_add_data_func("/pod-hold/dead-rule/forgotten/own",
+	                     GINT_TO_POINTER(TRUE), test_dead_rule_is_forgotten);
 	g_test_add_func("/pod-hold/dead-rule/inside", test_dead_rule_inside);
 	g_test_add_func("/pod-hold/dead-rule/late-start",
 	                test_late_start_is_no_deadline);
