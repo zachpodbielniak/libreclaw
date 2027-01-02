@@ -90,6 +90,11 @@ hooks:
 - *Every command has a deadline*: =hooks.timeout_seconds= (default 60, =0= for none; Since 0.43.1).  A command still running then is killed with its whole process group --- a backgrounded child holding stdout would otherwise keep the read open --- logged as a warning, and counted as failed: its output is not used.  Without it a hung =post_receive= hook would hold its session for ever.
 - *What is killed with a hook* (since 0.48.0): its process group and everything below it, also what called =setsid=. A process that has left the hook altogether --- a daemon whose parent has exited, or one started through =systemd-run= --- is not found and runs on. Start what must outlive a hook that way, and nothing else.
 
+*** =!stop= does not wait for hooks
+(Since 0.56.0, VENTURE #1174; before, it waited until the hooks of every message before it were done, and its own.) A =!stop= or =!kill= from somebody in =session.command_allowed_users= is carried out as it comes. It also takes away the messages before it whose =pre_receive= hooks are not done: these run to their end, and nothing follows. Commands among them are still carried out, in their order. The hooks are run for the =!stop= as well, after it, so that one that keeps a log sees it; where the queue is full they are not.
+
+A hook cannot refuse a =!stop=, and never could: what it prints goes before the text the model is given, its exit status is only logged, and a command is read from the sender's own words. Who may use one is settled by the allowlist and by whether the channel vouches for the sender. A =!stop= from anybody else waits like every message, and is then ignored.
+
 *** How many messages wait
 (Since 0.56.0, VENTURE #1174; before, nothing limited what waited for a hook, and the text was limited for all conversations together only.) Messages wait in two queues of their conversation: for =pre_receive= hooks in one, and for a transcript, the guardian, the podomation rules and =post_receive= hooks in the other. What does not fit is dropped, and the room is told "Your message was not processed: too many others wait before it.", or that its filter did not finish where there are rules: once a minute for each room, with the number that was left out.
 

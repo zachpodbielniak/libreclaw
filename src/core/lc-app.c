@@ -135,7 +135,8 @@ typedef struct {
  * own still queues behind one that has, or it would overtake it.
  *
  * The pre_receive hooks have queues of their own in the same table
- * (receive_queue_key()), for the same reason.  A message leaves the
+ * (receive_queue_key()), for the same reason; only a !stop goes past them
+ * (receive_stop_now()).  A message leaves the
  * queue with its hooks done and may still have to be transcribed or
  * judged by the guardian, on a worker again: a context with @place set
  * is put back at the head meanwhile (receive_hold()).
@@ -10754,6 +10755,108 @@ static void receive_tell_full(LcApp                  *self,
                               LcChannel              *channel,
                               const LcInboundMessage *msg);
 
+static void stop_session(LcApp                  *self,
+                         LcChannel              *channel,
+                         const LcInboundMessage *msg,
+                         guint                   dropped);
+
+/* The sender's own words in @msg, past a quote and the bot's name. */
+static const gchar *
+receive_own_words(LcChannel *channel, LcInboundMessage *msg)
+{
+    const gchar *own_id = NULL;
+
+    if (LC_IS_MATRIX_BACKEND(channel))
+        own_id = lc_matrix_backend_get_user_id(LC_MATRIX_BACKEND(channel));
+    return lc_app_skip_mention_prefix(own_id,
+                                      lc_app_skip_reply_context_of(msg));
+}
+
+/* Whether a plugin has a command that @words begin with. */
+static gboolean
+receive_is_plugin_command(LcApp *self, const gchar *words)
+{
+    GPtrArray *plugins = self->plugin_manager != NULL
+        ? lc_plugin_manager_get_command_plugins(self->plugin_manager) : NULL;
+    guint i;
+
+    for (i = 0; plugins != NULL && i < plugins->len; i++) {
+        const gchar *prefix = lc_command_handler_get_command_prefix(
+            LC_COMMAND_HANDLER(g_ptr_array_index(plugins, i)));
+
+        if (prefix != NULL && g_str_has_prefix(words, prefix))
+            return TRUE;
+    }
+    return FALSE;
+}
+
+/*
+ * Whether @msg is a !stop that process_msg_after_hooks() would carry out:
+ * from somebody who may, and no plugin has it first.
+ */
+static gboolean
+receive_is_stop(LcApp *self, LcChannel *channel, LcInboundMessage *msg)
+{
+    const gchar *words = receive_own_words(channel, msg);
+
+    return words != NULL &&
+           (g_str_has_prefix(words, "!stop") ||
+            g_str_has_prefix(words, "!kill")) &&
+           (words[5] == '\0' || words[5] == ' ') &&
+           !receive_is_plugin_command(self, words) &&
+           is_user_allowed_for(self, "session", msg);
+}
+
+/*
+ * receive_stop_now:
+ * @key: the pre_receive queue @msg, a !stop, would go in
+ *
+ * Carries out a !stop that came behind messages whose pre_receive hooks are
+ * not done, without waiting for those or for its own.  No hook decides on a
+ * command: what one prints is for the model, and its exit status changes
+ * nothing.  Who may stop is settled by the allowlist, and was asked.
+ *
+ * The messages before it go no further, as one that has begun would not;
+ * commands among them do.  Its own hooks still see it: one may keep a log.
+ */
+static void
+receive_stop_now(
+    LcApp            *self,
+    const gchar      *key,
+    LcChannel        *channel,
+    LcInboundMessage *msg
+){
+    GQueue *queue = g_hash_table_lookup(self->post_receive_queues, key);
+    guint account;
+    guint n = 0;
+    GList *l;
+    GList *next;
+
+    for (l = queue != NULL ? queue->head : NULL; l != NULL; l = next) {
+        PostRecvCtx *ctx = l->data;
+        const gchar *words = receive_own_words(ctx->channel, ctx->msg);
+
+        next = l->next;
+        if (ctx->dropped ||
+            (words != NULL && (*words == '!' ||
+                               receive_is_plugin_command(self, words))))
+            continue;
+        n++;
+        /* Its hooks end first; on_post_receive_done() drains. */
+        ctx->dropped = TRUE;
+    }
+    stop_session(self, channel, msg, n);
+
+    if (receive_has_hooks(self, TRUE, msg) &&
+        receive_admit(self, key, msg, &account)) {
+        PostRecvCtx *ctx = receive_push(self, key, account, TRUE, channel,
+                                        msg, NULL);
+
+        ctx->dropped = TRUE;
+        receive_run_hooks(self, ctx);
+    }
+}
+
 /*
  * receive_enqueue:
  * @pre: the pre_receive hooks, or else the post_receive ones
@@ -10789,6 +10892,10 @@ receive_enqueue(
         return;
     }
 
+    if (pre && receive_is_stop(self, channel, msg)) {
+        receive_stop_now(self, key, channel, msg);
+        return;
+    }
     if (!receive_admit(self, key, now, &account)) {
         receive_tell_full(self, channel, now);
         lc_inbound_message_free(filtered_msg);
@@ -11245,6 +11352,47 @@ receive_drop_held(
     return n;
 }
 
+/*
+ * stop_session:
+ * @msg: a !stop from somebody who may
+ * @dropped: how many messages it has taken away already
+ *
+ * Ends the turn of @msg's session and gives up what waits for its rules.
+ */
+static void
+stop_session(
+    LcApp                  *self,
+    LcChannel              *channel,
+    const LcInboundMessage *msg,
+    guint                   dropped
+){
+    g_autofree gchar *s_key = lc_router_resolve_session_key(self->router, msg);
+    g_autoptr(LcOutboundMessage) response = NULL;
+    GCancellable *pending;
+
+    /* What waits for its rules, before the turn ends and lets the next of it
+     * go. */
+    dropped += receive_drop_held(self, s_key, NULL, NULL);
+    dropped += reply_drop_held(self, s_key, NULL, NULL);
+
+    /* Looked up now: a drop may have let a turn go. */
+    pending = session_cancellable_running(self, s_key);
+    if (pending != NULL) {
+        /* Not to be taken up again by the next run. */
+        g_object_set_data(G_OBJECT(pending), USER_STOP_KEY,
+                          GINT_TO_POINTER(1));
+        g_cancellable_cancel(pending);
+    }
+
+    response = lc_outbound_message_new(
+        lc_inbound_message_get_channel_id(msg),
+        lc_inbound_message_get_room_id(msg), NULL,
+        pending != NULL || dropped > 0 ? "Stopped."
+                                       : "No active task to stop.",
+        NULL, lc_inbound_message_get_thread_id(msg));
+    lc_channel_send_message_async(channel, response, NULL, NULL, NULL);
+}
+
 /**
  * process_msg_after_hooks:
  * @self: the #LcApp instance
@@ -11686,43 +11834,8 @@ process_msg_after_hooks(
             if ((cmd_word_len == 4 && strncmp(cmd_word, "stop", 4) == 0) ||
                 (cmd_word_len == 4 && strncmp(cmd_word, "kill", 4) == 0))
             {
-                if (is_user_allowed_for(self, "session", check_msg)) {
-                    g_autofree gchar  *s_key     = NULL;
-                    GCancellable      *pending;
-                    LcOutboundMessage *response;
-                    const gchar       *reply_text;
-                    guint              held;
-
-                    s_key   = lc_router_resolve_session_key(self->router,
-                                  (LcInboundMessage *)check_msg);
-
-                    /* What waits for its rules, before the turn ends and
-                     * lets the next of it go. */
-                    held = receive_drop_held(self, s_key, NULL, NULL);
-                    held += reply_drop_held(self, s_key, NULL, NULL);
-
-                    /* Looked up now: a drop may have let a turn go. */
-                    pending = session_cancellable_running(self, s_key);
-
-                    if (pending != NULL) {
-                        /* Not to be taken up again by the next run. */
-                        g_object_set_data(G_OBJECT(pending), USER_STOP_KEY,
-                                          GINT_TO_POINTER(1));
-                        g_cancellable_cancel(pending);
-                        reply_text = "Stopped.";
-                    } else if (held > 0) {
-                        reply_text = "Stopped.";
-                    } else {
-                        reply_text = "No active task to stop.";
-                    }
-
-                    response = lc_outbound_message_new(
-                        channel_id, room_id, NULL,
-                        reply_text, NULL, thread_id);
-                    lc_channel_send_message_async(channel, response,
-                                                  NULL, NULL, NULL);
-                    lc_outbound_message_free(response);
-                }
+                if (is_user_allowed_for(self, "session", check_msg))
+                    stop_session(self, channel, check_msg, 0);
 
                 lc_inbound_message_free(filtered_msg);
                 return;

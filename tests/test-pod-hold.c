@@ -2096,6 +2096,101 @@ test_hook_queue_goes_on(void)
 	fx_clear(&fx);
 }
 
+static void
+say_as(Fx *fx, const gchar *sender, gboolean trusted, const gchar *body)
+{
+	LcInboundMessage *msg = lc_inbound_message_new(
+		"sink", sender, sender, "r", "th", body, 0);
+
+	lc_inbound_message_set_sender_trusted(msg, trusted);
+	g_signal_emit_by_name(fx->sink, "message-received", msg);
+	lc_inbound_message_free(msg);
+}
+/*
+ * !stop is carried out while the hooks of the messages before it, and its
+ * own, have not ended.  Those go no further, a command among them does, and
+ * what comes later is as ever.  The hooks have seen all of it.
+ */
+static void
+test_hook_stop(void)
+{
+	Fx fx = { 0 };
+	g_autofree gchar *path = NULL;
+	g_autofree gchar *seen = NULL;
+	gchar *line;
+	guint lines = 0;
+
+	fx_init_gate(&fx, "pre_receive", "");
+	say(&fx, "r", "w-1");
+	say(&fx, "r", "!help");
+	say(&fx, "r", "w-2");
+	say(&fx, "other", "w-other");
+	say(&fx, "r", "!stop");
+	PUMP_UNTIL(fx.sink->sent->len == 1);
+	g_assert_cmpstr(sent(&fx, 0), ==, "r|th|Stopped.");
+	say(&fx, "r", "w-3");
+	pump_for(100);
+	g_assert_cmpuint(fx.sink->sent->len, ==, 1);
+
+	open_gate(&fx);
+	PUMP_UNTIL(count_sent(&fx, "re w-3") == 1 &&
+	           count_sent(&fx, "re w-other") == 1);
+	g_assert_cmpuint(count_sent(&fx, "Available commands") , ==, 1);
+	g_assert_cmpuint(count_sent(&fx, "re w-"), ==, 2);
+	g_assert_cmpuint(count_sent(&fx, "topped"), ==, 1);
+	g_assert_cmpuint(lc_app_test_count_received(fx.app), ==, 0);
+
+	path = g_build_filename(fx.dir, "seen", NULL);
+	g_assert_true(g_file_get_contents(path, &seen, NULL, NULL));
+	for (line = seen; (line = strchr(line, '\n')) != NULL; line++)
+		lines++;
+	g_assert_cmpuint(lines, ==, 6);
+	g_assert_nonnull(strstr(seen, "!stop"));
+	fx_clear(&fx);
+}
+
+/* As above with a queue that is full. */
+static void
+test_hook_stop_when_full(void)
+{
+	Fx fx = { 0 };
+	guint i;
+
+	fx_init_gate(&fx, "pre_receive", "");
+	for (i = 0; i < 100; i++)
+		say(&fx, "r", "w-flood");
+	say(&fx, "r", "!kill");
+	PUMP_UNTIL(count_sent(&fx, "r|th|Stopped.") == 1);
+	g_assert_cmpuint(lc_app_test_count_received(fx.app), ==, 64);
+	open_gate(&fx);
+	PUMP_UNTIL(lc_app_test_count_received(fx.app) == 0);
+	pump_for(100);
+	assert_turns(&fx, "");
+	fx_clear(&fx);
+}
+
+/* Not for who may not, nor for a word that only begins like it. */
+static void
+test_hook_stop_refused(void)
+{
+	Fx fx = { 0 };
+
+	fx_init_gate(&fx, "pre_receive", "");
+	say(&fx, "r", "w-1");
+	say_as(&fx, "mallory", TRUE, "!stop");
+	say_as(&fx, "someone", FALSE, "!stop");
+	say(&fx, "r", "!stopwatch w-x");
+	say(&fx, "r", "please !stop w-2");
+	pump_for(100);
+	g_assert_cmpuint(fx.sink->sent->len, ==, 0);
+	open_gate(&fx);
+	PUMP_UNTIL(count_sent(&fx, "re w-2") == 1);
+	g_assert_cmpuint(count_sent(&fx, "re w-1"), ==, 1);
+	g_assert_cmpuint(count_sent(&fx, "topped"), ==, 0);
+	g_assert_cmpuint(count_sent(&fx, "No active"), ==, 0);
+	fx_clear(&fx);
+}
+
 /* As of a message: once a minute for a room, and apart from that one. */
 static void
 test_reply_notice(void)
@@ -4474,6 +4569,10 @@ main(int argc, char *argv[])
 	g_test_add_data_func("/pod-hold/hooks/flood/post", "post_receive",
 	                     test_hook_flood);
 	g_test_add_func("/pod-hold/hooks/goes-on", test_hook_queue_goes_on);
+	g_test_add_func("/pod-hold/hooks/stop", test_hook_stop);
+	g_test_add_func("/pod-hold/hooks/stop-when-full",
+	                test_hook_stop_when_full);
+	g_test_add_func("/pod-hold/hooks/stop-refused", test_hook_stop_refused);
 	g_test_add_func("/pod-hold/reply/notice", test_reply_notice);
 	g_test_add_func("/pod-hold/stop/daemon", test_daemon_cancel);
 #ifndef HOLD_BASE

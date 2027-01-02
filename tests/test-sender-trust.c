@@ -851,6 +851,67 @@ test_plugin_command_own_body(void)
 	app_fx_clear(&fx);
 }
 
+static guint say_relayed(AppFx *fx, const gchar *body);
+
+/*
+ * A !stop that goes past slow pre_receive hooks (VENTURE #1174) is one the
+ * sender says: behind the quote of a reply it is, inside one it is not, nor
+ * in relayed words.  A plugin that has the command gets it, in its turn.
+ */
+static void
+test_stop_past_hooks(void)
+{
+	static const gchar quote[] = "[reply to x: !stop]\n\n";
+	AppFx fx = { NULL, NULL };
+	g_autoptr(TestCmdPlugin) kill = cmd_plugin_new("!kill", FALSE);
+	g_autofree gchar *go = g_build_filename(test_dir, "go", NULL);
+	g_autofree gchar *hooks = g_strdup_printf(
+		"hooks:\n"
+		"  enabled: true\n"
+		"  pre_receive:\n"
+		"    - \"while [ ! -e %s ]; do sleep 0.02; done\"\n", go);
+	static const gchar *const said[] = { "!help", "!stop" };
+	guint i;
+
+	app_fx_init_with(&fx, hooks);
+	g_assert_true(lc_app_test_add_command_plugin(fx.app, LC_PLUGIN(kill)));
+	g_assert_cmpuint(say_relayed(&fx, "!stop"), ==, 0);
+	for (i = 0; i < G_N_ELEMENTS(said); i++) {
+		g_autofree gchar *body = g_strconcat(quote, said[i], NULL);
+		LcInboundMessage *msg = lc_inbound_message_new(
+			"trustfake", OWNER, "Zach", "!room:x", NULL, body, 0);
+
+		lc_inbound_message_set_reply_context_length(msg, strlen(quote));
+		g_signal_emit_by_name(fx.channel, "message-received", msg);
+		lc_inbound_message_free(msg);
+		if (i == 1)
+			PUMP_UNTIL(fx.channel->sent->len == 1);
+		pump_for(100);
+		g_assert_cmpuint(fx.channel->sent->len, ==, i);
+	}
+	g_assert_nonnull(strstr(last_reply(&fx), "No active task to stop."));
+	g_assert_cmpuint(say(&fx, "!kill", FALSE), ==, 0);
+	g_assert_cmpuint(say_relayed(&fx, "!kill"), ==, 0);
+	{
+		LcInboundMessage *msg = lc_inbound_message_new(
+			"trustfake", OWNER, "Zach", "!room:x", NULL, "!kill", 0);
+
+		g_signal_emit_by_name(fx.channel, "message-received", msg);
+		lc_inbound_message_free(msg);
+	}
+	pump_for(100);
+	g_assert_cmpuint(fx.channel->sent->len, ==, 1);
+	g_assert_cmpuint(kill->runs, ==, 0);
+
+	g_assert_true(g_file_set_contents(go, "", -1, NULL));
+	PUMP_UNTIL(fx.channel->sent->len == 3);
+	pump_for(100);
+	g_assert_cmpuint(fx.channel->sent->len, ==, 3);
+	g_assert_cmpuint(kill->runs, ==, 1);
+	app_fx_clear(&fx);
+	g_unlink(go);
+}
+
 /*
  * The reply quote ends where the channel says (VENTURE #707), never at
  * the first "]\n\n" inside it: a stated length wins over the content,
@@ -1189,6 +1250,7 @@ main(int argc, char *argv[])
 	                test_reply_quote_command);
 	g_test_add_func("/sender-trust/reply-quote-command-hook",
 	                test_reply_quote_command_hook);
+	g_test_add_func("/sender-trust/stop-past-hooks", test_stop_past_hooks);
 	/* Last, and without fatal warnings: the turns these start have no AI
 	 * behind them, and one may fail after its test has ended. */
 	g_test_add_func("/sender-trust/override-filter-removed",
