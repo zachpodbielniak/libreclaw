@@ -2970,8 +2970,12 @@ test_voice_app_stop_without_rules(void)
 	PUMP_UNTIL(g_atomic_int_get(&ears_busy) == 4);
 	pump_for(100);
 	g_assert_cmpint(g_atomic_int_get(&ears), ==, 4);
-	fx_stop(&fx);
+	/* At the stop, not only when the last reference to the app goes */
+	lc_app_stop_embedded(fx.app);
 	PUMP_UNTIL(g_atomic_int_get(&ears_busy) == 0);
+	pump_for(100);
+	g_assert_cmpint(g_atomic_int_get(&ears), ==, 4);
+	fx_stop(&fx);
 	pump_for(100);
 	g_assert_cmpint(g_atomic_int_get(&ears), ==, 4);
 	assert_turns(&fx, "");
