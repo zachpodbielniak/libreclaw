@@ -327,9 +327,56 @@ sink_connect_async(
 	g_task_return_boolean(task, TRUE);
 }
 
+static GString *streamed;    /* what it was shown of turns, when not NULL */
+
+static void
+sink_send_delta(
+	LcChannel          *channel,
+	const gchar        *room_id,
+	const gchar        *message_id,
+	const LcReplyDelta *delta
+){
+	(void)channel;
+	(void)room_id;
+	(void)message_id;
+	if (streamed != NULL)
+		g_string_append_printf(streamed, "[delta:%s]",
+			lc_reply_delta_get_text(delta) != NULL
+				? lc_reply_delta_get_text(delta) : "");
+}
+
+static void
+sink_send_step(
+	LcChannel        *channel,
+	const gchar      *room_id,
+	const LcTurnStep *step
+){
+	LcTurnStep *shown = (LcTurnStep *)step;
+	const gchar *text = lc_turn_step_get_text(shown);
+	const gchar *tool = lc_turn_step_get_tool_name(shown);
+	const gchar *detail = lc_turn_step_get_detail(shown);
+
+	(void)channel;
+	(void)room_id;
+	if (streamed != NULL)
+		g_string_append_printf(streamed, "[step:%s:%s:%s]",
+			tool != NULL ? tool : "", text != NULL ? text : "",
+			detail != NULL ? detail : "");
+}
+
+static LcChannelCapability
+sink_get_capabilities(LcChannel *channel)
+{
+	(void)channel;
+	return streamed != NULL ? LC_CHANNEL_CAPABILITY_STEPS : 0;
+}
+
 static void
 test_sink_iface_init(LcChannelInterface *iface)
 {
+	iface->get_capabilities    = sink_get_capabilities;
+	iface->send_reply_delta    = sink_send_delta;
+	iface->send_step           = sink_send_step;
 	iface->get_id              = sink_get_id;
 	iface->get_display_name    = sink_get_id;
 	iface->is_connected        = sink_is_connected;
@@ -938,6 +985,91 @@ test_each_pod_its_event(void)
 	fx_clear(&fx);
 }
 
+/*
+ * What the model writes is not shown as it writes it while a rule is on the
+ * reply: of a turn that began with one, and from the moment there is one.
+ * That it uses a tool, and which, still is.
+ */
+static void
+test_streamed_text(gconstpointer data)
+{
+	static const gchar on_reply[] =
+		"pod more = lc_event->new();\n"
+		"more->on_response => lc_event->block_message(\"no\");\n";
+	const gchar *what = data;
+	gboolean later = strcmp(what, "later") == 0;
+	gboolean rule = strcmp(what, "rule") == 0;
+	Fx fx = { 0 };
+	g_autofree gchar *path = NULL;
+	g_autofree gchar *script = NULL;
+	g_autofree gchar *go = NULL;
+	LcInboundMessage *msg;
+
+	streamed = g_string_new(NULL);
+	fx_init(&fx, NULL, "lc->on_message => park->note(\"x\");\n");
+	if (rule)
+		g_assert_true(pod_engine_parse_dsl(fx.engine, on_reply, NULL));
+	path = g_build_filename(fx.dir, "claude", NULL);
+	go = g_build_filename(fx.dir, "go", NULL);
+#define SAYS(text) \
+	"echo '{\"type\":\"stream_event\",\"event\":{\"type\":" \
+	"\"content_block_delta\",\"index\":0,\"delta\":{\"type\":" \
+	"\"text_delta\",\"text\":\"" text "\"}}}'\n" \
+	"echo '{\"type\":\"assistant\",\"message\":{\"id\":\"m1\",\"content\":[" \
+	"{\"type\":\"text\",\"text\":\"" text "\"}]}}'\n"
+#define USES(id) \
+	"echo '{\"type\":\"assistant\",\"message\":{\"id\":\"m1\",\"content\":[" \
+	"{\"type\":\"tool_use\",\"id\":\"" id "\",\"name\":\"Bash\",\"input\":{" \
+	"\"command\":\"echo SECRET\"}}]}}'\n" \
+	"echo '{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[" \
+	"{\"type\":\"tool_result\",\"tool_use_id\":\"" id "\",\"content\":" \
+	"\"ok\"}]}}'\n"
+	script = g_strdup_printf("#!/bin/sh\ncat > /dev/null\n"
+		"echo '{\"type\":\"system\",\"subtype\":\"init\","
+		"\"session_id\":\"s-1\"}'\n"
+		SAYS("FIRST") USES("t1")
+		"while [ ! -e '%s' ]; do sleep 0.05; done\n"
+		SAYS("SECOND") USES("t2")
+		"echo '{\"type\":\"result\",\"subtype\":\"success\","
+		"\"is_error\":false,\"result\":\"THE END\",\"session_id\":"
+		"\"s-1\",\"usage\":{\"input_tokens\":1,"
+		"\"output_tokens\":1}}'\n", go);
+	g_assert_true(g_file_set_contents(path, script, -1, NULL));
+	g_assert_cmpint(g_chmod(path, 0700), ==, 0);
+
+	msg = lc_inbound_message_new("sink", "someone", "Someone", "r", "th",
+	                             "w-a", 0);
+	lc_inbound_message_set_deltas(msg, TRUE);
+	g_signal_emit_by_name(fx.sink, "message-received", msg);
+	lc_inbound_message_free(msg);
+	PUMP_UNTIL(strstr(streamed->str, "[step:Bash:") != NULL);
+	g_test_message("%s", streamed->str);
+	g_assert_cmpint(strstr(streamed->str, "[delta:FIRST]") != NULL, ==,
+	                !rule);
+	g_assert_cmpint(strstr(streamed->str, ":FIRST:") != NULL, ==, !rule);
+	g_assert_cmpint(strstr(streamed->str, "SECRET") != NULL, ==, !rule);
+
+	if (later)
+		g_assert_true(pod_engine_parse_dsl(fx.engine, on_reply, NULL));
+	if (rule)
+		g_assert_true(pod_engine_remove_pod(fx.engine, "more"));
+	g_string_truncate(streamed, 0);
+	g_assert_true(g_file_set_contents(go, "", -1, NULL));
+	PUMP_UNTIL(!fx.sink->typing &&
+	           (later || count_sent(&fx, "SECOND") == 1));
+	g_test_message("%s", streamed->str);
+	g_assert_nonnull(strstr(streamed->str, "[step:Bash:"));
+	g_assert_cmpint(strstr(streamed->str, "SECOND") != NULL, ==,
+	                !rule && !later);
+	g_assert_cmpint(strstr(streamed->str, "SECRET") != NULL, ==,
+	                !rule && !later);
+	/* The reply is for the rules there are when it is done. */
+	g_assert_cmpuint(count_sent(&fx, "SECOND"), ==, later ? 0 : 1);
+	fx_clear(&fx);
+	g_string_free(streamed, TRUE);
+	streamed = NULL;
+}
+
 /* The rules see who wrote it and where, and every field is there. */
 static void
 test_fields(void)
@@ -1081,6 +1213,57 @@ test_loop_in_the_engine(gconstpointer data)
 		}
 	}
 	g_assert_cmpuint(deepest, ==, 1);
+	fx_clear(&fx);
+}
+
+static guint blocked_lines;    /* that a message was blocked */
+static guint reasons_shown;    /* above debug */
+
+static void
+count_blocked(
+	const gchar    *domain,
+	GLogLevelFlags  level,
+	const gchar    *message,
+	gpointer        user_data
+){
+	(void)domain;
+	(void)user_data;
+	if (!g_str_has_prefix(message, "Podomation"))
+		return;
+	blocked_lines += strstr(message, "blocked an inbound") != NULL;
+	reasons_shown += (level & G_LOG_LEVEL_DEBUG) == 0 &&
+	                 strstr(message, "w-private") != NULL;
+}
+
+/*
+ * One that was blocked and is dropped while a later rule is underneath is
+ * decided once.  The reason may be the message's text, and is not in the
+ * log but for debugging.
+ */
+static void
+test_blocked_once(void)
+{
+	Fx fx = { 0 };
+	More more = { &fx, TRUE };
+	guint handler;
+
+	fx_init(&fx, NULL,
+	        "lc->on_message where event->body =~ \"private\"\n"
+	        "    => lc_event->block_message(\"{event->body}\");\n"
+	        "lc->on_message where event->body =~ \"private\"\n"
+	        "    => park->nest();\n");
+	blocked_lines = 0;
+	reasons_shown = 0;
+	handler = g_log_set_handler("LibreClaw",
+		G_LOG_LEVEL_INFO | G_LOG_LEVEL_DEBUG, count_blocked, NULL);
+	g_timeout_add(50, on_more, &more);
+	g_timeout_add(200, on_time, &nest_go);
+	say(&fx, "r", "w-private");
+	PUMP_UNTIL(count_sent(&fx, "Stopped.") == 1);
+	pump_for(100);
+	g_log_remove_handler("LibreClaw", handler);
+	g_assert_cmpuint(blocked_lines, ==, 1);
+	g_assert_cmpuint(reasons_shown, ==, 0);
 	fx_clear(&fx);
 }
 
@@ -2269,6 +2452,12 @@ main(int argc, char *argv[])
 	g_test_add_func("/pod-hold/reply/audio", test_audio);
 	g_test_add_func("/pod-hold/each-pod-its-event",
 	                test_each_pod_its_event);
+	g_test_add_data_func("/pod-hold/streamed/no-rule", "none",
+	                     test_streamed_text);
+	g_test_add_data_func("/pod-hold/streamed/rule", "rule",
+	                     test_streamed_text);
+	g_test_add_data_func("/pod-hold/streamed/rule-comes-later", "later",
+	                     test_streamed_text);
 	g_test_add_func("/pod-hold/fields", test_fields);
 	g_test_add_data_func("/pod-hold/app-stop/block", GINT_TO_POINTER(FALSE),
 	                     test_app_stop);
@@ -2278,6 +2467,8 @@ main(int argc, char *argv[])
 	                     GINT_TO_POINTER(FALSE), test_loop_in_the_engine);
 	g_test_add_data_func("/pod-hold/loop-in-the-engine/stop",
 	                     GINT_TO_POINTER(TRUE), test_loop_in_the_engine);
+	g_test_add_func("/pod-hold/loop-in-the-engine/blocked-once",
+	                test_blocked_once);
 	g_test_add_func("/pod-hold/host/rule-after-the-app",
 	                test_host_rule_after_the_app);
 	g_test_add_func("/pod-hold/host/reload", test_host_reload);

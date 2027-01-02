@@ -199,7 +199,7 @@ A modified inbound message keeps the sender's trust, attachments and session fie
 
 *A message waits for its rules* (since 0.54.0). Before, a rule that waited for an answer, or ran while the engine was busy with another, gave its verdict after the message had gone through. What holds now is in [[#message-rules][Messages that wait for their rules]].
 
-Only the reply as a whole is filtered. Text a channel has already streamed while the turn ran is not taken back, and command answers, cron output and error notices do not pass through =on_response=. What else no rule sees is in [[#unseen][What no rule sees]].
+Only the reply as a whole is filtered. While a rule may be on =on_response=, what the model writes is not shown before that (since 0.54.0; before, clawtilla had it as it was written): no reply deltas, so a voice call hears the answer when it is done, and of a turn's steps only which tool was used and whether it failed. That holds for a turn that began with such a rule, and from the moment there is one. What else no rule sees is in [[#unseen][What no rule sees]].
 
 Other limits:
 

@@ -505,6 +505,8 @@ In-process this is =LcSession::reply-delta= with an =LcReplyDelta=, asked for wi
 
 A =chat.step= is sent for a tool that starts and for one that failed, not for one that worked. A failed one carries =failed=, the name of the tool, and in =text= what the tool said, on one line and cut at 160 characters. clawtilla tells one failure from another by it. A failure without words has no =text=.
 
+While a podomation rule may be on =on_response= (since 0.54.0) no =chat.delta= is sent, and a =chat.step= only for a tool, with its name and =failed= and without =detail= and =text=, and for the two markers of background work. The reply itself comes when its rules have let it through. See [[file:podomation.org#message-rules][Messages that wait for their rules]].
+
 *** Ending one room's turn: =chat.cancel= / =chat.cancelled= (the clawtilla channel, since 0.49.0)
 Ends one turn and leaves the agent's others alone. (=!stop= ends the turn of the session it is said in, which under =routing_mode: agent= is every room's.)
 

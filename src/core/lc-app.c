@@ -2011,6 +2011,9 @@ typedef struct {
 
 #define TURN_TYPING_KEY "lc-app-turn-typing"
 
+/* On a session: its turn began while a rule was on the reply. */
+#define TURN_HELD_KEY "lc-app-turn-text-held"
+
 /*
  * Tells every clawtilla link of @msg, which came in on another channel:
  * that its turn began when @running, or that it waits for one.  With no
@@ -2279,6 +2282,7 @@ static void on_session_reply_part(LcSession *session, const gchar *text,
                                   const gchar *target_user, guint turn_id,
                                   guint run, guint index, gpointer user_data);
 static gboolean app_reply_filter_active(LcApp *self);
+static gboolean app_has_reply_rules(LcApp *self);
 
 static void
 on_session_turn_started(
@@ -2289,6 +2293,9 @@ on_session_turn_started(
     LcApp      *self = (LcApp *)user_data;
     LcChannel  *channel;
     TurnTyping *tt;
+
+    g_object_set_data(G_OBJECT(session), TURN_HELD_KEY,
+                      GINT_TO_POINTER(app_has_reply_rules(self)));
 
     /*
      * A filter that would run on this turn is decided here, when the
@@ -3061,6 +3068,58 @@ on_clawtilla_verify(
 /* Turn steps                                                          */
 /* ------------------------------------------------------------------ */
 
+static gboolean
+app_has_reply_rules(LcApp *self)
+{
+    return self->podomation != NULL &&
+           lc_podomation_filter_needed(self->podomation,
+                                       LC_POD_FILTER_OUTBOUND);
+}
+
+/*
+ * Whether what the model writes in this turn stays here until the reply has
+ * been through its podomation rules: what a channel was shown as it was
+ * written is not taken back when a rule blocks the reply (#1144).  As for
+ * live parts it is so for a turn that began with such a rule, also when that
+ * goes, and from the moment there is one.
+ */
+static gboolean
+turn_text_is_held(LcApp *self, LcSession *session)
+{
+    return g_object_get_data(G_OBJECT(session), TURN_HELD_KEY) != NULL ||
+           app_has_reply_rules(self);
+}
+
+/*
+ * What of @step is not the model's words: that it used a tool, and which;
+ * that the backend went on, or gave up on its background work.  The tool's
+ * command line is the model's as well.
+ *
+ * Returns: (transfer full) (nullable): a step, or %NULL when nothing is left
+ */
+static LcTurnStep *
+step_without_text(LcTurnStep *step)
+{
+    const gchar *detail = lc_turn_step_get_detail(step);
+
+    switch (lc_turn_step_get_kind(step)) {
+    case LC_TURN_STEP_TOOL:
+        return lc_turn_step_new(LC_TURN_STEP_TOOL, NULL,
+                                lc_turn_step_get_tool_name(step), NULL,
+                                lc_turn_step_get_failed(step));
+    case LC_TURN_STEP_STATUS:
+        if (g_strcmp0(detail, LC_TURN_STEP_DETAIL_TURN_CONTINUED) == 0 ||
+            g_strcmp0(detail, LC_TURN_STEP_DETAIL_BACKGROUND_ABANDONED) == 0)
+            return lc_turn_step_new(LC_TURN_STEP_STATUS, NULL, NULL, detail,
+                                    FALSE);
+        return NULL;
+    case LC_TURN_STEP_TEXT:
+    case LC_TURN_STEP_THINKING:
+        break;
+    }
+    return NULL;
+}
+
 /*
  * One step of a running turn, on its way to the channel.
  *
@@ -3085,9 +3144,17 @@ on_session_turn_step(
     LcApp      *self = (LcApp *)user_data;
     TurnTyping *tt;
     LcChannel  *channel;
+    g_autoptr(LcTurnStep) bare = NULL;
 
     if (step == NULL || self == NULL || self->channel_manager == NULL)
         return;
+
+    if (turn_text_is_held(self, session)) {
+        bare = step_without_text(step);
+        if (bare == NULL)
+            return;
+        step = bare;
+    }
 
     tt = (TurnTyping *)g_object_get_data(G_OBJECT(session), TURN_TYPING_KEY);
 
@@ -3115,6 +3182,10 @@ on_session_reply_delta(
     LcChannel  *channel;
 
     if (tt == NULL || tt->room_id == NULL || self->channel_manager == NULL)
+        return;
+
+    /* The reply itself still comes, once its rules have let it through. */
+    if (turn_text_is_held(self, session))
         return;
 
     channel = lc_channel_manager_get_channel(self->channel_manager,
