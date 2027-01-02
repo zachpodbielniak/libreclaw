@@ -2440,6 +2440,165 @@ test_places_of_both(gconstpointer data)
 	fx_clear(&fx);
 }
 
+/*
+ * Twenty sessions of somebody's have sent what they can.  A stranger gets in
+ * and keeps the order of theirs: it is the last of whoever has the most that
+ * goes.
+ */
+static void
+test_flood_lets_strangers_in(void)
+{
+	Fx fx = { 0 };
+	g_autoptr(PodEngine) engine = pod_engine_new();
+	g_autoptr(LcPodomation) pod = NULL;
+	LcPodFilter *request = NULL;
+	Told *foe = g_new0(Told, 20 * 40);
+	Told stranger[3];
+	guint left[20] = { 0 };
+	guint kept;
+	guint i;
+	guint k;
+
+	fx_init(&fx, NULL, "");
+	pod = own_pod(&fx, engine, WAITS);
+	for (i = 0; i < 20; i++) {
+		g_autofree gchar *name = g_strdup_printf("foe%u", i);
+
+		for (k = 0; k < 40; k++)
+			(void)begin(pod, name, "hold-foe", &request,
+			            &foe[i * 40 + k]);
+	}
+	for (k = 0; k < G_N_ELEMENTS(stranger); k++)
+		g_assert_false(begin(pod, "stranger", "hold", &request,
+		                     &stranger[k]));
+	while (g_main_context_iteration(NULL, FALSE))
+		;
+
+	/* 40 that are asked about, and 192 that wait to be, three of them the
+	 * stranger's; of each session the first it sent, without a gap. */
+	for (i = 0, kept = 0; i < 20; i++) {
+		gboolean gone = FALSE;
+
+		for (k = 0; k < 40; k++) {
+			const Told *one = &foe[i * 40 + k];
+
+			g_assert_true(one->told || !gone);
+			gone = gone || one->told;
+			left[i] += !one->told;
+			if (one->told)
+				g_assert_cmpint(one->verdict, ==,
+				                LC_POD_FILTER_UNDECIDED);
+		}
+		kept += left[i];
+		g_assert_cmpuint(left[i], >, 0);
+		g_assert_cmpuint(left[i], <=, 35);
+	}
+	g_assert_cmpuint(kept, ==, 40 + 192 - 3);
+	for (k = 0; k < G_N_ELEMENTS(stranger); k++)
+		g_assert_false(stranger[k].told);
+
+	lc_podomation_stop(pod);
+	while (g_main_context_iteration(NULL, FALSE))
+		;
+	g_clear_object(&pod);
+	pod_engine_stop(engine);
+	fx_clear(&fx);
+	g_free(foe);
+}
+
+/*
+ * As many sessions as there are places, with one message each: one more is
+ * refused if its rules would wait, and filtered as ever if they end by
+ * themselves, unless one of its session came before it.
+ */
+static void
+test_flood_ceiling(void)
+{
+	Fx fx = { 0 };
+	g_autoptr(PodEngine) engine = pod_engine_new();
+	g_autoptr(LcPodomation) pod = NULL;
+	LcPodFilter *request = NULL;
+	Told told[40 + 192];
+	Told one;
+	guint i;
+
+	fx_init(&fx, NULL, "");
+	pod = own_pod(&fx, engine, WAITS);
+	for (i = 0; i < G_N_ELEMENTS(told); i++) {
+		g_autofree gchar *name = g_strdup_printf("s%u", i);
+
+		g_assert_false(begin(pod, name, "hold", &request, &told[i]));
+	}
+	g_assert_cmpuint(parked->len, ==, 40);
+	for (i = 0; i < 100; i++) {
+		g_autofree gchar *name = g_strdup_printf("late%u", i);
+
+		g_assert_true(begin(pod, name, "hold", &request, &one));
+		g_assert_cmpint(one.verdict, ==, LC_POD_FILTER_UNDECIDED);
+		assert_quick_rules_work(pod, name);
+	}
+	g_assert_true(begin(pod, "s231", "hello", &request, &one));
+	g_assert_cmpint(one.verdict, ==, LC_POD_FILTER_UNDECIDED);
+	g_ptr_array_set_size(parked, 40);
+	while (g_main_context_iteration(NULL, FALSE))
+		;
+	for (i = 0; i < G_N_ELEMENTS(told); i++)
+		g_assert_false(told[i].told);
+
+	lc_podomation_stop(pod);
+	while (g_main_context_iteration(NULL, FALSE))
+		;
+	g_clear_object(&pod);
+	pod_engine_stop(engine);
+	fx_clear(&fx);
+}
+
+/*
+ * As above, where the engine waits for some handlers itself and one of those
+ * was too slow: nobody is asked past the ones that wait, since the whole
+ * agent would wait for the answer.
+ */
+static void
+test_flood_inside(void)
+{
+	Fx fx = { 0 };
+	g_autoptr(PodEngine) engine = pod_engine_new();
+	g_autoptr(LcPodomation) pod = NULL;
+	LcPodFilter *request = NULL;
+	Told *told = g_new0(Told, 40 + 192);
+	Told one;
+	guint i;
+
+	fx_init(&fx, NULL, "");
+	pod = own_pod(&fx, engine, WAITS
+	              "lc->on_message where event->body == \"inside\"\n"
+	              "    => park->nest();\n");
+	lc_podomation_set_filter_times(pod, 50, 10 * G_USEC_PER_SEC);
+	g_timeout_add(100, on_time, &nest_go);
+	(void)begin(pod, "a", "inside", &request, &one);
+	PUMP_UNTIL(one.told);
+	g_assert_cmpint(one.verdict, ==, LC_POD_FILTER_UNDECIDED);
+
+	lc_podomation_set_filter_times(pod, 20 * 1000, 10 * G_USEC_PER_SEC);
+	for (i = 0; i < 40 + 192; i++) {
+		g_autofree gchar *name = g_strdup_printf("s%u", i);
+
+		g_assert_false(begin(pod, name, "hold", &request, &told[i]));
+	}
+	deepest = 0;
+	g_assert_true(begin(pod, "c", "inside", &request, &one));
+	g_assert_cmpint(one.verdict, ==, LC_POD_FILTER_UNDECIDED);
+	g_assert_cmpuint(deepest, ==, 0);
+
+	lc_podomation_stop(pod);
+	while (g_main_context_iteration(NULL, FALSE))
+		;
+	g_clear_object(&pod);
+	pod_engine_stop(engine);
+	fx_clear(&fx);
+	g_free(told);
+}
+
 /* Cancelled: nobody is told, and an answer that comes then does nothing. */
 static void
 test_cancel(void)
@@ -3950,6 +4109,10 @@ main(int argc, char *argv[])
 	                     GINT_TO_POINTER(TRUE), test_places_of_both);
 	g_test_add_data_func("/pod-hold/places/both/messages-first",
 	                     GINT_TO_POINTER(FALSE), test_places_of_both);
+	g_test_add_func("/pod-hold/flood/strangers",
+	                test_flood_lets_strangers_in);
+	g_test_add_func("/pod-hold/flood/ceiling", test_flood_ceiling);
+	g_test_add_func("/pod-hold/flood/inside", test_flood_inside);
 	g_test_add_func("/pod-hold/dead-rule/session", test_slow_session);
 	g_test_add_func("/pod-hold/dead-rule/all", test_dead_rule);
 	g_test_add_func("/pod-hold/dead-rule/late-start",

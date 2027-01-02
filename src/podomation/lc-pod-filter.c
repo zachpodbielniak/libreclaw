@@ -34,10 +34,12 @@ static const guint session_places[] = { 3, 1 };
 static const guint kind_places[]    = { 40, 24 };
 #define PLACES_ALL      (48)
 
-/* Messages that wait for a place, of one session and of all.  A reply is
- * never refused: there is one for each turn, and it is an answer already. */
+/* Messages that wait for a place, of one session and of all: see
+ * request_may_wait().  A reply is never refused: there is one for each turn,
+ * and it is an answer already. */
 #define WAITING_SESSION (32)
 #define WAITING_ALL     (192)
+#define TOO_MANY        "too many wait for their rules already"
 
 /* Deadlines in a row before the next one is not waited for, how long that
  * stays so, and from how many sessions they come before that is so for all
@@ -709,12 +711,13 @@ request_ask(
 
 /*
  * Runs the rules for @self, which is on no list.  When this returns it has
- * ended, or it is waiting for an answer.
+ * ended, or it is waiting for an answer; with @no_wait, which says why it
+ * cannot do that, it has ended.
  */
 static void
 request_start(
 	LcPodFilter *self,
-	gboolean     can_wait
+	const gchar *no_wait
 ){
 	LcPodFilters *set = self->set;
 	g_autoptr(GPtrArray) sources = NULL;
@@ -731,7 +734,7 @@ request_start(
 	 * Where handlers are waited for inside the engine nothing can be given
 	 * up at once, so while the breaker is open it is not asked at all.
 	 */
-	if (can_wait && set->blind && !breaker_admits(self)) {
+	if (no_wait == NULL && set->blind && !breaker_admits(self)) {
 		request_give_up(self, "its rules have not finished in time "
 		                "lately");
 		request_unref(self);
@@ -748,9 +751,8 @@ request_start(
 
 	if (self->left == 0 || self->given_up) {
 		request_end(self);
-	} else if (!can_wait) {
-		request_give_up(self, "a rule waits for an answer, and this "
-		                "message cannot wait");
+	} else if (no_wait != NULL) {
+		request_give_up(self, no_wait);
 	} else {
 		self->waited = TRUE;
 		if (!breaker_admits(self))
@@ -817,24 +819,69 @@ request_may_start(LcPodFilter *self)
 	       taken + self->n_sources <= session_places[self->kind];
 }
 
-/* Whether another message of @self's session may wait for a place. */
+/* Whether a message of @self's session waits for a place already. */
+static gboolean
+session_waits(const LcPodFilter *self)
+{
+	GList *l;
+
+	for (l = self->set->waiting.head; l != NULL; l = l->next)
+		if (same_queue(l->data, self))
+			return TRUE;
+	return FALSE;
+}
+
+/*
+ * Whether @self may wait for a place.  When there is no room for more, the
+ * session with the most in it gives up its last one for a session that will
+ * still have fewer: so one that has none gets in, and nobody is kept out by
+ * what a few others have sent.  Where each has one it is full for everybody
+ * else.
+ */
 static gboolean
 request_may_wait(LcPodFilter *self)
 {
-	guint own = 0;
+	g_autoptr(GHashTable) counts = NULL;
+	guint own;
 	guint all = 0;
+	guint most = 0;
 	GList *l;
 
 	if (self->kind == LC_POD_FILTER_OUTBOUND)
 		return TRUE;
 
+	counts = g_hash_table_new(g_str_hash, g_str_equal);
 	for (l = self->set->waiting.head; l != NULL; l = l->next) {
 		const LcPodFilter *other = l->data;
+		guint n;
 
-		all += other->kind == self->kind;
-		own += same_queue(other, self);
+		if (other->kind != self->kind)
+			continue;
+		n = 1 + GPOINTER_TO_UINT(g_hash_table_lookup(counts,
+		                                             other->session));
+		g_hash_table_insert(counts, other->session, GUINT_TO_POINTER(n));
+		most = MAX(most, n);
+		all++;
 	}
-	return own < WAITING_SESSION && all < WAITING_ALL;
+	own = GPOINTER_TO_UINT(g_hash_table_lookup(counts, self->session));
+	if (own >= WAITING_SESSION)
+		return FALSE;
+	if (all < WAITING_ALL)
+		return TRUE;
+	if (most <= own + 1)
+		return FALSE;
+
+	for (l = self->set->waiting.tail; l != NULL; l = l->prev) {
+		LcPodFilter *last = l->data;
+
+		if (last->kind == self->kind &&
+		    GPOINTER_TO_UINT(g_hash_table_lookup(counts,
+		                                         last->session)) == most) {
+			request_give_up(last, TOO_MANY);
+			break;
+		}
+	}
+	return TRUE;
 }
 
 /* ── From the main context ───────────────────────────────────────── */
@@ -882,7 +929,7 @@ on_pump(gpointer user_data)
 		if (l != NULL) {
 			request = l->data;
 			g_queue_delete_link(&self->waiting, l);
-			request_start(request, TRUE);
+			request_start(request, NULL);
 			request_unref(request);
 			filters_schedule(self);
 		}
@@ -1074,19 +1121,27 @@ lc_pod_filters_begin(
 		if (self->stopped || self->on_stack > 0)
 			one->worst = POD_FILTER_SKIPPED;
 		else
-			request_start(one, FALSE);
+			request_start(one, "a rule waits for an answer, and this "
+			              "message cannot wait");
 	} else if (self->stopped) {
 		one->why = "the rules were stopped";
 		one->worst = POD_FILTER_SKIPPED;
 	} else if (!request_may_start(one) && !request_may_wait(one)) {
-		one->why = "too many wait for their rules already";
-		one->worst = POD_FILTER_SKIPPED;
+		/* The engine has places beside ours, and rules that end at once
+		 * give theirs back at once.  Not before one that came earlier,
+		 * and not where the whole agent would wait for them. */
+		if (self->on_stack == 0 && !self->blind && !session_waits(one)) {
+			request_start(one, TOO_MANY);
+		} else {
+			one->why = TOO_MANY;
+			one->worst = POD_FILTER_SKIPPED;
+		}
 	} else {
 		*request = one;
 		request_arm(one);
 		one->at_once = request_may_start(one);
 		if (one->at_once)
-			request_start(one, TRUE);
+			request_start(one, NULL);
 		else
 			g_queue_push_tail(&self->waiting, request_ref(one));
 
