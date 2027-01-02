@@ -2704,6 +2704,121 @@ test_dead_rule_is_forgotten(gconstpointer data)
 	fx_clear(&fx);
 }
 
+/* A message of @name that nobody answers in time, and that is waited for. */
+static void
+slow_one(LcPodomation *pod, const gchar *name)
+{
+	LcPodFilter *request = NULL;
+	Told told;
+	guint t;
+
+	g_assert_false(begin(pod, name, "hold", &request, &told));
+	for (t = 0; t < 31; t++)
+		second_passes(pod);
+	g_assert_true(told.told);
+	g_assert_cmpint(told.verdict, ==, LC_POD_FILTER_UNDECIDED);
+}
+
+/* A message of @name that is answered a second later. */
+static void
+quick_one(LcPodomation *pod, const gchar *name)
+{
+	LcPodFilter *request = NULL;
+	Told told;
+
+	g_ptr_array_set_size(parked, 0);
+	g_assert_false(begin(pod, name, "hold-new", &request, &told));
+	second_passes(pod);
+	answer("hold-new", TRUE);
+	second_passes(pod);
+	g_assert_true(told.told);
+	g_assert_cmpint(told.verdict, ==, LC_POD_FILTER_PASS);
+}
+
+/*
+ * Who had part in a pause for all has one of its own like anybody, and an
+ * answer ends that one: two of its messages are waited for again.
+ */
+static void
+test_blamed_has_its_own_pause(void)
+{
+	Fx fx = { 0 };
+	g_autoptr(PodEngine) engine = pod_engine_new();
+	g_autoptr(LcPodomation) pod = NULL;
+	LcPodFilter *request = NULL;
+	Told told[2];
+	guint i;
+
+	fx_init(&fx, NULL, "");
+	pod = own_pod(&fx, engine, WAITS);
+	lc_podomation_set_filter_times(pod, 30 * 1000, 60 * G_USEC_PER_SEC);
+	second_passes(pod);
+	slow_one(pod, "a");
+	slow_one(pod, "b");
+	slow_one(pod, "v");
+	g_assert_false(is_waited_for(pod, "x"));
+	lc_podomation_advance_filters(pod, 61 * G_USEC_PER_SEC);
+
+	/* Its second and its third: now it has a pause, and "x" has none */
+	slow_one(pod, "v");
+	slow_one(pod, "v");
+	g_assert_false(is_waited_for(pod, "v"));
+	g_assert_true(is_waited_for(pod, "x"));
+	lc_podomation_advance_filters(pod, 61 * G_USEC_PER_SEC);
+
+	quick_one(pod, "v");
+	for (i = 0; i < 2; i++)
+		g_assert_false(begin(pod, "v", "hold", &request, &told[i]));
+
+	lc_podomation_stop(pod);
+	while (g_main_context_iteration(NULL, FALSE))
+		;
+	g_clear_object(&pod);
+	pod_engine_stop(engine);
+	fx_clear(&fx);
+}
+
+/*
+ * Ten pauses run from the pause a session had part in, not from its own
+ * deadline, which may have been long before that.
+ */
+static void
+test_blame_runs_from_the_pause(void)
+{
+	Fx fx = { 0 };
+	g_autoptr(PodEngine) engine = pod_engine_new();
+	g_autoptr(LcPodomation) pod = NULL;
+
+	fx_init(&fx, NULL, "");
+	pod = own_pod(&fx, engine, WAITS);
+	lc_podomation_set_filter_times(pod, 30 * 1000, 60 * G_USEC_PER_SEC);
+	second_passes(pod);
+	slow_one(pod, "a");
+	lc_podomation_advance_filters(pod, 4 * G_TIME_SPAN_MINUTE);
+	slow_one(pod, "b");
+	lc_podomation_advance_filters(pod, 4 * G_TIME_SPAN_MINUTE);
+	slow_one(pod, "c");
+	g_assert_false(is_waited_for(pod, "x"));
+	lc_podomation_advance_filters(pod, 3 * G_TIME_SPAN_MINUTE);
+	quick_one(pod, "x");
+
+	/* More than ten minutes after its deadline, and less after the pause:
+	 * with two that are new it does not make three */
+	slow_one(pod, "a");
+	slow_one(pod, "d");
+	slow_one(pod, "e");
+	g_assert_true(is_waited_for(pod, "x"));
+	slow_one(pod, "f");
+	g_assert_false(is_waited_for(pod, "x"));
+
+	lc_podomation_stop(pod);
+	while (g_main_context_iteration(NULL, FALSE))
+		;
+	g_clear_object(&pod);
+	pod_engine_stop(engine);
+	fx_clear(&fx);
+}
+
 /*
  * Nobody answers any more, and twenty sessions write each ten seconds.  After
  * the first pause it is tried again and again, but one in four messages at
@@ -4851,6 +4966,10 @@ main(int argc, char *argv[])
 	g_test_add_data_func("/pod-hold/dead-rule/slow-trial/answered",
 	                     GINT_TO_POINTER(FOE_ANSWERED), test_slow_trial);
 	g_test_add_func("/pod-hold/dead-rule/goes-on", test_dead_rule_goes_on);
+	g_test_add_func("/pod-hold/dead-rule/blamed/own-pause",
+	                test_blamed_has_its_own_pause);
+	g_test_add_func("/pod-hold/dead-rule/blamed/from-the-pause",
+	                test_blame_runs_from_the_pause);
 	g_test_add_data_func("/pod-hold/dead-rule/forgotten/all",
 	                     GINT_TO_POINTER(FALSE),
 	                     test_dead_rule_is_forgotten);
