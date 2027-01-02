@@ -2138,9 +2138,8 @@ test_slow_session(void)
 
 /*
  * A far end that is gone, seen from three sessions: nobody is waited for.
- * After the pause one message is tried, rather one of a session that did not
- * bring it about.  One that did does not renew it; a fresh one's deadline
- * does, and an answer ends it.
+ * After the pause one message of each session is tried.  One deadline does
+ * not begin another pause, three in a row do, and an answer ends it.
  */
 static void
 test_dead_rule(void)
@@ -2180,29 +2179,27 @@ test_dead_rule(void)
 	g_assert_false(is_waited_for(pod, "never-seen"));
 	assert_quick_rules_work(pod, "v");
 
-	/* A fresh session's deadline: for one pause more */
-	pump_for(450);
-	one_deadline(pod, "v");
-	g_assert_false(is_waited_for(pod, "w"));
-
-	/* The first to come is one that brought it about; another is tried. */
+	/* One of each session at a time, and two at once count as one. */
 	pump_for(450);
 	g_assert_false(begin(pod, "a", "hold-a", &first, &told));
 	g_assert_false(begin(pod, "w", "hold-w", &second, &other));
-	g_assert_false(is_waited_for(pod, "x"));
+	g_assert_false(is_waited_for(pod, "a"));
+	g_assert_false(is_waited_for(pod, "w"));
+	g_assert_true(is_waited_for(pod, "x"));
 	PUMP_UNTIL(told.told && other.told);
 	g_ptr_array_set_size(parked, 0);
-	g_assert_false(is_waited_for(pod, "x"));
+	g_assert_true(is_waited_for(pod, "w"));
 
-	/* Only one that did comes, and its deadline is nobody else's. */
-	pump_for(450);
-	one_deadline(pod, "w");
-	g_assert_true(is_waited_for(pod, "x"));
-
-	/* And an answer ends it before its time. */
+	/* The third in a row begins another pause, if it is not of one that
+	 * had part in the first. */
+	one_deadline(pod, "v");
 	one_deadline(pod, "b");
 	one_deadline(pod, "c");
+	g_assert_true(is_waited_for(pod, "x"));
+	one_deadline(pod, "u");
 	g_assert_false(is_waited_for(pod, "x"));
+
+	/* And an answer ends it before its time. */
 	pump_for(450);
 	g_assert_false(begin(pod, "x", "hold", &first, &told));
 	answer("hold", TRUE);
@@ -2222,6 +2219,200 @@ test_dead_rule(void)
 	PUMP_UNTIL(told.told);
 	one_deadline(pod, "g");
 	g_assert_true(is_waited_for(pod, "z"));
+
+	lc_podomation_stop(pod);
+	g_clear_object(&pod);
+	pod_engine_stop(engine);
+	fx_clear(&fx);
+}
+
+/* Time goes on by hand from here, a second with each call, and everybody
+ * who is to be told is. */
+static void
+second_passes(LcPodomation *pod)
+{
+	lc_podomation_advance_filters(pod, G_USEC_PER_SEC);
+	while (g_main_context_iteration(NULL, FALSE))
+		;
+}
+
+/*
+ * @foe has a slow text on its way whenever it can, each from a conversation
+ * of its own, or else from one of three.  Strangers write every @every
+ * seconds, and their rules are answered a second later; or nobody writes,
+ * and it is only asked each second whether somebody would be waited for.
+ *
+ * Returns: the percentage, of the strangers or of the seconds
+ */
+static guint
+served_beside_foe(LcPodomation *pod, gboolean fresh, guint every)
+{
+	LcPodFilter *request = NULL;
+	Told *strangers = g_new0(Told, 1501);
+	Told foe = { 0 };
+	gboolean busy = FALSE;
+	guint sent_by_foe = 0;
+	guint good = 0;
+	guint all = 0;
+	guint i;
+	guint t;
+
+	/* Ten pauses of a minute, with what it took to bring each about */
+	for (t = 0; t < 1500; t++) {
+		if (!busy || foe.told) {
+			g_autofree gchar *name = g_strdup_printf(
+				"foe%u", fresh ? sent_by_foe : sent_by_foe % 3);
+
+			busy = !begin(pod, name, "hold-foe", &request, &foe);
+			sent_by_foe += busy;
+		}
+		if (every == 0) {
+			good += is_waited_for(pod, "stranger");
+			all++;
+		} else if (t % every == 0) {
+			g_autofree gchar *name = g_strdup_printf("new%u", t);
+
+			(void)begin(pod, name, "hold-new", &request,
+			            &strangers[all++]);
+		}
+		second_passes(pod);
+		if (waiting("hold-new") > 0) {
+			answer("hold-new", TRUE);
+			second_passes(pod);
+		}
+	}
+	while (busy && !foe.told)
+		second_passes(pod);
+	for (i = 0; every != 0 && i < all; i++) {
+		g_assert_true(strangers[i].told);
+		good += strangers[i].verdict == LC_POD_FILTER_PASS;
+	}
+	g_free(strangers);
+	g_ptr_array_set_size(parked, 0);
+	g_test_message("the foe's slow messages: %u; served: %u of %u",
+	               sent_by_foe, good, all);
+	return good * 100 / all;
+}
+
+/*
+ * One slow text after the other shuts nobody else out: not for nine tenths
+ * of the time where nobody has an answer, and for nothing once somebody has.
+ */
+static void
+test_slow_trial(gconstpointer data)
+{
+	gboolean fresh = GPOINTER_TO_INT(data);
+	Fx fx = { 0 };
+	guint i;
+	static const struct { guint every; guint least[2]; } cases[] = {
+		{ 0, { 95, 60 } }, { 20, { 100, 100 } }, { 80, { 100, 100 } }
+	};
+
+	fx_init(&fx, NULL, "");
+	for (i = 0; i < G_N_ELEMENTS(cases); i++) {
+		g_autoptr(PodEngine) engine = pod_engine_new();
+		g_autoptr(LcPodomation) pod = own_pod(&fx, engine, WAITS);
+
+		lc_podomation_set_filter_times(pod, 30 * 1000,
+		                               60 * G_USEC_PER_SEC);
+		g_assert_cmpuint(served_beside_foe(pod, fresh, cases[i].every),
+		                 >=, cases[i].least[fresh]);
+		lc_podomation_stop(pod);
+		g_clear_object(&pod);
+		pod_engine_stop(engine);
+		pump_for(20);
+	}
+	fx_clear(&fx);
+}
+
+/*
+ * Nobody answers any more, and twenty sessions write each ten seconds.  After
+ * the first pause it is tried again and again, but one in four messages at
+ * most waits out its deadline for that.
+ */
+static void
+test_dead_rule_goes_on(void)
+{
+	Fx fx = { 0 };
+	g_autoptr(PodEngine) engine = pod_engine_new();
+	g_autoptr(LcPodomation) pod = NULL;
+	Told *told = g_new0(Told, 20 * 120);
+	guint waited = 0;
+	guint n = 0;
+	guint t;
+	guint i;
+
+	fx_init(&fx, NULL, "");
+	pod = own_pod(&fx, engine, WAITS);
+	lc_podomation_set_filter_times(pod, 30 * 1000, 60 * G_USEC_PER_SEC);
+	for (t = 0; t < 1200; t++) {
+		for (i = 0; t % 10 == 0 && i < 20; i++) {
+			LcPodFilter *request = NULL;
+			g_autofree gchar *name = g_strdup_printf("s%u", i);
+
+			waited += !begin(pod, name, "hold", &request, &told[n++]);
+		}
+		second_passes(pod);
+	}
+	for (t = 0; t < 31; t++)
+		second_passes(pod);
+	for (i = 0; i < n; i++) {
+		g_assert_true(told[i].told);
+		g_assert_cmpint(told[i].verdict, ==, LC_POD_FILTER_UNDECIDED);
+	}
+	g_test_message("waited for: %u of %u", waited, n);
+	g_assert_cmpuint(waited, >, 20 * 3);
+	g_assert_cmpuint(waited, <, n / 4);
+
+	lc_podomation_stop(pod);
+	g_clear_object(&pod);
+	pod_engine_stop(engine);
+	fx_clear(&fx);
+	g_free(told);
+}
+
+/*
+ * Where the engine itself waits for a handler, each that is tried holds the
+ * whole agent: one deadline of a session that has not counted yet is enough
+ * for the next pause, and one that has does not begin it.
+ */
+static void
+test_dead_rule_inside(void)
+{
+	static const gchar *const rooms[] = { "a", "b", "c", "d", "a" };
+	Fx fx = { 0 };
+	g_autoptr(PodEngine) engine = pod_engine_new();
+	g_autoptr(LcPodomation) pod = NULL;
+	LcPodFilter *request = NULL;
+	Told told;
+	guint i;
+
+	fx_init(&fx, NULL, "");
+	pod = own_pod(&fx, engine, "lc->on_message => park->nest();\n");
+	lc_podomation_set_filter_times(pod, 50, 300 * 1000);
+	for (i = 0; i < G_N_ELEMENTS(rooms); i++) {
+		if (i >= 3)
+			pump_for(320);
+		nest_go = FALSE;
+		g_timeout_add(100, on_time, &nest_go);
+		(void)begin(pod, rooms[i], "hold", &request, &told);
+		PUMP_UNTIL(told.told);
+		g_assert_cmpint(told.verdict, ==, LC_POD_FILTER_UNDECIDED);
+		g_assert_true(nest_go);
+
+		/* Whether the next one is asked about at all */
+		if (i < 2)
+			continue;
+		nest_go = TRUE;
+		deepest = 0;
+		if (i == 4)
+			break;
+		g_assert_true(begin(pod, "x", "hold", &request, &told));
+		g_assert_cmpuint(deepest, ==, 0);
+	}
+	g_assert_true(begin(pod, "x", "hold", &request, &told));
+	g_assert_cmpuint(deepest, ==, 1);
+	g_assert_cmpint(told.verdict, ==, LC_POD_FILTER_PASS);
 
 	lc_podomation_stop(pod);
 	g_clear_object(&pod);
@@ -4115,6 +4306,12 @@ main(int argc, char *argv[])
 	g_test_add_func("/pod-hold/flood/inside", test_flood_inside);
 	g_test_add_func("/pod-hold/dead-rule/session", test_slow_session);
 	g_test_add_func("/pod-hold/dead-rule/all", test_dead_rule);
+	g_test_add_data_func("/pod-hold/dead-rule/slow-trial/one-each",
+	                     GINT_TO_POINTER(TRUE), test_slow_trial);
+	g_test_add_data_func("/pod-hold/dead-rule/slow-trial/three",
+	                     GINT_TO_POINTER(FALSE), test_slow_trial);
+	g_test_add_func("/pod-hold/dead-rule/goes-on", test_dead_rule_goes_on);
+	g_test_add_func("/pod-hold/dead-rule/inside", test_dead_rule_inside);
 	g_test_add_func("/pod-hold/dead-rule/late-start",
 	                test_late_start_is_no_deadline);
 	g_test_add_func("/pod-hold/dead-rule/busy-room",

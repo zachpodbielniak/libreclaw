@@ -55,7 +55,10 @@ typedef struct {
 	guint        strikes;
 	gint64       struck_at;   /* when the last one passed */
 	gint64       open_until;  /* nobody is waited for till then */
-	LcPodFilter *trial;       /* the one that is waited for after that */
+	LcPodFilter *trial;       /* of a session: the one that is waited for
+	                           * after that */
+	gboolean     blamed;      /* of a session: it had part in a pause for
+	                           * all */
 } Breaker;
 
 struct _LcPodFilters {
@@ -76,7 +79,7 @@ struct _LcPodFilters {
 	/* See "The deadline and the breaker", for messages and for replies */
 	GHashTable   *sessions[2];  /* session -> Breaker */
 	Breaker       all[2];
-	gboolean      all_open[2];
+	gboolean      all_open[2];  /* until somebody has an answer */
 	GHashTable   *causes[2];    /* sessions @all has counted one of */
 	gint64        pause_us;
 	gboolean      blind;        /* a deadline passed inside the engine */
@@ -408,7 +411,17 @@ request_give_up(
  * theirs.  So deadlines are counted for each session, and for all of them
  * only when they came from several: three in a row, each of which began
  * after the one before it was over, with no answer in between.  Nobody is
- * waited for then until the pause is over, and after that one message is.
+ * waited for then until the pause is over.
+ *
+ * After a session's own pause one message of it is tried.  After that of all
+ * one of each session is, so that whoever has a slow one first does not have
+ * the only trial.  An answer to any of them ends it.  Another pause takes
+ * what the first did, three in a row from several sessions: if one were
+ * enough, one slow message a minute and a half would keep everybody out.
+ * Only where a handler is waited for inside the engine it is enough, since
+ * each holds the whole agent.  A session that had part in one pause does not
+ * count for another, until it has had an answer: three rooms of somebody's
+ * are not to bring it about again and again.  They have pauses of their own.
  *
  * Messages and replies are counted apart: they have other rules.
  */
@@ -470,9 +483,10 @@ breaker_deadline(LcPodFilter *self)
 	Breaker *all = &set->all[self->kind];
 	GHashTable *causes = set->causes[self->kind];
 	gint64 now = filters_now(set);
-	gboolean first_of_all = !g_hash_table_contains(causes, self->session);
+	gboolean inside = set->blind || self->dispatching;
 	Breaker *own;
 	GHashTableIter iter;
+	gpointer name;
 	gpointer value;
 
 	g_hash_table_iter_init(&iter, set->sessions[self->kind]);
@@ -496,31 +510,41 @@ breaker_deadline(LcPodFilter *self)
 	if (own->strikes >= DEADLINES_MAX)
 		own->open_until = now + set->pause_us;
 
-	if (all->trial != self && !set->all_open[self->kind] &&
-	    breaker_is_old(set, all, now))
-		breaker_close_all(set, self->kind);
-
-	if (all->trial == self && !first_of_all) {
-		/* One that brought the pause about does not renew it: it would
-		 * keep the agent from everybody with a message a minute. */
+	if (breaker_is_old(set, all, now)) {
 		set->all_open[self->kind] = FALSE;
 		breaker_close_all(set, self->kind);
 	}
+	if (own->blamed)
+		return;
+
 	g_hash_table_add(causes, g_strdup(self->session));
 	breaker_strike(all, self->started_at, now);
-	if (all->strikes >= DEADLINES_MAX &&
-	    g_hash_table_size(causes) >= SESSIONS_MIN &&
-	    (!set->all_open[self->kind] || all->trial == self)) {
-		if (!set->all_open[self->kind])
-			g_message("LcPodomation: no rule on %s has finished in time "
-			          "lately, for %u conversations: none is waited for "
-			          "for %" G_GINT64_FORMAT " s",
-			          self->kind == LC_POD_FILTER_INBOUND
-			              ? "messages" : "replies",
-			          g_hash_table_size(causes),
-			          set->pause_us / G_USEC_PER_SEC);
-		set->all_open[self->kind] = TRUE;
-		all->open_until = now + set->pause_us;
+	if (all->strikes < DEADLINES_MAX ||
+	    g_hash_table_size(causes) < SESSIONS_MIN)
+		return;
+
+	if (!set->all_open[self->kind])
+		g_message("LcPodomation: no rule on %s has finished in time "
+		          "lately, for %u conversations: none is waited for "
+		          "for %" G_GINT64_FORMAT " s",
+		          self->kind == LC_POD_FILTER_INBOUND
+		              ? "messages" : "replies",
+		          g_hash_table_size(causes),
+		          set->pause_us / G_USEC_PER_SEC);
+	set->all_open[self->kind] = TRUE;
+	all->open_until = now + set->pause_us;
+	g_hash_table_iter_init(&iter, causes);
+	while (g_hash_table_iter_next(&iter, &name, NULL)) {
+		Breaker *one = g_hash_table_lookup(set->sessions[self->kind], name);
+
+		if (one != NULL)
+			one->blamed = TRUE;
+	}
+	if (inside) {
+		all->strikes = DEADLINES_MAX - 1;
+	} else {
+		all->strikes = 0;
+		g_hash_table_remove_all(causes);
 	}
 }
 
@@ -533,6 +557,8 @@ breaker_answer(LcPodFilter *self)
 	g_hash_table_remove(set->sessions[self->kind], self->session);
 	set->all_open[self->kind] = FALSE;
 	breaker_close_all(set, self->kind);
+	/* One that is waited for already says nothing against that. */
+	set->all[self->kind].struck_at = filters_now(set);
 	set->blind = FALSE;
 }
 
@@ -544,38 +570,52 @@ breaker_forget(LcPodFilter *self)
 
 	if (own != NULL && own->trial == self)
 		own->trial = NULL;
-	if (self->set->all[self->kind].trial == self)
-		self->set->all[self->kind].trial = NULL;
+}
+
+static gboolean
+same_queue(
+	const LcPodFilter *one,
+	const LcPodFilter *other
+){
+	return one->kind == other->kind &&
+	       g_strcmp0(one->session, other->session) == 0;
+}
+
+/* Whether another one of @self's session is waited for. */
+static gboolean
+session_is_tried(const LcPodFilter *self)
+{
+	guint i;
+
+	for (i = 0; i < self->set->active->len; i++) {
+		const LcPodFilter *other =
+			g_ptr_array_index(self->set->active, i);
+
+		if (other != self && other->waited && same_queue(other, self))
+			return TRUE;
+	}
+	return FALSE;
 }
 
 /*
  * Whether @self, whose rules wait, is waited for.  After a pause one message
- * is: of the session, and of all.  Of all it is rather one of a session that
- * did not bring the pause about, also when the other came first.
+ * of a session is: of the one whose pause it was, or of each.  Their number
+ * is that of the places.
  */
 static gboolean
 breaker_admits(LcPodFilter *self)
 {
 	LcPodFilters *set = self->set;
 	Breaker *own = breaker_of(self, FALSE);
-	Breaker *all = &set->all[self->kind];
-	GHashTable *causes = set->causes[self->kind];
 	gint64 now = filters_now(set);
 	gboolean own_open = own != NULL && own->strikes >= DEADLINES_MAX;
 
 	if (own_open && (now < own->open_until ||
 	                 (own->trial != NULL && own->trial != self)))
 		return FALSE;
-
-	if (set->all_open[self->kind]) {
-		if (now < all->open_until)
-			return FALSE;
-		if (all->trial != NULL && all->trial != self &&
-		    (!g_hash_table_contains(causes, all->trial->session) ||
-		     g_hash_table_contains(causes, self->session)))
-			return FALSE;
-		all->trial = self;
-	}
+	if (set->all_open[self->kind] &&
+	    (now < set->all[self->kind].open_until || session_is_tried(self)))
+		return FALSE;
 	if (own_open)
 		own->trial = self;
 	return TRUE;
@@ -764,15 +804,6 @@ request_start(
 }
 
 /* ── Places ──────────────────────────────────────────────────────── */
-
-static gboolean
-same_queue(
-	const LcPodFilter *one,
-	const LcPodFilter *other
-){
-	return one->kind == other->kind &&
-	       g_strcmp0(one->session, other->session) == 0;
-}
 
 /* How many places @self's session has now, for the same kind. */
 static guint
